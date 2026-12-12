@@ -121,25 +121,29 @@ it('gates new nightlies on actual publication time and changed commits regardles
 });
 
 it('stamps only a valid matching workspace version without modifying other metadata', async () => {
-	await using box = await createSandbox();
-	const file = path.join(box.root, 'package.json');
-	const pkg = {version, name: 'fixture', private: true};
-	await writeFile(file, JSON.stringify(pkg));
-	for (const invalid of [
-		version,
-		nightly.replace('1212', '0230'),
-		nightly.replace('0947', '2400'),
-		nightly.replace('2.3.4', '2.3.5'),
-		nightly.replace('gb', 'gc'),
-		nightly + '/evil',
-	]) {
-		await expect(stampNightly(file, sha, invalid)).rejects.toThrow(/version/);
-		expect(JSON.parse(await readFile(file, 'utf8'))).toEqual(pkg);
+	const box = await createSandbox();
+	try {
+		const file = path.join(box.root, 'package.json');
+		const pkg = {version, name: 'fixture', private: true};
+		await writeFile(file, JSON.stringify(pkg));
+		for (const invalid of [
+			version,
+			nightly.replace('1212', '0230'),
+			nightly.replace('0947', '2400'),
+			nightly.replace('2.3.4', '2.3.5'),
+			nightly.replace('gb', 'gc'),
+			nightly + '/evil',
+		]) {
+			await expect(stampNightly(file, sha, invalid)).rejects.toThrow(/version/);
+			expect(JSON.parse(await readFile(file, 'utf8'))).toEqual(pkg);
+		}
+		expect(isNightly(nightly, sha)).toBe(true);
+		await stampNightly(file, sha, nightly);
+		expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({...pkg, version: nightly});
+		await expect(stampNightly(file, sha, nightly)).rejects.toThrow(/version/);
+	} finally {
+		await box.cleanup();
 	}
-	expect(isNightly(nightly, sha)).toBe(true);
-	await stampNightly(file, sha, nightly);
-	expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({...pkg, version: nightly});
-	await expect(stampNightly(file, sha, nightly)).rejects.toThrow(/version/);
 });
 
 it('validates a complete nightly draft and publication with exact remote digests, sizes, identity and asset set', async () => {
