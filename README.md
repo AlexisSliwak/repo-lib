@@ -604,8 +604,9 @@ whole application folder together. CI does not publish to npm or create releases
 
 On Linux, a sandbox error at startup can mean the host restricts user namespaces.
 Follow [Chromium's Linux sandbox guidance](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)
-for your system. CI uses the hosted Ubuntu runner's Chrome sandbox helper
-only in its temporary test runtime. Portable builds retain the original Electron files.
+for your system. CI loads an AppArmor profile for the exact Electron test
+executable on each temporary Ubuntu runner. It leaves the system-wide setting
+and the portable application's files unchanged.
 
 To reproduce a native package in a graphical session, run the following from
 the repository root. The first package build may download the Electron runtime.

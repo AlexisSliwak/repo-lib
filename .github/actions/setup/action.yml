@@ -20,16 +20,23 @@ runs:
     - run: pnpm install --frozen-lockfile
       shell: bash
 
-    # Hosted Ubuntu restricts user namespaces. Use the runner's trusted helper
-    # for the test runtime only. Packager downloads a separate Electron archive.
+    # Ubuntu restricts user namespaces. Grant them to this test binary only,
+    # without changing the host-wide policy or the packaged runtime.
     - name: Prepare the Linux Electron sandbox
       if: runner.os == 'Linux'
       shell: bash
       run: |
-        helper=/opt/google/chrome/chrome-sandbox
-        if [[ ! -x "$helper" || "$(stat -Lc '%u:%a' "$helper")" != 0:4755 ]]; then
-          echo "::error::The runner's Chrome sandbox helper is missing or misconfigured."
+        node -e "require('electron')"
+        electron=$(realpath -e node_modules/electron/dist/electron)
+        if [[ "$electron" != "$GITHUB_WORKSPACE"/node_modules/*/node_modules/electron/dist/electron ||
+              ! "$electron" =~ ^/[A-Za-z0-9_@+./-]+$ ]]; then
+          echo "::error::Unexpected Electron path for the test sandbox."
           exit 1
         fi
-        node -e "require('electron')"
-        ln -sfnT "$helper" node_modules/electron/dist/chrome-sandbox
+        sudo -n apparmor_parser --add --skip-cache <<PROFILE
+        abi <abi/4.0>,
+        include <tunables/global>
+        profile repo-lib-ci-electron "$electron" flags=(unconfined) {
+          userns,
+        }
+        PROFILE

@@ -35,10 +35,9 @@ packaged resources using `scripts/verify-desktop.mjs` and
 and the packaged manifest. Run `pnpm run desktop:package` and
 `pnpm run desktop:test:packaged` on the host target with a display. The latter
 loads the packaged app code in the Electron test harness. Check that the
-Ubuntu CI sandbox helper is scoped to the temporary test runtime and that
+Ubuntu CI AppArmor profile is scoped to the exact test executable and that
 neither the packaged app nor the smoke test disables Chromium sandboxing.
-The npm CLI has its
-own package allowlist.
+The npm CLI has its own package allowlist.
 
 | Area | Source and contract | Investigation and evidence |
 | --- | --- | --- |
