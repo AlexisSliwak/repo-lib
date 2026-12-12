@@ -106,10 +106,11 @@ Open **Workspace details** in the sidebar.
 - **Shortcuts** lets you select an action and press a key combination. Press
   Esc to cancel. Remapping Find replaces its `/` alias. Shortcuts use the same
   reviews as the buttons.
-- **Resume the last view** reopens the library or selected project with its
-  sort order and page. Searches, file previews, pending approvals and unfinished
-  operations stay closed. Window size, position and maximization follow the
-  available displays.
+- **Resume the last view** reopens the last library or project page in the
+  same sort order, even after visiting **Workspace details** or **Session
+  activity**. Turning it off clears the saved location. Searches, file previews,
+  pending approvals and unfinished operations stay closed. Window size,
+  position and maximization follow the available displays.
 - **Restore defaults** asks for confirmation before resetting shortcuts, review
   settings, project overrides and startup and update preferences. Your projects,
   profiles, private files and backups stay intact.

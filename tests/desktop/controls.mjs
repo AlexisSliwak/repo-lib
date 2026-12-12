@@ -144,6 +144,7 @@ export async function checkDesktopControls({win, scratch, run, until, click, inp
 	await click('A–Z');
 	await click('Next');
 	await until("document.querySelector('.row .path')?.textContent==='note-2.txt'");
+	await click('Session activity');
 	await reload();
 	await until("document.querySelector('.row .path')?.textContent==='note-2.txt'");
 	await key('g');
@@ -168,6 +169,7 @@ export async function checkDesktopControls({win, scratch, run, until, click, inp
 	await run("document.querySelector('#notifications').click()");
 	await saved();
 	await reload();
+	await until("document.querySelector('.row .path')?.textContent==='note-2.txt'");
 	await click('Workspace details');
 	await click('Updates');
 	assert.equal(await run("document.querySelector('#update-channel').value"), 'Nightly');
@@ -257,6 +259,32 @@ export async function checkDesktopControls({win, scratch, run, until, click, inp
 	assert.notEqual(active.libraryRoot, JSON.parse(original).libraryRoot);
 	assert.equal(await readFile(path.join(active.libraryRoot, '..', 'previous-config.json'), 'utf8'), original);
 	assert.equal(await readFile(path.join(worktree, 'field-notes', 'notes.env'), 'utf8'), 'STAGE=staging\n');
+	// Disabling resume clears the location immediately, including while a project is open.
+	const resume = async () => {
+		await run("document.querySelector('#restoreSession').click()");
+		await saved();
+	};
+	await click('Workspace details');
+	await resume();
+	await click('field-notes', '#project-nav button');
+	await until("document.querySelector('.profile-select')?.value==='Preview'");
+	await reload();
+	await until("document.querySelector('main h1')?.textContent==='Project library'");
+	await click('Workspace details');
+	assert.equal(await run("document.querySelector('#restoreSession').checked"), false);
+	await resume();
+	await click('field-notes', '#project-nav button');
+	await until("document.querySelector('.profile-select')?.value==='Preview'");
+
+	// Re-enable without reloading, then select the same project. Closing from
+	// Updates must reopen that project in the next process, with no dialog.
+	await click('Workspace details');
+	await resume();
+	await resume();
+	await click('field-notes', '#project-nav button');
+	await until("document.querySelector('.profile-select')?.value==='Preview'");
+	await click('Workspace details');
+	await click('Updates');
 	console.log(
 		'Desktop controls verified across reload, remote retry, settings, update channels, diagnostics and backup round trip.',
 	);

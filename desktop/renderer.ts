@@ -56,13 +56,18 @@ let descending = false;
 let pageIndex = 0;
 let lastSession = '';
 function saveSession() {
+	// Checking updates or activity must not replace the last workspace position.
+	if (view === 'settings' || view === 'activity') {
+		// Preferences can clear the saved session. Record the next visit even if it is the same project.
+		lastSession = '';
+		return;
+	}
 	if (!workspace || !settings.preferences.restoreSession || syncing || listing || workspaceError || loadError) return;
-	const projectView = view === 'project' || view === 'remotes';
-	const key = projectView ? projectKey(workspace, project) : '';
+	const key = view === 'library' ? '' : projectKey(workspace, project);
 	if (key === undefined) return;
 	const session: SavedSession = {
 		workspace: workspace.key,
-		view: view === 'project' || view === 'remotes' ? view : 'library',
+		view,
 		project: key,
 		descending,
 		page: pageIndex,

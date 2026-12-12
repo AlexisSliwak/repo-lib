@@ -42,7 +42,10 @@ The npm CLI has its own package allowlist.
 Trace `desktop/settings.ts` through `desktop/services.ts` and `desktop/state.ts`.
 Use `tests/desktop-state.test.ts` and `tests/desktop/controls.mjs` to check
 legacy settings, project-specific review defaults, rebinding, corrupt preferences,
-reset and a fresh process on a changed display. Can reopening a session expose
+reset and a fresh process on a changed display. Verify that visiting activity
+or restarting from Updates preserves the last library or project position.
+Disabling resume must clear it. Re-enable it and revisit the same project to
+check that its location can be recorded again. Can reopening a session expose
 previews, replay an approval or select a project from another workspace? Check
 offline Git failures, credential redaction and a fresh preflight on retry.
 

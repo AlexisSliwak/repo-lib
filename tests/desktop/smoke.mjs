@@ -66,7 +66,7 @@ async function smoke() {
 			'Restore the previous normal window size',
 		);
 		assert.equal(await readFile(filename, 'utf8'), 'STAGE=staging\n');
-		console.log('Desktop restart verified with the saved project, profile and window size.');
+		console.log('Desktop restart verified from Updates with the saved project, profile and window size.');
 		app.quit();
 		return;
 	}
@@ -312,9 +312,12 @@ async function smoke() {
 			`{const el=document.getElementById(${JSON.stringify(id)});el.value=${JSON.stringify(value)};el.dispatchEvent(new Event('change'));}`,
 		);
 	}
+	await until("document.querySelector('.preference-status')?.textContent==='Saved on this device'");
 	win.reload();
-	await until("document.querySelector('main h1')?.textContent === 'Project library'");
-	await click('second-project', '#project-nav button');
+	await until(
+		"document.querySelector('main h1')?.textContent==='second-project' && document.querySelector('main input[type=search]')?.value===''",
+	);
+	assert.equal(await run("!!document.querySelector('dialog[open]')"), false);
 	await click('Restore');
 	await until("document.querySelector('.selection-count')?.textContent === '0 of 60 selected'");
 	assert.equal(await run("document.querySelector('#operation-actions .primary').disabled"), true);

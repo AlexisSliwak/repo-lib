@@ -53,8 +53,10 @@ publish real library payload. See [README.md](README.md) for command semantics.
   a branch upstream requires a separate confirmation and must preserve HEAD.
 - Keep desktop preferences separate from workspace data. Reset must preserve
   projects, profiles and payload. Scope overrides to the workspace and project.
-  Reopen only an existing view within the available displays. Shortcuts, retries
-  and session recovery must never replay approvals or bypass a fresh review.
+  Remember the last project or library position through settings and activity.
+  Clear it when resume is disabled. Reopen only an existing view within the
+  available displays. Shortcuts, retries and session recovery must never replay
+  approvals or bypass a fresh review.
 - Keep diagnostic events local and allowlisted. Exclude paths, URLs, file contents,
   input and raw errors. Require opt-in for any telemetry or crash reporting and
   stop sending when permission is withdrawn.

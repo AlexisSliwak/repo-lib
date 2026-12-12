@@ -291,7 +291,7 @@ export class Settings {
 				this.toggle(
 					'restoreSession',
 					'Resume the last view',
-					'Reopen a project or the library with its page and sort order. Searches and previews stay private.',
+					'Return to your last project or library page, even after visiting settings. Searches and previews stay private.',
 				),
 				...(workspace
 					? [
