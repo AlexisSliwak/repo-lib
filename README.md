@@ -6,7 +6,7 @@ Keep local files such as `.env` alongside your Git projects, even after a fresh
 clone. Repo Lib stores the untracked files you select in a separate **library**
 and restores them to the matching project in your **worktree**.
 
-[Desktop](#desktop-app) · [CLI quick start](#quick-start) · [Development](#development) · [Builds](#continuous-integration-and-builds)
+[Download](https://github.com/AlexisSliwak/repo-lib/releases/latest) · [Desktop](#desktop-app) · [CLI quick start](#quick-start) · [Development](#development) · [Builds](#continuous-integration-and-builds)
 
 > [!WARNING]
 > The library is plain, unencrypted storage and may contain passwords, API keys,
@@ -20,11 +20,28 @@ Node.js **22.12 or newer**.
 
 ## Desktop app
 
-To try the current code, [run from source](#development) or download a
-[verified development build](#continuous-integration-and-builds).
-Launch **Repo Lib** from its application folder. On Windows, keep
-`Repo Lib.exe` with its sibling files. An existing CLI library appears on
-startup. On first use, select **Set up library**, choose whether to discover
+Open the [latest GitHub release](https://github.com/AlexisSliwak/repo-lib/releases/latest)
+and choose a portable desktop archive under **Assets**. Choose `x64` for Intel
+or AMD processors and `arm64` for Apple silicon or other 64-bit Arm processors.
+
+| System | Filename ending | After extraction |
+| --- | --- | --- |
+| Windows | `windows-x64.zip` or `windows-arm64.zip` | Keep the folder together and run `Repo Lib.exe`. |
+| macOS | `macos-arm64.zip` or `macos-x64.zip` | Move `Repo Lib.app` to Applications and open it. |
+| Linux | `linux-x64.tar.gz` or `linux-arm64.tar.gz` | Preserve executable permissions and run `./"Repo Lib"` inside the extracted folder. |
+
+Before extracting, compare the archive's SHA-256 digest to its line in the
+release's `SHA256SUMS`. Use `sha256sum` on Linux or in Git Bash, or `shasum -a 256`
+on macOS, followed by the downloaded filename. The `cli.tgz` asset is for
+the command line. GitHub's source archives require a build.
+
+Windows builds are unsigned. The Mac app has an ad hoc signature and lacks
+Apple notarization. Your system may warn or block launch. You can also
+[build from source](#development). See [Linux sandbox guidance](#continuous-integration-and-builds)
+if the app reports a sandbox error.
+
+An existing CLI library appears on startup. On first use, select **Set up
+library**, choose whether to discover
 existing Git projects, and enter or browse to the library and worktree directories.
 
 - **Project library** lists registered Git checkouts. Use **Add project** to
@@ -592,15 +609,17 @@ The Nano ID 3 override keeps the development toolchain on a patched release for
 checks pull requests, pushes to `main` and manual runs on Windows and Ubuntu
 with Node.js 22 and 24. Each job also exercises the Electron window. Ubuntu
 on Node.js 24 runs `pnpm audit --audit-level high` to catch high and critical
-dependency advisories. Once all four pass, two native packaging jobs verify the app files against a fresh
-staging directory and repeat the workflow test using the packaged code.
+dependency advisories. After all four checks pass, six native packaging jobs
+build x64 and arm64 on Windows, macOS and Linux. Each compares the packaged
+code with a fresh staging directory and exercises the desktop workflow. On
+macOS, CI also extracts the ZIP, verifies the signature and architecture,
+and launches the bundled executable with a disposable profile.
 
-On `main`, open a successful run and download the artifact for your platform.
-The unsigned x64 builds are retained for seven days. The Windows artifact
-contains a ZIP, and the Linux artifact contains a tar archive and the CLI
-package. Extract the outer artifact, run `sha256sum -c SHA256SUMS` in its
-directory and check that every file reports `OK` before unpacking. Keep the
-whole application folder together. CI does not publish to npm or create releases.
+For a development build, open a successful `main` run and download the artifact
+for your platform. Artifacts expire after seven days. The Linux x64 artifact
+also contains the verified CLI package. Extract the outer artifact and run
+`sha256sum -c SHA256SUMS` or `shasum -a 256 -c SHA256SUMS` in its directory.
+Check that every file reports `OK`. Ordinary CI runs never publish releases.
 
 On Linux, a sandbox error at startup can mean the host restricts user namespaces.
 Follow [Chromium's Linux sandbox guidance](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)
@@ -657,7 +676,22 @@ reports, private files and local configuration out of Git.
 
 ## Publishing
 
-Publishing is intentionally manual. Before release:
+### GitHub releases
+
+1. Set an unused stable version in `package.json` and let [CI](https://github.com/AlexisSliwak/repo-lib/actions/workflows/ci.yml)
+   finish on `main`. Copy the numeric run ID from the end of the run URL.
+2. Open [Draft release](https://github.com/AlexisSliwak/repo-lib/actions/workflows/release.yml),
+   choose **Run workflow** on `main` and enter that ID. The workflow accepts only
+   successful CI builds of the same commit from this repository. If the artifacts
+   have expired, run CI again. It verifies all six archives and the CLI package
+   before creating a draft for `v<version>` with a combined `SHA256SUMS`.
+3. Review the draft's target, eight assets, checksums and release notes. Include
+   the signing limitations and any compatibility changes. Select **Publish release**
+   when ready. This leaves npm unchanged.
+
+### npm
+
+Publish the CLI to npm separately, only when intended.
 
 1. Check the registry version and confirm the publishing account has access.
    Choose an unused release version in `package.json` before building.

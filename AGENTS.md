@@ -89,9 +89,12 @@ license, and package metadata. Preserve [package verification](scripts/verify-pa
 Keep desktop files on the [staging allowlist](scripts/stage-desktop.mjs) and
 verify packaged resources with [the desktop verifier](scripts/verify-desktop.mjs).
 For packaging changes, run `pnpm run desktop:package` and
-`pnpm run desktop:test:packaged` with a real or virtual display. CI artifacts are
-unsigned development builds. Keep local audits, private payload and generated
-archives out of the index.
+`pnpm run desktop:test:packaged` with a real or virtual display. Keep the Windows,
+macOS and Linux x64/arm64 packaging jobs. Windows builds are unsigned and
+macOS builds use ad hoc signing without notarization. Only the manual
+[draft workflow](.github/workflows/release.yml) promotes checked CI artifacts
+for the same `main` commit. Review assets before publishing. Keep local audits,
+private payload and generated archives out of the index.
 
 ## PR communication
 
