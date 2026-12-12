@@ -21,7 +21,11 @@ export class Operations {
 	}
 
 	isDirectoryQuestion(id: number) {
-		return this.prompt?.question.kind === 'text' && this.prompt.question.initial === undefined && this.prompt.question.id === id;
+		return (
+			this.prompt?.question.kind === 'text' &&
+			this.prompt.question.initial === undefined &&
+			this.prompt.question.id === id
+		);
 	}
 
 	preview(id: unknown, file: unknown): Promise<Preview> {
@@ -55,8 +59,7 @@ export class Operations {
 			if (typeof value !== 'boolean') return false;
 		} else if (typeof value !== 'string') return false;
 		if (q.kind === 'select' && !q.options.some(option => option.value === value)) return false;
-		if (q.kind === 'text' && (typeof value !== 'string' || !value.trim() || value.includes('\0')))
-			return false;
+		if (q.kind === 'text' && (typeof value !== 'string' || !value.trim() || value.includes('\0'))) return false;
 		this.prompt = undefined;
 		this.previewController?.abort();
 		pending.resolve(value);
@@ -87,9 +90,11 @@ export class Operations {
 		};
 		const ui: WorkflowUi = {
 			signal,
-			text: async (message, placeholder = '', field) => String(await ask({kind: 'text', message, placeholder, ...field})),
+			text: async (message, placeholder = '', field) =>
+				String(await ask({kind: 'text', message, placeholder, ...field})),
 			select: async (message, options) => String(await ask({kind: 'select', message, options})),
-			confirm: async (message, acceptLabel = 'Yes, continue') => (await ask({kind: 'confirm', message, acceptLabel})) === true,
+			confirm: async (message, acceptLabel = 'Yes, continue') =>
+				(await ask({kind: 'confirm', message, acceptLabel})) === true,
 			reviewSync: async (plan, preview) => {
 				const approved = await ask({kind: 'review', plan}, preview);
 				await this.previewFinished;

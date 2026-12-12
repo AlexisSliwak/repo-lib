@@ -13,7 +13,10 @@
     "LICENSE"
   ],
   "scripts": {
-    "check": "pnpm run typecheck && pnpm test && pnpm run coverage && pnpm run build && pnpm run pack:verify && pnpm run desktop:build",
+    "check": "pnpm run format:check && pnpm run lint && pnpm run typecheck && pnpm test && pnpm run coverage && pnpm run build && pnpm run pack:verify && pnpm run desktop:build",
+    "format": "oxfmt --write src desktop scripts tests vitest.config.ts package.json tsconfig.json tsconfig.build.json .oxfmtrc.json",
+    "format:check": "oxfmt --check src desktop scripts tests vitest.config.ts package.json tsconfig.json tsconfig.build.json .oxfmtrc.json",
+    "lint": "oxlint --deny-warnings src desktop scripts tests vitest.config.ts",
     "clean": "node scripts/clean.mjs",
     "build": "pnpm run clean && tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p desktop/tsconfig.json --noEmit",
@@ -55,6 +58,8 @@
     "@vitest/coverage-v8": "^4.1.12",
     "electron": "45.6.2",
     "ink-testing-library": "^4.0.0",
+    "oxfmt": "0.82.0",
+    "oxlint": "1.97.0",
     "typescript": "^7.0.2",
     "vitest": "^4.1.12"
   },

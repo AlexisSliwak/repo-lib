@@ -47,20 +47,27 @@ it.each(['push', 'pull'])('%s stops pruning after cancellation between tracked e
 	interruption.removedPath = path.join(stored, 'a-tracked');
 	const ui = new FakeUi({confirm: [true], signal: interruption.controller.signal});
 	const options = sandbox.options(project);
-	await expect(command === 'push' ? pushWorkflow(ui, false, options) : pullWorkflow(ui, options)).rejects.toBeInstanceOf(CancelledError);
+	await expect(
+		command === 'push' ? pushWorkflow(ui, false, options) : pullWorkflow(ui, options),
+	).rejects.toBeInstanceOf(CancelledError);
 	await expect(stat(path.join(stored, 'a-tracked'))).rejects.toMatchObject({code: 'ENOENT'});
 	expect(await readText(stored, 'b-tracked')).toBe('old payload');
 	expect(ui.messagesOf('success')).toEqual([]);
 });
 
-it.each(['before cleanup', 'during directory inspection'])('preserves a tracked directory when cancelled %s', async timing => {
-	await using sandbox = await createSandbox();
-	const directory = path.join(sandbox.library, 'tracked');
-	await mkdir(directory, {recursive: true});
-	await writeFile(path.join(directory, 'payload'), 'keep');
-	interruption.controller = new AbortController();
-	if (timing === 'before cleanup') interruption.controller.abort(new CancelledError());
-	else interruption.readDirectory = directory;
-	await expect(removeTrackedLibraryPaths(sandbox.library, new Set(['tracked']), [], undefined, interruption.controller.signal)).rejects.toBeInstanceOf(CancelledError);
-	expect(await readText(directory, 'payload')).toBe('keep');
-});
+it.each(['before cleanup', 'during directory inspection'])(
+	'preserves a tracked directory when cancelled %s',
+	async timing => {
+		await using sandbox = await createSandbox();
+		const directory = path.join(sandbox.library, 'tracked');
+		await mkdir(directory, {recursive: true});
+		await writeFile(path.join(directory, 'payload'), 'keep');
+		interruption.controller = new AbortController();
+		if (timing === 'before cleanup') interruption.controller.abort(new CancelledError());
+		else interruption.readDirectory = directory;
+		await expect(
+			removeTrackedLibraryPaths(sandbox.library, new Set(['tracked']), [], undefined, interruption.controller.signal),
+		).rejects.toBeInstanceOf(CancelledError);
+		expect(await readText(directory, 'payload')).toBe('keep');
+	},
+);

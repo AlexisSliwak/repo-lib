@@ -74,7 +74,10 @@ overwrite, cancellation, and partial-failure cases.
 Before committing, run new and relevant existing tests and all required checks
 from the repository root: `pnpm run typecheck`, `pnpm test`, `pnpm run coverage`,
 `pnpm run build`, and `pnpm run pack:verify`. Use `pnpm run check` to run these
-checks and `pnpm run desktop:build` together. Preserve the coverage thresholds in
+checks with `pnpm run format:check`, `pnpm run lint`, and `pnpm run desktop:build`.
+Use `pnpm run format` to apply the Oxfmt configuration and review the resulting
+diff. For dependency changes, also run `pnpm audit --audit-level high`.
+Preserve the coverage thresholds in
 [vitest.config.ts](vitest.config.ts) and the Windows/Ubuntu, Node 22/24 matrix in
 [CI](.github/workflows/ci.yml). All required checks must pass; report failures or
 blockers and do not commit or claim success when they cannot run. Never weaken

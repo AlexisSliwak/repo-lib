@@ -36,15 +36,24 @@ it.each([
 	['missing file', app => rm(path.join(app, 'desktop/main.js'))],
 	['modified script', app => writeFile(path.join(app, 'desktop/main.js'), 'changed')],
 	['unexpected metadata', app => writeFile(path.join(app, 'package.json'), JSON.stringify({...manifest, extra: 1}))],
-	['changed privacy flag', app => writeFile(path.join(app, 'package.json'), JSON.stringify({...manifest, private: false}))],
-	['file in place of a directory', async app => {
-		await rm(path.join(app, 'desktop'), {recursive: true});
-		await writeFile(path.join(app, 'desktop'), '');
-	}],
-	['symlink or junction to identical content', async (app, stage) => {
-		await rm(path.join(app, 'desktop'), {recursive: true});
-		await linkDirectory(path.join(stage, 'desktop'), path.join(app, 'desktop'));
-	}],
+	[
+		'changed privacy flag',
+		app => writeFile(path.join(app, 'package.json'), JSON.stringify({...manifest, private: false})),
+	],
+	[
+		'file in place of a directory',
+		async app => {
+			await rm(path.join(app, 'desktop'), {recursive: true});
+			await writeFile(path.join(app, 'desktop'), '');
+		},
+	],
+	[
+		'symlink or junction to identical content',
+		async (app, stage) => {
+			await rm(path.join(app, 'desktop'), {recursive: true});
+			await linkDirectory(path.join(stage, 'desktop'), path.join(app, 'desktop'));
+		},
+	],
 ])('rejects a desktop package with a %s', async (_label, change) => {
 	await withPackage(async (stage, app) => {
 		await change(app, stage);

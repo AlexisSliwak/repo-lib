@@ -5,8 +5,22 @@ import {expect, it, vi} from 'vitest';
 import {loadConfig} from '../src/core/config.js';
 import {readRemoteMarker, writeRemoteMarker} from '../src/core/markers.js';
 import {connectionAddress, displayRemoteAddress} from '../src/core/remote-url.js';
-import {cloneRepositoryWorkflow, configureRemoteWorkflow, pullWorkflow, repositoryInfoWorkflow} from '../src/core/workflows.js';
-import {createSandbox, FakeUi, git, initRepository, linkDirectory, publishToBareRemote, readText, type Sandbox} from './helpers.js';
+import {
+	cloneRepositoryWorkflow,
+	configureRemoteWorkflow,
+	pullWorkflow,
+	repositoryInfoWorkflow,
+} from '../src/core/workflows.js';
+import {
+	createSandbox,
+	FakeUi,
+	git,
+	initRepository,
+	linkDirectory,
+	publishToBareRemote,
+	readText,
+	type Sandbox,
+} from './helpers.js';
 import {createProjectPair, registerProjects} from './workflow-fixture.js';
 
 async function setup(sandbox: Sandbox) {
@@ -40,7 +54,10 @@ it('clones two independent projects, associates each origin and imports only tra
 		expect(await readdir(mirror)).toEqual(['remote-repo.txt']);
 		expect(await readRemoteMarker(mirror)).toBe(url);
 		expect(await repositoryInfoWorkflow(sandbox.options(checkout))).toMatchObject({
-			branch: 'main', upstream: 'origin/main', source: url, ready: true,
+			branch: 'main',
+			upstream: 'origin/main',
+			source: url,
+			ready: true,
 			remotes: [{name: 'origin', address: url, selected: true}],
 		});
 	}
@@ -62,7 +79,8 @@ it('requires clone confirmation and preserves occupied directories and library p
 	await expect(clone(sandbox, new FakeUi({text: [address, 'other']}))).rejects.toThrow(/library folder/);
 	await expect(clone(sandbox, new FakeUi({text: [address, 'new'], confirm: [false]}))).rejects.toThrow(/cancel/i);
 	await expect(clone(sandbox, new FakeUi({text: [address, 'new'], confirm: [true]}))).rejects.toThrow();
-	for (const dir of [sandbox.library, sandbox.worktree]) await expect(lstat(path.join(dir, 'new'))).rejects.toMatchObject({code: 'ENOENT'});
+	for (const dir of [sandbox.library, sandbox.worktree])
+		await expect(lstat(path.join(dir, 'new'))).rejects.toMatchObject({code: 'ENOENT'});
 	expect(await readText(library, 'only-copy.txt')).toBe('preserve');
 });
 
@@ -75,7 +93,9 @@ it('refuses nested ownership, links, a library source and a late destination', a
 	await expect(clone(sandbox, new FakeUi({text: [address, 'parent']}))).rejects.toThrow(/registered project/);
 	await linkDirectory(address, path.join(sandbox.worktree, 'linked'));
 	await expect(clone(sandbox, new FakeUi({text: [address, 'linked']}))).rejects.toThrow();
-	await expect(clone(sandbox, new FakeUi({text: [pathToFileURL(sandbox.library).href, 'new']}))).rejects.toThrow(/outside the private library/);
+	await expect(clone(sandbox, new FakeUi({text: [pathToFileURL(sandbox.library).href, 'new']}))).rejects.toThrow(
+		/outside the private library/,
+	);
 	const ui = new FakeUi({text: [address, 'late']});
 	ui.confirm = async () => {
 		await mkdir(path.join(sandbox.worktree, 'late'));
@@ -89,7 +109,9 @@ it('refuses nested ownership, links, a library source and a late destination', a
 	await writeFile(path.join(sandbox.worktree, 'indexed', 'source.txt'), 'index');
 	await git(sandbox.worktree, 'add', 'indexed');
 	await rm(path.join(sandbox.worktree, 'indexed'), {recursive: true});
-	await expect(clone(sandbox, new FakeUi({text: [address, 'indexed'], confirm: [true]}))).rejects.toThrow(/index already owns/);
+	await expect(clone(sandbox, new FakeUi({text: [address, 'indexed'], confirm: [true]}))).rejects.toThrow(
+		/index already owns/,
+	);
 });
 
 it('adds named remotes, repairs a stale source, and connects the current branch without merging', async () => {
@@ -101,12 +123,14 @@ it('adds named remotes, repairs a stale source, and connects the current branch 
 	await writeRemoteMarker(library, 'https://example.invalid/missing.git');
 	const initial = await repositoryInfoWorkflow(options);
 	expect(initial.status).toMatch(/missing from Git/);
-	const add = (name: string, confirm: boolean) => configureRemoteWorkflow(new FakeUi({text: [name, url], confirm: [confirm]}), 'addRemote', options);
+	const add = (name: string, confirm: boolean) =>
+		configureRemoteWorkflow(new FakeUi({text: [name, url], confirm: [confirm]}), 'addRemote', options);
 	await expect(add('backup', false)).rejects.toThrow(/cancel/i);
 	expect(await git(project, 'remote')).toBe('upstream');
 	await add('backup', true);
 	await expect(add('backup', true)).rejects.toThrow(/already exists/);
-	const choose = (confirm: boolean) => configureRemoteWorkflow(new FakeUi({select: ['0'], confirm: [confirm]}), 'chooseRemote', options);
+	const choose = (confirm: boolean) =>
+		configureRemoteWorkflow(new FakeUi({select: ['0'], confirm: [confirm]}), 'chooseRemote', options);
 	await expect(choose(false)).rejects.toThrow(/cancel/i);
 	expect(await readRemoteMarker(library)).toBe(initial.source);
 	await choose(true);
@@ -115,7 +139,8 @@ it('adds named remotes, repairs a stale source, and connects the current branch 
 	const head = await git(project, 'rev-parse', 'HEAD');
 	await git(project, 'config', 'branch.main.remote', 'backup');
 	await git(project, 'config', 'branch.main.merge', 'refs/heads/main'); // Configured but unfetched.
-	const setUpstream = (branch: string, confirm: boolean) => configureRemoteWorkflow(new FakeUi({text: [branch], confirm: [confirm]}), 'setUpstream', options);
+	const setUpstream = (branch: string, confirm: boolean) =>
+		configureRemoteWorkflow(new FakeUi({text: [branch], confirm: [confirm]}), 'setUpstream', options);
 	await expect(setUpstream('main', false)).rejects.toThrow(/cancel/i);
 	await expect(setUpstream('absent', true)).rejects.toThrow();
 	expect((await repositoryInfoWorkflow(options)).upstream).toBeNull();
@@ -148,7 +173,9 @@ it('shows each fetch URL, hides credentials and prevents saving them to a new ma
 	await git(project, 'config', '--add', 'remote.origin.url', other);
 	await configureRemoteWorkflow(new FakeUi({select: ['1'], confirm: [true]}), 'chooseRemote', options);
 	expect(await readRemoteMarker(library)).toBe(other);
-	await expect(configureRemoteWorkflow(new FakeUi({text: ['main'], confirm: [true]}), 'setUpstream', options)).rejects.toThrow(/separate remote name/);
+	await expect(
+		configureRemoteWorkflow(new FakeUi({text: ['main'], confirm: [true]}), 'setUpstream', options),
+	).rejects.toThrow(/separate remote name/);
 });
 
 it('preserves concurrent changes and rejects custom fetch mappings', async () => {
@@ -158,32 +185,53 @@ it('preserves concurrent changes and rejects custom fetch mappings', async () =>
 	await git(project, 'remote', 'add', 'origin', url);
 	await writeRemoteMarker(library, 'https://example.invalid/stale');
 	const ui = new FakeUi();
-	ui.confirm = async () => {await writeRemoteMarker(library, 'https://example.invalid/new'); return true;};
+	ui.confirm = async () => {
+		await writeRemoteMarker(library, 'https://example.invalid/new');
+		return true;
+	};
 	await expect(configureRemoteWorkflow(ui, 'chooseRemote', options)).rejects.toThrow(/changed/);
 	expect(await readRemoteMarker(library)).toBe('https://example.invalid/new');
 	await writeRemoteMarker(library, url);
 	await git(project, 'config', 'remote.origin.fetch', '+refs/heads/*:refs/heads/*');
-	const set = (branch: string) => configureRemoteWorkflow(new FakeUi({text: [branch], confirm: [true]}), 'setUpstream', options);
+	const set = (branch: string) =>
+		configureRemoteWorkflow(new FakeUi({text: [branch], confirm: [true]}), 'setUpstream', options);
 	await expect(set('bad..branch')).rejects.toThrow(/valid remote branch/);
 	await expect(set('main')).rejects.toThrow(/custom fetch mappings/);
 	const changed = new FakeUi({text: ['main']});
-	vi.spyOn(changed, 'confirm').mockImplementation(async () => {await git(project, 'config', 'branch.main.remote', 'elsewhere'); return true;});
+	vi.spyOn(changed, 'confirm').mockImplementation(async () => {
+		await git(project, 'config', 'branch.main.remote', 'elsewhere');
+		return true;
+	});
 	await expect(configureRemoteWorkflow(changed, 'setUpstream', options)).rejects.toThrow(/upstream changed/);
 	expect(await git(project, 'config', '--get', 'branch.main.remote')).toBe('elsewhere');
 });
 
 it('validates concrete connection addresses and preserves clean display spelling', () => {
-	for (const address of ['https://server', 'http://server/team.git', 'ssh://git@server/team.git', 'git@server:team/repo.git', 'server:team/repo.git']) {
+	for (const address of [
+		'https://server',
+		'http://server/team.git',
+		'ssh://git@server/team.git',
+		'git@server:team/repo.git',
+		'server:team/repo.git',
+	]) {
 		expect(connectionAddress(address)).toBe(address);
 	}
-	for (const address of ['remote-helper::path', 'custom://server/repo', 'https://user:pass@host/repo', 'https://host/repo?secret', 'ssh://git:pass@host/repo', '-flag', 'relative/repo', 'https://host/repo\nextra']) {
+	for (const address of [
+		'remote-helper::path',
+		'custom://server/repo',
+		'https://user:pass@host/repo',
+		'https://host/repo?secret',
+		'ssh://git:pass@host/repo',
+		'-flag',
+		'relative/repo',
+		'https://host/repo\nextra',
+	]) {
 		expect(() => connectionAddress(address)).toThrow();
 	}
 	expect(displayRemoteAddress('https://server')).toBe('https://server');
 	expect(displayRemoteAddress('https://secret@host/repo?ticket=yes#test')).toBe('https://host/repo');
 	expect(displayRemoteAddress('tool::opaque')).toBe('(address hidden)');
 });
-
 
 it.each(['source', 'upstream'])('rejects a desktop restore when the approved %s changes', async kind => {
 	await using sandbox = await createSandbox();

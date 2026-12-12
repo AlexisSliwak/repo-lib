@@ -7,13 +7,34 @@ it('aligns replacements, insertions, deletions and repeated lines with their des
 	const hunk = diff.hunks[0]!;
 	expect(hunk.header).toBe('@@ -1,4 +1,5 @@');
 	expect(splitRows(hunk.lines).map(({left, right}) => [left?.oldNumber, right?.newNumber])).toEqual([
-		[1, 1], [2, 2], [3, 3], [undefined, 4], [4, 5],
+		[1, 1],
+		[2, 2],
+		[3, 3],
+		[undefined, 4],
+		[4, 5],
 	]);
-	for (const [before, after] of [['', 'a\n'], ['a\n', ''], ['x', 'x\n'], ['x\r', 'x\n'], ['\uFEFFx', 'x'], ['', '']]) {
+	for (const [before, after] of [
+		['', 'a\n'],
+		['a\n', ''],
+		['x', 'x\n'],
+		['x\r', 'x\n'],
+		['\uFEFFx', 'x'],
+		['', ''],
+	]) {
 		const result = diffText(before!, after!)!;
 		const lines = result.hunks.flatMap(h => h.lines);
-		expect(lines.filter(l => l.kind !== 'add').map(l => l.text).join('')).toBe(before);
-		expect(lines.filter(l => l.kind !== 'remove').map(l => l.text).join('')).toBe(after);
+		expect(
+			lines
+				.filter(l => l.kind !== 'add')
+				.map(l => l.text)
+				.join(''),
+		).toBe(before);
+		expect(
+			lines
+				.filter(l => l.kind !== 'remove')
+				.map(l => l.text)
+				.join(''),
+		).toBe(after);
 	}
 	expect(diffText('a\r\n', 'a\n')?.showEndings).toBe(true);
 });

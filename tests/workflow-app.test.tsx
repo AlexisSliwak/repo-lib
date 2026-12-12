@@ -4,20 +4,13 @@ import {WorkflowApp} from '../src/ui/workflow-app.js';
 
 afterEach(() => cleanup());
 
-async function waitForFrame(
-	frames: readonly string[],
-	pattern: RegExp,
-): Promise<string> {
-	const latestVisibleFrame = (): string =>
-		frames.findLast(frame => frame.trim().length > 0) ?? '';
+async function waitForFrame(frames: readonly string[], pattern: RegExp): Promise<string> {
+	const latestVisibleFrame = (): string => frames.findLast(frame => frame.trim().length > 0) ?? '';
 	await expect.poll(latestVisibleFrame, {timeout: 2000}).toMatch(pattern);
 	return latestVisibleFrame();
 }
 
-async function waitForInputFrame(
-	frames: readonly string[],
-	pattern: RegExp,
-): Promise<string> {
+async function waitForInputFrame(frames: readonly string[], pattern: RegExp): Promise<string> {
 	const frame = await waitForFrame(frames, pattern);
 	await new Promise<void>(resolve => {
 		setImmediate(resolve);
@@ -27,15 +20,25 @@ async function waitForInputFrame(
 
 describe('WorkflowApp', () => {
 	it('preserves ordered message bursts across asynchronous work and terminal failure', async () => {
-		const instance = render(<WorkflowApp interactive={false} workflow={async ui => {
-			for (let index = 0; index < 120; index++) ui.info(`payload-${index.toString().padStart(3, '0')}`);
-			await new Promise<void>(resolve => setImmediate(resolve));
-			ui.warn('after payload');
-			ui.success('final message');
-			throw new Error('terminal failure');
-		}} />);
+		const instance = render(
+			<WorkflowApp
+				interactive={false}
+				workflow={async ui => {
+					for (let index = 0; index < 120; index++) ui.info(`payload-${index.toString().padStart(3, '0')}`);
+					await new Promise<void>(resolve => setImmediate(resolve));
+					ui.warn('after payload');
+					ui.success('final message');
+					throw new Error('terminal failure');
+				}}
+			/>,
+		);
 		const frame = await waitForFrame(instance.frames, /terminal failure/u);
-		const expected = [...Array.from({length: 120}, (_, index) => `payload-${index.toString().padStart(3, '0')}`), 'after payload', 'final message', 'terminal failure'];
+		const expected = [
+			...Array.from({length: 120}, (_, index) => `payload-${index.toString().padStart(3, '0')}`),
+			'after payload',
+			'final message',
+			'terminal failure',
+		];
 		let position = -1;
 		for (const message of expected) {
 			const next = frame.indexOf(message);
@@ -89,7 +92,7 @@ describe('WorkflowApp', () => {
 			/>,
 		);
 		const frame = await waitForFrame(instance.frames, /interactive terminal/u);
-		expect(frame).not.toMatch(/\u001B\[/u);
+		expect(frame).not.toContain('\u001B[');
 		expect(frame).toContain('×');
 	});
 
@@ -106,11 +109,16 @@ describe('WorkflowApp', () => {
 	});
 
 	it('resets input state between consecutive text prompts', async () => {
-		const instance = render(<WorkflowApp interactive workflow={async ui => {
-			const first = await ui.text('First directory', 'first');
-			const second = await ui.text('Second directory', 'second');
-			ui.success(first + ':' + second);
-		}} />);
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					const first = await ui.text('First directory', 'first');
+					const second = await ui.text('Second directory', 'second');
+					ui.success(first + ':' + second);
+				}}
+			/>,
+		);
 		await waitForInputFrame(instance.frames, /First directory/u);
 		instance.stdin.write('\r');
 		await waitForInputFrame(instance.frames, /Second directory/u);
@@ -120,10 +128,21 @@ describe('WorkflowApp', () => {
 
 	it('cancels a busy operation and does not report success', async () => {
 		let finish!: () => void;
-		const instance = render(<WorkflowApp interactive workflow={async ui => {
-			await ui.busy('Waiting for operation', () => new Promise<void>(resolve => {finish = resolve;}));
-			ui.success('Should not succeed');
-		}} />);
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					await ui.busy(
+						'Waiting for operation',
+						() =>
+							new Promise<void>(resolve => {
+								finish = resolve;
+							}),
+					);
+					ui.success('Should not succeed');
+				}}
+			/>,
+		);
 		await waitForInputFrame(instance.frames, /Waiting for operation/u);
 		instance.stdin.write('\u0003');
 		await new Promise<void>(resolve => setImmediate(resolve));
@@ -134,15 +153,21 @@ describe('WorkflowApp', () => {
 
 	it('reports cancellation even when a workflow finishes its last operation normally', async () => {
 		let finish!: () => void;
-		const instance = render(<WorkflowApp interactive workflow={async ui => {
-			ui.info('Waiting outside busy');
-			await new Promise<void>(resolve => {finish = resolve;});
-		}} />);
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					ui.info('Waiting outside busy');
+					await new Promise<void>(resolve => {
+						finish = resolve;
+					});
+				}}
+			/>,
+		);
 		await waitForInputFrame(instance.frames, /Waiting outside busy/u);
 		instance.stdin.write('\u0003');
 		await new Promise<void>(resolve => setImmediate(resolve));
 		finish();
 		expect(await waitForFrame(instance.frames, /Cancelled/u)).toContain('completed changes remain');
 	});
-
 });

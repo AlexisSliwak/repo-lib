@@ -9,9 +9,7 @@ const execFileAsync = promisify(execFile);
 
 /** Fixture setup must not inherit repository redirects, hooks, or user settings. */
 export function fixtureGitEnvironment(): NodeJS.ProcessEnv {
-	const env = Object.fromEntries(
-		Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_')),
-	);
+	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_')));
 	return {
 		...env,
 		GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
@@ -35,37 +33,40 @@ export interface Sandbox extends AsyncDisposable {
 }
 
 export async function createSandbox(): Promise<Sandbox> {
-	const root = await realpath(
-		await mkdtemp(path.join(tmpdir(), 'repo-lib-workflow-')),
-	);
+	const root = await realpath(await mkdtemp(path.join(tmpdir(), 'repo-lib-workflow-')));
 	const worktree = path.join(root, 'worktree');
 	const library = path.join(root, 'library');
 	const configPath = path.join(root, 'config', 'config.json');
 	await mkdir(worktree, {recursive: true});
-	const cleanup = () => rm(root, {
-		force: true, recursive: true, maxRetries: 5, retryDelay: 50,
-	});
-	return {root, worktree, library, configPath, options: cwd => ({cwd, configPath}), cleanup, [Symbol.asyncDispose]: cleanup};
+	const cleanup = () =>
+		rm(root, {
+			force: true,
+			recursive: true,
+			maxRetries: 5,
+			retryDelay: 50,
+		});
+	return {
+		root,
+		worktree,
+		library,
+		configPath,
+		options: cwd => ({cwd, configPath}),
+		cleanup,
+		[Symbol.asyncDispose]: cleanup,
+	};
 }
 
 export async function git(cwd: string, ...args: string[]): Promise<string> {
-	const result = await execFileAsync(
-		'git',
-		['-c', 'commit.gpgSign=false', '-c', 'tag.gpgSign=false', ...args],
-		{
+	const result = await execFileAsync('git', ['-c', 'commit.gpgSign=false', '-c', 'tag.gpgSign=false', ...args], {
 		cwd,
 		encoding: 'utf8',
 		env: fixtureGitEnvironment(),
 		windowsHide: true,
-		},
-	);
+	});
 	return result.stdout.trim();
 }
 
-export async function initRepository(
-	directory: string,
-	options: {commit?: boolean} = {},
-): Promise<void> {
+export async function initRepository(directory: string, options: {commit?: boolean} = {}): Promise<void> {
 	await mkdir(directory, {recursive: true});
 	await git(directory, 'init', '-b', 'main');
 	await writeFile(path.join(directory, 'tracked.txt'), 'tracked\n');
@@ -102,7 +103,9 @@ export async function publishToBareRemote(sandbox: Sandbox, project: string, bra
 export async function shortFilename(directory: string, name: string): Promise<string> {
 	if (!/^[a-zA-Z0-9_.-]+$/u.test(name)) throw new Error('Unsafe short-name fixture');
 	const result = await execFileAsync('cmd.exe', ['/d', '/c', `for %I in (${name}) do @echo %~snxI`], {
-		cwd: directory, encoding: 'utf8', windowsHide: true,
+		cwd: directory,
+		encoding: 'utf8',
+		windowsHide: true,
 	});
 	return result.stdout.trim();
 }
@@ -114,12 +117,14 @@ export class FakeUi implements WorkflowUi {
 	readonly selectAnswers: string[];
 	readonly confirmAnswers: boolean[];
 
-	constructor(options: {
-		signal?: AbortSignal;
-		text?: string[];
-		select?: string[];
-		confirm?: boolean[];
-	} = {}) {
+	constructor(
+		options: {
+			signal?: AbortSignal;
+			text?: string[];
+			select?: string[];
+			confirm?: boolean[];
+		} = {},
+	) {
 		if (options.signal) this.signal = options.signal;
 		this.textAnswers = [...(options.text ?? [])];
 		this.selectAnswers = [...(options.select ?? [])];

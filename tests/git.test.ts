@@ -1,13 +1,4 @@
-import {
-	mkdtemp,
-	mkdir,
-	readFile,
-	rename,
-	realpath,
-	rm,
-	unlink,
-	writeFile,
-} from 'node:fs/promises';
+import {mkdtemp, mkdir, readFile, rename, realpath, rm, unlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {afterEach, describe, expect, it, vi} from 'vitest';
@@ -34,9 +25,7 @@ import {readText, linkDirectory, git, initRepository} from './helpers.js';
 const temporaryDirectories: string[] = [];
 
 async function tempDirectory(label: string): Promise<string> {
-	const directory = await realpath(
-		await mkdtemp(path.join(tmpdir(), `repo-lib-${label}-`)),
-	);
+	const directory = await realpath(await mkdtemp(path.join(tmpdir(), `repo-lib-${label}-`)));
 	temporaryDirectories.push(directory);
 	return directory;
 }
@@ -75,16 +64,22 @@ afterEach(async () => {
 });
 
 describe('repository inspection', () => {
-	it.runIf(process.platform !== 'win32')('rejects non-UTF-8 names during repository and untracked discovery', async () => {
-		const root = await tempDirectory('raw-paths');
-		await initializeRepository(root);
-		await writeFile(Buffer.concat([Buffer.from(`${root}/`), Buffer.from([0xff])]), 'raw');
-		await expect(getUntrackedNonIgnoredFiles(root)).rejects.toThrow(/UTF-8/u);
-		await expect(discoverGitRepositories(root)).rejects.toThrow(/UTF-8/u);
-	});
+	it.runIf(process.platform !== 'win32')(
+		'rejects non-UTF-8 names during repository and untracked discovery',
+		async () => {
+			const root = await tempDirectory('raw-paths');
+			await initializeRepository(root);
+			await writeFile(Buffer.concat([Buffer.from(`${root}/`), Buffer.from([0xff])]), 'raw');
+			await expect(getUntrackedNonIgnoredFiles(root)).rejects.toThrow(/UTF-8/u);
+			await expect(discoverGitRepositories(root)).rejects.toThrow(/UTF-8/u);
+		},
+	);
 
-	it.runIf(process.platform !== 'win32').each(['trailing space ', 'embedded\nnewline', 'trailing-newline\n', 'trailing-carriage\r'])(
-		'preserves the exact repository root for %j', async name => {
+	it
+		.runIf(process.platform !== 'win32')
+		.each(['trailing space ', 'embedded\nnewline', 'trailing-newline\n', 'trailing-carriage\r'])(
+		'preserves the exact repository root for %j',
+		async name => {
 			const directory = await tempDirectory('root-identity');
 			const root = path.join(directory, name);
 			await initializeRepository(root);
@@ -94,14 +89,17 @@ describe('repository inspection', () => {
 		},
 	);
 
-	it.runIf(process.platform === 'win32')('discovers uppercase Git markers without entering their administrative directories', async () => {
-		const root = await tempDirectory('uppercase-marker');
-		await initializeRepository(root);
-		await rename(path.join(root, '.git'), path.join(root, '.GIT'));
-		// A repository inside Git administration must never be discovered.
-		await initializeRepository(path.join(root, '.GIT', 'internal'));
-		expect(await discoverGitRepositories(root)).toEqual([root]);
-	});
+	it.runIf(process.platform === 'win32')(
+		'discovers uppercase Git markers without entering their administrative directories',
+		async () => {
+			const root = await tempDirectory('uppercase-marker');
+			await initializeRepository(root);
+			await rename(path.join(root, '.git'), path.join(root, '.GIT'));
+			// A repository inside Git administration must never be discovered.
+			await initializeRepository(path.join(root, '.GIT', 'internal'));
+			expect(await discoverGitRepositories(root)).toEqual([root]);
+		},
+	);
 
 	it('ignores inherited repository context while retaining global configuration', async () => {
 		const root = await tempDirectory('environment');
@@ -123,7 +121,9 @@ describe('repository inspection', () => {
 		vi.stubEnv('GIT_CONFIG_VALUE_0', 'true');
 		expect(await findGitRoot(root)).toBe(root);
 		expect(await getTrackedFiles(root)).toEqual(['tracked.txt']);
-		expect((await runGit(root, ['config', '--get', 'repoLibTest.transport'])).stdout.toString().trim()).toBe('retained');
+		expect((await runGit(root, ['config', '--get', 'repoLibTest.transport'])).stdout.toString().trim()).toBe(
+			'retained',
+		);
 		expect(process.env.GIT_DIR).toBe(path.join(other, '.git'));
 	});
 
@@ -140,9 +140,7 @@ describe('repository inspection', () => {
 
 	it('throws a typed error outside a repository', async () => {
 		const directory = await tempDirectory('not-repo');
-		await expect(findGitRoot(directory)).rejects.toBeInstanceOf(
-			GitRepositoryNotFoundError,
-		);
+		await expect(findGitRoot(directory)).rejects.toBeInstanceOf(GitRepositoryNotFoundError);
 	});
 
 	it('captures command failures without using a shell', async () => {
@@ -154,27 +152,19 @@ describe('repository inspection', () => {
 			name: 'GitCommandError',
 			args: ['add', '--', metacharacter],
 		});
-		await expect(
-			runGit(directory, ['definitely-not-a-command']),
-		).rejects.toBeInstanceOf(GitCommandError);
+		await expect(runGit(directory, ['definitely-not-a-command'])).rejects.toBeInstanceOf(GitCommandError);
 	});
 
 	it('supports expected non-zero exits and enforces output limits', async () => {
 		const directory = await tempDirectory('run-options');
 		await initializeRepository(directory);
 
-		const expectedFailure = await runGit(
-			directory,
-			['rev-parse', '--verify', 'missing-reference'],
-			{allowExitCodes: [128]},
-		);
+		const expectedFailure = await runGit(directory, ['rev-parse', '--verify', 'missing-reference'], {
+			allowExitCodes: [128],
+		});
 		expect(expectedFailure.exitCode).toBe(128);
-		await expect(
-			runGit(directory, ['status'], {maxOutputBytes: 0}),
-		).rejects.toBeInstanceOf(RangeError);
-		await expect(
-			runGit(directory, ['help', '-a'], {maxOutputBytes: 1}),
-		).rejects.toThrow('output exceeded');
+		await expect(runGit(directory, ['status'], {maxOutputBytes: 0})).rejects.toBeInstanceOf(RangeError);
+		await expect(runGit(directory, ['help', '-a'], {maxOutputBytes: 1})).rejects.toThrow('output exceeded');
 	});
 
 	it('lists every remote fetch URL in deterministic order', async () => {
@@ -203,7 +193,11 @@ describe('repository inspection', () => {
 		expect(await isGitWorkTree(await tempDirectory('outside'))).toBe(false);
 	});
 
-	it.each(['https://example.test/one\nhttps://example.test/two', 'https://example.test/one\n', 'https://example.test/one\r'])('rejects a multiline remote URL without inventing separate remotes: %j', async url => {
+	it.each([
+		'https://example.test/one\nhttps://example.test/two',
+		'https://example.test/one\n',
+		'https://example.test/one\r',
+	])('rejects a multiline remote URL without inventing separate remotes: %j', async url => {
 		const root = await tempDirectory('multiline-remote');
 		await initializeRepository(root);
 		await git(root, 'config', 'remote.origin.url', url);
@@ -218,13 +212,16 @@ describe('repository inspection', () => {
 		expect(await getRemotes(root)).toEqual([{name: 'origin', url: 'https://example.test/repository '}]);
 	});
 
-	it.each(['https://example.test/one\rmore', 'https://example.test/one\r'])('rejects a rewrite containing a carriage return: %j', async replacement => {
-		const root = await tempDirectory('remote-rewrite-invalid');
-		await initializeRepository(root);
-		await git(root, 'config', 'remote.origin.url', 'short:');
-		await git(root, 'config', `url.${replacement}.insteadOf`, 'short:');
-		await expect(getRemotes(root)).rejects.toThrow(/one non-empty.*line/u);
-	});
+	it.each(['https://example.test/one\rmore', 'https://example.test/one\r'])(
+		'rejects a rewrite containing a carriage return: %j',
+		async replacement => {
+			const root = await tempDirectory('remote-rewrite-invalid');
+			await initializeRepository(root);
+			await git(root, 'config', 'remote.origin.url', 'short:');
+			await git(root, 'config', `url.${replacement}.insteadOf`, 'short:');
+			await expect(getRemotes(root)).rejects.toThrow(/one non-empty.*line/u);
+		},
+	);
 
 	it('discovers only non-ignored untracked files with intact portable names', async () => {
 		const root = await tempDirectory('bulk-discovery');
@@ -315,52 +312,60 @@ describe('pull preflight and execution', () => {
 		});
 	});
 
-	it.each(['remote name', 'chained rewrite'])('rejects a selected URL reinterpreted through a %s before fetching', async kind => {
-		const {bare, primary, secondary} = await createRemoteFixture();
-		const other = path.join(await tempDirectory('other-remote'), 'other.git');
-		await git(primary, 'clone', '--bare', bare, other);
-		await commitFile(primary, 'tracked.txt', 'wrong repository update\n');
-		await git(primary, 'push', other, 'main');
-		let selected = bare;
-		if (kind === 'remote name') {
-			selected = 'selected';
-			await git(secondary, 'clone', '--bare', bare, selected);
-			await git(secondary, 'remote', 'set-url', 'origin', selected);
-			await git(secondary, 'remote', 'add', selected, other);
-		} else {
-			await git(secondary, 'remote', 'set-url', 'origin', 'shortcut:');
-			await git(secondary, 'config', `url.${bare}.insteadOf`, 'shortcut:');
-			await git(secondary, 'config', `url.${other}.insteadOf`, bare);
-		}
-		expect((await getRemotes(secondary)).find(remote => remote.name === 'origin')?.url).toBe(selected);
-		// This is the transport target Git resolves without making a connection.
-		expect((await runGit(secondary, ['ls-remote', '--get-url', '--', selected])).stdout.toString().trim()).toBe(other);
-		const before = await git(secondary, 'rev-parse', 'HEAD');
-		await expect(pullFastForward(secondary, selected)).rejects.toMatchObject({reason: 'remote-url-mismatch'});
-		expect(await git(secondary, 'rev-parse', 'HEAD')).toBe(before);
-		expect(await readText(secondary, 'tracked.txt')).toBe('one\n');
-		await expect(readFile(path.join(secondary, '.git', 'FETCH_HEAD'))).rejects.toMatchObject({code: 'ENOENT'});
-	});
+	it.each(['remote name', 'chained rewrite'])(
+		'rejects a selected URL reinterpreted through a %s before fetching',
+		async kind => {
+			const {bare, primary, secondary} = await createRemoteFixture();
+			const other = path.join(await tempDirectory('other-remote'), 'other.git');
+			await git(primary, 'clone', '--bare', bare, other);
+			await commitFile(primary, 'tracked.txt', 'wrong repository update\n');
+			await git(primary, 'push', other, 'main');
+			let selected = bare;
+			if (kind === 'remote name') {
+				selected = 'selected';
+				await git(secondary, 'clone', '--bare', bare, selected);
+				await git(secondary, 'remote', 'set-url', 'origin', selected);
+				await git(secondary, 'remote', 'add', selected, other);
+			} else {
+				await git(secondary, 'remote', 'set-url', 'origin', 'shortcut:');
+				await git(secondary, 'config', `url.${bare}.insteadOf`, 'shortcut:');
+				await git(secondary, 'config', `url.${other}.insteadOf`, bare);
+			}
+			expect((await getRemotes(secondary)).find(remote => remote.name === 'origin')?.url).toBe(selected);
+			// This is the transport target Git resolves without making a connection.
+			expect((await runGit(secondary, ['ls-remote', '--get-url', '--', selected])).stdout.toString().trim()).toBe(
+				other,
+			);
+			const before = await git(secondary, 'rev-parse', 'HEAD');
+			await expect(pullFastForward(secondary, selected)).rejects.toMatchObject({reason: 'remote-url-mismatch'});
+			expect(await git(secondary, 'rev-parse', 'HEAD')).toBe(before);
+			expect(await readText(secondary, 'tracked.txt')).toBe('one\n');
+			await expect(readFile(path.join(secondary, '.git', 'FETCH_HEAD'))).rejects.toMatchObject({code: 'ENOENT'});
+		},
+	);
 
-	it.each(['ordinary rewrite', 'second fetch URL', 'relative fetch URL'])('still pulls the selected repository using an unambiguous %s', async kind => {
-		const {bare, primary, secondary} = await createRemoteFixture();
-		let selected = bare;
-		if (kind === 'ordinary rewrite') {
-			await git(secondary, 'remote', 'set-url', 'origin', 'shortcut:');
-			await git(secondary, 'config', `url.${bare}.insteadOf`, 'shortcut:');
-		} else if (kind === 'second fetch URL') {
-			await git(secondary, 'remote', 'set-url', 'origin', path.join(secondary, 'missing-remote'));
-			await git(secondary, 'remote', 'set-url', '--add', 'origin', bare);
-		} else {
-			selected = path.relative(secondary, bare);
-			await git(secondary, 'remote', 'set-url', 'origin', selected);
-		}
-		await commitFile(primary, 'tracked.txt', 'correct update\n');
-		await git(primary, 'push');
-		await pullFastForward(secondary, selected);
-		expect(await readText(secondary, 'tracked.txt')).toBe('correct update\n');
-		expect(await git(secondary, 'rev-parse', 'HEAD')).toBe(await git(primary, 'rev-parse', 'HEAD'));
-	});
+	it.each(['ordinary rewrite', 'second fetch URL', 'relative fetch URL'])(
+		'still pulls the selected repository using an unambiguous %s',
+		async kind => {
+			const {bare, primary, secondary} = await createRemoteFixture();
+			let selected = bare;
+			if (kind === 'ordinary rewrite') {
+				await git(secondary, 'remote', 'set-url', 'origin', 'shortcut:');
+				await git(secondary, 'config', `url.${bare}.insteadOf`, 'shortcut:');
+			} else if (kind === 'second fetch URL') {
+				await git(secondary, 'remote', 'set-url', 'origin', path.join(secondary, 'missing-remote'));
+				await git(secondary, 'remote', 'set-url', '--add', 'origin', bare);
+			} else {
+				selected = path.relative(secondary, bare);
+				await git(secondary, 'remote', 'set-url', 'origin', selected);
+			}
+			await commitFile(primary, 'tracked.txt', 'correct update\n');
+			await git(primary, 'push');
+			await pullFastForward(secondary, selected);
+			expect(await readText(secondary, 'tracked.txt')).toBe('correct update\n');
+			expect(await git(secondary, 'rev-parse', 'HEAD')).toBe(await git(primary, 'rev-parse', 'HEAD'));
+		},
+	);
 
 	it('detects dirty tracked submodule content despite ignore configuration', async () => {
 		const {bare, secondary} = await createRemoteFixture();
@@ -383,9 +388,9 @@ describe('pull preflight and execution', () => {
 	it('rejects detached HEAD, missing upstream, and URL mismatch', async () => {
 		const {bare, secondary} = await createRemoteFixture();
 
-		await expect(
-			inspectPullPreflight(secondary, 'https://wrong.example/repository.git'),
-		).rejects.toMatchObject({reason: 'remote-url-mismatch'});
+		await expect(inspectPullPreflight(secondary, 'https://wrong.example/repository.git')).rejects.toMatchObject({
+			reason: 'remote-url-mismatch',
+		});
 
 		await git(secondary, 'checkout', '--detach');
 		await expect(inspectPullPreflight(secondary, bare)).rejects.toMatchObject({
@@ -422,7 +427,8 @@ describe('pull preflight and execution', () => {
 	});
 
 	it.each(['ignored file', 'ignored directory', 'untracked file'])(
-		'preserves an %s that collides with incoming tracked source', async kind => {
+		'preserves an %s that collides with incoming tracked source',
+		async kind => {
 			const {bare, primary, secondary} = await createRemoteFixture();
 			await commitFile(primary, 'private.env', 'incoming tracked source');
 			await git(primary, 'push');
@@ -482,7 +488,6 @@ describe('pull preflight and execution', () => {
 		expect(await readText(secondary, 'tracked.txt')).toBe('mapped update\n');
 	});
 
-
 	it('does not reuse a Git root after its repository metadata disappears', async () => {
 		const root = await tempDirectory('root-lifetime');
 		await initializeRepository(root);
@@ -507,5 +512,4 @@ describe('pull preflight and execution', () => {
 		await expect(pullFastForward(secondary, bare, controller.signal)).rejects.toThrow('cancelled before pull');
 		expect(await git(secondary, 'rev-parse', 'HEAD')).toBe(head);
 	});
-
 });

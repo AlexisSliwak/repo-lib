@@ -39,8 +39,10 @@ export function diffText(before: string, after: string): TextDiff | null {
 	for (let i = height - 1; i >= 0; i--) {
 		for (let j = width - 1; j >= 0; j--) {
 			const at = i * stride + j;
-			matrix[at] = left[first + i] === right[first + j]
-				? 1 + matrix[at + stride + 1]! : Math.max(matrix[at + stride]!, matrix[at + 1]!);
+			matrix[at] =
+				left[first + i] === right[first + j]
+					? 1 + matrix[at + stride + 1]!
+					: Math.max(matrix[at + stride]!, matrix[at + 1]!);
 		}
 	}
 	const lines: DiffLine[] = [];

@@ -27,7 +27,11 @@ vi.mock('../src/core/filesystem.js', async importOriginal => {
 		},
 	};
 });
-afterEach(() => {observed.beforeSnapshot = undefined; observed.comparisons = 0; observed.stateChecks = 0;});
+afterEach(() => {
+	observed.beforeSnapshot = undefined;
+	observed.comparisons = 0;
+	observed.stateChecks = 0;
+});
 
 it.each(syncCommands)('%s previews a destination created immediately before the copy snapshot', async command => {
 	await using sandbox = await createSandbox();
@@ -44,7 +48,9 @@ it.each(syncCommands)('%s previews a destination created immediately before the 
 	const options = sandbox.options(sandbox.worktree);
 	const operation = runSync(command, ui, options, ['payload'], true);
 	await expect(operation).rejects.toThrow(/cancelled/i);
-	expect(ui.messages.some(entry => entry.kind === 'prompt:confirm' && entry.message.startsWith('Overwrite'))).toBe(true);
+	expect(ui.messages.some(entry => entry.kind === 'prompt:confirm' && entry.message.startsWith('Overwrite'))).toBe(
+		true,
+	);
 	expect(await readFile(destination, 'utf8')).toBe('preserve newer contents');
 	expect(observed.comparisons).toBe(0); // Different snapshot sizes establish inequality.
 });

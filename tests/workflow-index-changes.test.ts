@@ -6,7 +6,8 @@ import {readText, publishToBareRemote, createSandbox, FakeUi, git, initRepositor
 import {createProjectPair, registerProjects, runSync, syncCommands} from './workflow-fixture.js';
 
 it.each(syncCommands.flatMap(command => ['payload', 'gitlink', 'unrelated'].map(staged => ({command, staged}))))(
-	'$command rechecks index eligibility after approval when $staged is staged', async ({command, staged}) => {
+	'$command rechecks index eligibility after approval when $staged is staged',
+	async ({command, staged}) => {
 		await using sandbox = await createSandbox();
 		const {project, library} = await createProjectPair(sandbox);
 		if (command !== 'pull') await git(project, 'remote', 'add', 'origin', 'https://example.invalid/repo');
@@ -22,7 +23,15 @@ it.each(syncCommands.flatMap(command => ['payload', 'gitlink', 'unrelated'].map(
 		const ui = new FakeUi();
 		ui.confirm = async () => {
 			if (staged === 'gitlink') {
-				await git(project, 'update-index', '--add', '--cacheinfo', '160000', await git(project, 'rev-parse', 'HEAD'), 'nested');
+				await git(
+					project,
+					'update-index',
+					'--add',
+					'--cacheinfo',
+					'160000',
+					await git(project, 'rev-parse', 'HEAD'),
+					'nested',
+				);
 			} else {
 				await git(project, 'add', staged);
 			}
@@ -40,8 +49,9 @@ it.each(syncCommands.flatMap(command => ['payload', 'gitlink', 'unrelated'].map(
 		} else {
 			expect((await operation).copied).toEqual(['a-first', 'payload']);
 			for (const name of ['a-first', 'payload']) {
-				expect(await readText(command === 'pull' ? project : library, name))
-					.toBe(command === 'pull' ? 'library' : 'worktree');
+				expect(await readText(command === 'pull' ? project : library, name)).toBe(
+					command === 'pull' ? 'library' : 'worktree',
+				);
 			}
 		}
 	},

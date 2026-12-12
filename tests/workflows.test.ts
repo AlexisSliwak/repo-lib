@@ -1,14 +1,5 @@
 import {createProjectPair, registerProjects, runSync, syncCommands} from './workflow-fixture.js';
-import {
-	mkdir,
-	readFile,
-	readdir,
-	rename,
-	rm,
-	stat,
-	symlink,
-	writeFile,
-} from 'node:fs/promises';
+import {mkdir, readFile, readdir, rename, rm, stat, symlink, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {loadConfig, saveConfig} from '../src/core/config.js';
@@ -55,35 +46,48 @@ describe('command workflows', () => {
 		return project;
 	}
 
-	it.each(['library', 'worktree'])('rejects initialization config collisions in the %s before creating roots', async space => {
-		const worktree = path.join(sandbox.root, 'new-worktree');
-		const configPath = path.join(space === 'library' ? sandbox.library : worktree, 'config.json');
-		const ui = new FakeUi({select: ['empty'], text: [sandbox.library, worktree]});
-		await expect(initWorkflow(ui, {configPath})).rejects.toThrow('outside the library and worktree');
-		await expect(stat(sandbox.library)).rejects.toMatchObject({code: 'ENOENT'});
-		await expect(stat(worktree)).rejects.toMatchObject({code: 'ENOENT'});
-	});
+	it.each(['library', 'worktree'])(
+		'rejects initialization config collisions in the %s before creating roots',
+		async space => {
+			const worktree = path.join(sandbox.root, 'new-worktree');
+			const configPath = path.join(space === 'library' ? sandbox.library : worktree, 'config.json');
+			const ui = new FakeUi({select: ['empty'], text: [sandbox.library, worktree]});
+			await expect(initWorkflow(ui, {configPath})).rejects.toThrow('outside the library and worktree');
+			await expect(stat(sandbox.library)).rejects.toMatchObject({code: 'ENOENT'});
+			await expect(stat(worktree)).rejects.toMatchObject({code: 'ENOENT'});
+		},
+	);
 
-	it.each(['add', 'push', 'pull', 'list'])('%s rejects an unsafe config override before registration or pruning', async command => {
-		const project = await configuredProject();
-		const config = await loadConfig(sandbox);
-		const unsafeConfig = path.join(project, 'active.json');
-		const original = JSON.stringify({...config, projects: []});
-		await writeFile(unsafeConfig, original);
-		const stored = path.join(libraryProject, 'tracked.txt');
-		await writeFile(stored, 'preserve until configuration is safe');
-		const ui = new FakeUi({confirm: [true]});
-		const options = {cwd: project, env: {REPO_LIB_CONFIG: unsafeConfig}};
-		await expect(command === 'add' ? addWorkflow(ui, ['active.json'], options)
-			: command === 'push' ? pushWorkflow(ui, false, options)
-			: command === 'pull' ? pullWorkflow(ui, options) : listWorkflow(ui, options)).rejects.toThrow('outside the library and worktree');
-		expect(await readFile(unsafeConfig, 'utf8')).toBe(original);
-		expect(await readFile(stored, 'utf8')).toBe('preserve until configuration is safe');
-		expect(await readdir(path.dirname(stored))).toEqual(['tracked.txt']);
-	});
+	it.each(['add', 'push', 'pull', 'list'])(
+		'%s rejects an unsafe config override before registration or pruning',
+		async command => {
+			const project = await configuredProject();
+			const config = await loadConfig(sandbox);
+			const unsafeConfig = path.join(project, 'active.json');
+			const original = JSON.stringify({...config, projects: []});
+			await writeFile(unsafeConfig, original);
+			const stored = path.join(libraryProject, 'tracked.txt');
+			await writeFile(stored, 'preserve until configuration is safe');
+			const ui = new FakeUi({confirm: [true]});
+			const options = {cwd: project, env: {REPO_LIB_CONFIG: unsafeConfig}};
+			await expect(
+				command === 'add'
+					? addWorkflow(ui, ['active.json'], options)
+					: command === 'push'
+						? pushWorkflow(ui, false, options)
+						: command === 'pull'
+							? pullWorkflow(ui, options)
+							: listWorkflow(ui, options),
+			).rejects.toThrow('outside the library and worktree');
+			expect(await readFile(unsafeConfig, 'utf8')).toBe(original);
+			expect(await readFile(stored, 'utf8')).toBe('preserve until configuration is safe');
+			expect(await readdir(path.dirname(stored))).toEqual(['tracked.txt']);
+		},
+	);
 
 	it.runIf(process.platform !== 'win32').each(['push', 'pull'])(
-		'%s refuses non-UTF-8 index paths before pruning a different Unicode payload', async command => {
+		'%s refuses non-UTF-8 index paths before pruning a different Unicode payload',
+		async command => {
 			const project = await configuredProject();
 			const rawPath = Buffer.concat([Buffer.from(`${project}/`), Buffer.from([0xff])]);
 			await writeFile(rawPath, 'indexed raw filename');
@@ -92,18 +96,23 @@ describe('command workflows', () => {
 			await writeFile(stored, 'untracked Unicode payload');
 			const options = sandbox.options(project);
 			const ui = new FakeUi({confirm: [true]});
-			await expect(command === 'push' ? pushWorkflow(ui, false, options) : pullWorkflow(ui, options)).rejects.toThrow(/UTF-8/u);
+			await expect(command === 'push' ? pushWorkflow(ui, false, options) : pullWorkflow(ui, options)).rejects.toThrow(
+				/UTF-8/u,
+			);
 			expect(await readFile(stored, 'utf8')).toBe('untracked Unicode payload');
 		},
 	);
 
 	it.runIf(process.platform === 'win32').each(['tracked.txt::$DATA', 'tracked.txt:private'])(
-		'rejects alternate data streams (%s) before copying any selected payload', async stream => {
+		'rejects alternate data streams (%s) before copying any selected payload',
+		async stream => {
 			const project = await configuredProject();
 			await writeFile(path.join(project, 'a-safe'), 'ordinary payload');
 			if (stream.endsWith(':private')) await writeFile(path.join(project, stream), 'stream payload');
 			const ui = new FakeUi();
-			await expect(addWorkflow(ui, ['a-safe', stream], sandbox.options(project))).rejects.toThrow(/alternate data streams/u);
+			await expect(addWorkflow(ui, ['a-safe', stream], sandbox.options(project))).rejects.toThrow(
+				/alternate data streams/u,
+			);
 			await expect(stat(path.join(libraryProject, 'a-safe'))).rejects.toMatchObject({code: 'ENOENT'});
 			expect(await readText(project, 'tracked.txt')).toBe('tracked\n');
 		},
@@ -114,7 +123,9 @@ describe('command workflows', () => {
 		await initRepository(project);
 		await rename(path.join(project, '.git'), path.join(project, '.GIT'));
 		const ui = new FakeUi({
-			select: ['existing'], text: [sandbox.library, sandbox.worktree], confirm: [true],
+			select: ['existing'],
+			text: [sandbox.library, sandbox.worktree],
+			confirm: [true],
 		});
 		const config = await initWorkflow(ui, sandbox.options(sandbox.root));
 		expect(config.projects).toEqual(['ordinary']);
@@ -152,7 +163,8 @@ describe('command workflows', () => {
 	});
 
 	it.runIf(process.platform !== 'win32').each(['add', 'push', 'pull', 'list'])(
-		'%s rejects an unrepresentable gitlink before pruning its uninitialized payload', async command => {
+		'%s rejects an unrepresentable gitlink before pruning its uninitialized payload',
+		async command => {
 			const project = await configuredProject();
 			const childName = 'group\\child';
 			const child = path.join(project, childName);
@@ -164,43 +176,49 @@ describe('command workflows', () => {
 			await writeFile(path.join(stored, 'private'), 'child payload');
 			const ui = new FakeUi({confirm: [true]});
 			const options = sandbox.options(project);
-			await expect(command === 'add' ? addWorkflow(ui, ['tracked.txt'], options)
-				: command === 'push' ? pushWorkflow(ui, false, options)
-				: command === 'pull' ? pullWorkflow(ui, options) : listWorkflow(ui, options)).rejects.toThrow(/cannot be represented/u);
+			await expect(
+				command === 'add'
+					? addWorkflow(ui, ['tracked.txt'], options)
+					: command === 'push'
+						? pushWorkflow(ui, false, options)
+						: command === 'pull'
+							? pullWorkflow(ui, options)
+							: listWorkflow(ui, options),
+			).rejects.toThrow(/cannot be represented/u);
 			expect(await readText(stored, 'private')).toBe('child payload');
 		},
 	);
 
 	it.runIf(process.platform === 'win32').for(['long-tracked-filename.txt', 'remote-repo.txt'])(
-		'never stores a Windows short-name alias of %s', async (name, testContext) => {
+		'never stores a Windows short-name alias of %s',
+		async (name, testContext) => {
 			const project = await configuredProject();
 			await writeFile(path.join(project, name), 'protected content');
 			if (name !== 'remote-repo.txt') await git(project, 'add', '--', name);
 			const alias = await shortFilename(project, name);
 			if (alias.toLowerCase() === name.toLowerCase()) testContext.skip(); // Volume has 8.3 names disabled.
 			await writeFile(path.join(project, 'a-safe'), 'ordinary payload');
-			await expect(addWorkflow(new FakeUi(), ['a-safe', alias], sandbox.options(project))).rejects.toThrow(/path alias/iu);
+			await expect(addWorkflow(new FakeUi(), ['a-safe', alias], sandbox.options(project))).rejects.toThrow(
+				/path alias/iu,
+			);
 			expect(await readdir(libraryProject)).toEqual([]);
 			expect(await readText(project, name)).toBe('protected content');
 		},
 	);
 
-	it.each(['empty', 'existing'])(
-		'creates a missing worktree directory in %s mode',
-		async mode => {
-			const missingWorktree = path.join(sandbox.root, 'new', 'worktree');
-			const ui = new FakeUi({
-				select: [mode],
-				text: [sandbox.library, missingWorktree],
-			});
+	it.each(['empty', 'existing'])('creates a missing worktree directory in %s mode', async mode => {
+		const missingWorktree = path.join(sandbox.root, 'new', 'worktree');
+		const ui = new FakeUi({
+			select: [mode],
+			text: [sandbox.library, missingWorktree],
+		});
 
-			const config = await initWorkflow(ui, sandbox.options(sandbox.root));
+		const config = await initWorkflow(ui, sandbox.options(sandbox.root));
 
-			expect((await stat(missingWorktree)).isDirectory()).toBe(true);
-			expect(config.worktreeRoot).toBe(missingWorktree);
-			expect(config.projects).toEqual([]);
-		},
-	);
+		expect((await stat(missingWorktree)).isDirectory()).toBe(true);
+		expect(config.worktreeRoot).toBe(missingWorktree);
+		expect(config.projects).toEqual([]);
+	});
 
 	it('rejects a worktree path occupied by a file', async () => {
 		const worktreeFile = path.join(sandbox.root, 'worktree-file');
@@ -210,9 +228,7 @@ describe('command workflows', () => {
 			text: [sandbox.library, worktreeFile],
 		});
 
-		await expect(
-			initWorkflow(ui, sandbox.options(sandbox.root)),
-		).rejects.toThrow('must be a real directory');
+		await expect(initWorkflow(ui, sandbox.options(sandbox.root))).rejects.toThrow('must be a real directory');
 		expect(await readFile(worktreeFile, 'utf8')).toBe('not a directory');
 	});
 
@@ -237,9 +253,7 @@ describe('command workflows', () => {
 			select: ['empty'],
 			text: [sandbox.library, sandbox.worktree],
 		});
-		await expect(
-			initWorkflow(ui, sandbox.options(sandbox.root)),
-		).rejects.toThrow('must be empty');
+		await expect(initWorkflow(ui, sandbox.options(sandbox.root))).rejects.toThrow('must be empty');
 		expect(await readText(sandbox.library, 'sentinel')).toBe('keep');
 	});
 
@@ -259,9 +273,7 @@ describe('command workflows', () => {
 		expect(config.projects).toEqual(['clients/acme']);
 		const libraryProject = path.join(sandbox.library, 'clients', 'acme');
 		expect(await readdir(libraryProject)).toEqual(['remote-repo.txt']);
-		expect(await readText(libraryProject, 'remote-repo.txt')).toBe(
-			`${remote}\n`,
-		);
+		expect(await readText(libraryProject, 'remote-repo.txt')).toBe(`${remote}\n`);
 	});
 
 	it('selects among multiple remotes and can skip a local-only repository', async () => {
@@ -281,12 +293,7 @@ describe('command workflows', () => {
 
 		const config = await initWorkflow(ui, sandbox.options(sandbox.root));
 		expect(config.projects).toEqual(['a-remote']);
-		expect(
-			await readFile(
-				path.join(sandbox.library, 'a-remote', 'remote-repo.txt'),
-				'utf8',
-			),
-		).toBe(`${second}\n`);
+		expect(await readFile(path.join(sandbox.library, 'a-remote', 'remote-repo.txt'), 'utf8')).toBe(`${second}\n`);
 		await expect(stat(path.join(sandbox.library, 'z-local'))).rejects.toMatchObject({
 			code: 'ENOENT',
 		});
@@ -303,12 +310,8 @@ describe('command workflows', () => {
 
 		const summary = await addWorkflow(new FakeUi(), ['.'], sandbox.options(project));
 		expect(summary.copied).toEqual(['.env', 'config/local.json']);
-		expect(await readText(libraryProject, '.env')).toBe(
-			'TOKEN=secret',
-		);
-		expect(summary.skipped.some(value => value.includes('tracked.txt (tracked)'))).toBe(
-			true,
-		);
+		expect(await readText(libraryProject, '.env')).toBe('TOKEN=secret');
+		expect(summary.skipped.some(value => value.includes('tracked.txt (tracked)'))).toBe(true);
 		await expect(
 			addWorkflow(new FakeUi(), [path.join(project, '..', 'outside')], sandbox.options(project)),
 		).rejects.toThrow('escapes');
@@ -323,9 +326,7 @@ describe('command workflows', () => {
 		const summary = await addWorkflow(new FakeUi(), ['.env'], sandbox.options(alias));
 
 		expect(summary.copied).toEqual(['.env']);
-		expect(await readText(libraryProject, '.env')).toBe(
-			'TOKEN=secret',
-		);
+		expect(await readText(libraryProject, '.env')).toBe('TOKEN=secret');
 	});
 
 	it('returns a clear no-op for tracked-only add and rejects an empty path list', async () => {
@@ -334,9 +335,7 @@ describe('command workflows', () => {
 		const result = await addWorkflow(ui, ['tracked.txt'], sandbox.options(project));
 		expect(result.copied).toEqual([]);
 		expect(ui.messages.some(message => message.message.includes('No eligible'))).toBe(true);
-		await expect(
-			addWorkflow(ui, [], sandbox.options(project)),
-		).rejects.toMatchObject({exitCode: 2});
+		await expect(addWorkflow(ui, [], sandbox.options(project))).rejects.toMatchObject({exitCode: 2});
 	});
 
 	it('does not cross an unregistered nested Git repository during add', async () => {
@@ -347,9 +346,7 @@ describe('command workflows', () => {
 		const result = await addWorkflow(new FakeUi(), ['nested'], sandbox.options(project));
 		expect(result.copied).toEqual([]);
 		expect(result.skipped).toContain('nested (nested-project)');
-		await expect(
-			stat(path.join(libraryProject, 'nested', '.env')),
-		).rejects.toMatchObject({code: 'ENOENT'});
+		await expect(stat(path.join(libraryProject, 'nested', '.env'))).rejects.toMatchObject({code: 'ENOENT'});
 		const direct = await addWorkflow(new FakeUi(), ['nested/.env'], sandbox.options(project));
 		expect(direct.copied).toEqual([]);
 	});
@@ -364,24 +361,17 @@ describe('command workflows', () => {
 		await registerProjects(sandbox, []);
 		const ui = new FakeUi();
 		await addWorkflow(ui, ['.env'], sandbox.options(project));
-		expect((await loadConfig(sandbox)).projects).toEqual([
-			'project',
-		]);
-		expect(
-			await readText(libraryProject, 'remote-repo.txt'),
-		).toBe(`${remote}\n`);
+		expect((await loadConfig(sandbox)).projects).toEqual(['project']);
+		expect(await readText(libraryProject, 'remote-repo.txt')).toBe(`${remote}\n`);
 		expect(ui.messages.some(message => message.message.includes('Associated'))).toBe(true);
 	});
 
 	it('rejects an existing marker that no longer matches a configured remote', async () => {
 		const project = await configuredProject();
-		await writeRemoteMarker(
-			libraryProject,
-			'https://wrong.example/repo.git',
+		await writeRemoteMarker(libraryProject, 'https://wrong.example/repo.git');
+		await expect(addWorkflow(new FakeUi(), ['tracked.txt'], sandbox.options(project))).rejects.toThrow(
+			'does not match any configured Git remote',
 		);
-		await expect(
-			addWorkflow(new FakeUi(), ['tracked.txt'], sandbox.options(project)),
-		).rejects.toThrow('does not match any configured Git remote');
 	});
 
 	it.each(syncCommands)('%s rejects multiline remote configuration before marker or payload writes', async command => {
@@ -418,7 +408,9 @@ describe('command workflows', () => {
 		expect(result.skipped).toContain('tracked.txt (link)');
 		expect(ui.messages.some(item => item.message.includes('tracked.txt (link)'))).toBe(true);
 		expect(await readText(outside, 'sentinel')).toBe('preserve');
-		expect(await readText(command === 'push' ? library : project, 'payload')).toBe(command === 'push' ? 'local' : 'stored');
+		expect(await readText(command === 'push' ? library : project, 'payload')).toBe(
+			command === 'push' ? 'local' : 'stored',
+		);
 	});
 
 	it('push updates known payload, retains missing payload, prunes tracked data, and --all adds only non-ignored files', async () => {
@@ -436,22 +428,14 @@ describe('command workflows', () => {
 		const first = await pushWorkflow(new FakeUi({confirm: [true, true]}), false, sandbox.options(project));
 		expect(first.copied).toEqual(['.env']);
 		expect(first.removed).toEqual(['tracked.txt']);
-		expect(await readText(libraryProject, 'missing.env')).toBe(
-			'preserve',
-		);
+		expect(await readText(libraryProject, 'missing.env')).toBe('preserve');
 		await expect(stat(path.join(libraryProject, 'new.txt'))).rejects.toMatchObject({
 			code: 'ENOENT',
 		});
 
-		const second = await pushWorkflow(
-			new FakeUi({confirm: [true, true]}),
-			true,
-			sandbox.options(project),
-		);
+		const second = await pushWorkflow(new FakeUi({confirm: [true, true]}), true, sandbox.options(project));
 		expect(second.copied).toContain('new.txt');
-		expect(await readText(libraryProject, 'new.txt')).toBe(
-			'new file',
-		);
+		expect(await readText(libraryProject, 'new.txt')).toBe('new file');
 		await expect(stat(path.join(libraryProject, 'ignored.log'))).rejects.toMatchObject({
 			code: 'ENOENT',
 		});
@@ -461,12 +445,10 @@ describe('command workflows', () => {
 		const project = await configuredProject();
 		await writeFile(path.join(project, '.env'), 'new');
 		await writeFile(path.join(libraryProject, '.env'), 'old');
-		await expect(
-			pushWorkflow(new FakeUi({confirm: [false]}), false, sandbox.options(project)),
-		).rejects.toBeInstanceOf(CancelledError);
-		expect(await readText(libraryProject, '.env')).toBe(
-			'old',
+		await expect(pushWorkflow(new FakeUi({confirm: [false]}), false, sandbox.options(project))).rejects.toBeInstanceOf(
+			CancelledError,
 		);
+		expect(await readText(libraryProject, '.env')).toBe('old');
 	});
 
 	it('cancels --all when new files are declined', async () => {
@@ -475,9 +457,7 @@ describe('command workflows', () => {
 		await expect(
 			pushWorkflow(new FakeUi({confirm: [true, false]}), true, sandbox.options(project)),
 		).rejects.toBeInstanceOf(CancelledError);
-		await expect(
-			stat(path.join(libraryProject, 'new.txt')),
-		).rejects.toMatchObject({code: 'ENOENT'});
+		await expect(stat(path.join(libraryProject, 'new.txt'))).rejects.toMatchObject({code: 'ENOENT'});
 	});
 
 	it('previews the names of bulk additions before approval', async () => {
@@ -505,7 +485,8 @@ describe('command workflows', () => {
 	});
 
 	it.runIf(process.platform !== 'win32').each(['add', 'push', 'pull', 'list'])(
-		'%s refuses a project identity that aliases another project', async command => {
+		'%s refuses a project identity that aliases another project',
+		async command => {
 			const project = await configuredProject();
 			const ambiguous = path.join(sandbox.worktree, 'group\\project');
 			const other = path.join(sandbox.worktree, 'group', 'project');
@@ -518,9 +499,15 @@ describe('command workflows', () => {
 			await writeFile(path.join(stored, 'tracked.txt'), 'keep stored bytes');
 			const options = sandbox.options(ambiguous);
 			const ui = new FakeUi({confirm: [true]});
-			await expect(command === 'add' ? addWorkflow(ui, ['tracked.txt'], options)
-				: command === 'push' ? pushWorkflow(ui, false, options)
-				: command === 'pull' ? pullWorkflow(ui, options) : listWorkflow(ui, options)).rejects.toThrow(/cannot be represented/u);
+			await expect(
+				command === 'add'
+					? addWorkflow(ui, ['tracked.txt'], options)
+					: command === 'push'
+						? pushWorkflow(ui, false, options)
+						: command === 'pull'
+							? pullWorkflow(ui, options)
+							: listWorkflow(ui, options),
+			).rejects.toThrow(/cannot be represented/u);
 			expect(await readText(stored, 'tracked.txt')).toBe('keep stored bytes');
 			expect(await readText(other, 'tracked.txt')).toBe('other untracked source');
 			expect((await loadConfig(sandbox)).projects).toEqual(['project']);
@@ -539,7 +526,8 @@ describe('command workflows', () => {
 		const before = await stat(stored);
 		const ui = new FakeUi();
 		const options = sandbox.options(project);
-		const result = command === 'add' ? await addWorkflow(ui, ['same'], options) : await pushWorkflow(ui, false, options);
+		const result =
+			command === 'add' ? await addWorkflow(ui, ['same'], options) : await pushWorkflow(ui, false, options);
 		expect(result.copied).toEqual([]);
 		expect((await stat(stored)).mtimeMs).toBe(before.mtimeMs);
 		expect(ui.messagesOf('prompt:confirm')).toEqual([]);
@@ -571,9 +559,9 @@ describe('command workflows', () => {
 		const project = await configuredProject();
 		await writeFile(path.join(project, '.env'), 'worktree');
 		await writeFile(path.join(libraryProject, '.env'), 'library');
-		await expect(
-			pullWorkflow(new FakeUi({confirm: [false]}), sandbox.options(project)),
-		).rejects.toBeInstanceOf(CancelledError);
+		await expect(pullWorkflow(new FakeUi({confirm: [false]}), sandbox.options(project))).rejects.toBeInstanceOf(
+			CancelledError,
+		);
 		expect(await readText(project, '.env')).toBe('worktree');
 	});
 
@@ -581,9 +569,7 @@ describe('command workflows', () => {
 		const project = await configuredProject();
 		await mkdir(path.join(project, '.env'));
 		await writeFile(path.join(libraryProject, '.env'), 'library');
-		await expect(
-			pullWorkflow(new FakeUi(), sandbox.options(project)),
-		).rejects.toThrow('destination is a directory');
+		await expect(pullWorkflow(new FakeUi(), sandbox.options(project))).rejects.toThrow('destination is a directory');
 	});
 
 	it('does not rewrite identical local-only payload', async () => {
@@ -601,16 +587,7 @@ describe('command workflows', () => {
 		await git(source, 'remote', 'add', 'origin', remote);
 		await git(source, 'push', '-u', 'origin', 'main');
 		const project = path.join(sandbox.worktree, 'project');
-		await git(
-			sandbox.worktree,
-			'clone',
-			'-c',
-			'core.autocrlf=false',
-			'--branch',
-			'main',
-			remote,
-			project,
-		);
+		await git(sandbox.worktree, 'clone', '-c', 'core.autocrlf=false', '--branch', 'main', remote, project);
 		await mkdir(libraryProject, {recursive: true});
 		await writeRemoteMarker(libraryProject, remote);
 		await writeFile(path.join(libraryProject, '.env'), 'restored');
@@ -622,9 +599,7 @@ describe('command workflows', () => {
 		await git(source, 'push');
 
 		const result = await pullWorkflow(new FakeUi(), sandbox.options(project));
-		expect(await readText(project, 'tracked.txt')).toBe(
-			'remote update\n',
-		);
+		expect(await readText(project, 'tracked.txt')).toBe('remote update\n');
 		expect(await readText(project, '.env')).toBe('restored');
 		expect(result.copied).toEqual(['.env']);
 
@@ -634,15 +609,11 @@ describe('command workflows', () => {
 		await git(source, 'add', 'tracked.txt');
 		await git(source, 'commit', '-m', 'second remote update');
 		await git(source, 'push');
-		await expect(
-			pullWorkflow(new FakeUi({confirm: [false]}), sandbox.options(project)),
-		).rejects.toThrow('Git was updated');
-		expect(await readText(project, 'tracked.txt')).toBe(
-			'second remote update\n',
+		await expect(pullWorkflow(new FakeUi({confirm: [false]}), sandbox.options(project))).rejects.toThrow(
+			'Git was updated',
 		);
-		expect(await readText(project, '.env')).toBe(
-			'worktree second',
-		);
+		expect(await readText(project, 'tracked.txt')).toBe('second remote update\n');
+		expect(await readText(project, '.env')).toBe('worktree second');
 
 		await rm(path.join(project, '.env'));
 		await writeFile(path.join(source, '.env'), 'now remote tracked');
@@ -650,13 +621,9 @@ describe('command workflows', () => {
 		await git(source, 'commit', '-m', 'track environment');
 		await git(source, 'push');
 		const trackingResult = await pullWorkflow(new FakeUi(), sandbox.options(project));
-		expect(await readText(project, '.env')).toBe(
-			'now remote tracked',
-		);
+		expect(await readText(project, '.env')).toBe('now remote tracked');
 		expect(trackingResult.removed).toContain('.env');
-		await expect(
-			stat(path.join(libraryProject, '.env')),
-		).rejects.toMatchObject({code: 'ENOENT'});
+		await expect(stat(path.join(libraryProject, '.env'))).rejects.toMatchObject({code: 'ENOENT'});
 	});
 
 	it('preserves both mirrors and stops before pruning when Git would overwrite ignored payload', async () => {
@@ -690,20 +657,25 @@ describe('command workflows', () => {
 		expect(ui.messagesOf('success')).toEqual([]);
 	});
 
-	it.runIf(process.platform !== 'win32')('initializes and pulls from a local remote whose path ends in a space', async () => {
-		const project = path.join(sandbox.worktree, 'project');
-		await initRepository(project);
-		const original = await createBareRemote(sandbox.root);
-		const remote = `${original} `;
-		await rename(original, remote);
-		await git(project, 'remote', 'add', 'origin', remote);
-		await git(project, 'push', '-u', 'origin', 'main');
-		await initWorkflow(new FakeUi({select: ['existing'], text: [sandbox.library, sandbox.worktree]}), {configPath: sandbox.configPath});
-		expect(await readText(libraryProject, 'remote-repo.txt')).toBe(`${remote}\n`);
-		await writeFile(path.join(libraryProject, 'private'), 'restore me');
-		expect((await pullWorkflow(new FakeUi(), sandbox.options(project))).copied).toEqual(['private']);
-		expect(await readText(project, 'private')).toBe('restore me');
-	});
+	it.runIf(process.platform !== 'win32')(
+		'initializes and pulls from a local remote whose path ends in a space',
+		async () => {
+			const project = path.join(sandbox.worktree, 'project');
+			await initRepository(project);
+			const original = await createBareRemote(sandbox.root);
+			const remote = `${original} `;
+			await rename(original, remote);
+			await git(project, 'remote', 'add', 'origin', remote);
+			await git(project, 'push', '-u', 'origin', 'main');
+			await initWorkflow(new FakeUi({select: ['existing'], text: [sandbox.library, sandbox.worktree]}), {
+				configPath: sandbox.configPath,
+			});
+			expect(await readText(libraryProject, 'remote-repo.txt')).toBe(`${remote}\n`);
+			await writeFile(path.join(libraryProject, 'private'), 'restore me');
+			expect((await pullWorkflow(new FakeUi(), sandbox.options(project))).copied).toEqual(['private']);
+			expect(await readText(project, 'private')).toBe('restore me');
+		},
+	);
 
 	it('lists only current-project payload and hides nested projects and metadata', async () => {
 		const project = await configuredProject();
@@ -712,24 +684,17 @@ describe('command workflows', () => {
 		await mkdir(path.join(libraryProject, 'nested'), {recursive: true});
 		await writeFile(path.join(libraryProject, '.env'), 'parent');
 		await writeFile(path.join(libraryProject, 'remote-repo.txt'), 'url\n');
-		await writeFile(
-			path.join(libraryProject, 'nested', 'nested.env'),
-			'child',
-		);
+		await writeFile(path.join(libraryProject, 'nested', 'nested.env'), 'child');
 		await registerProjects(sandbox, ['project', 'project/nested']);
 		const ui = new FakeUi();
-		expect(
-			await listWorkflow(ui, sandbox.options(project)),
-		).toEqual(['.env']);
+		expect(await listWorkflow(ui, sandbox.options(project))).toEqual(['.env']);
 		expect(ui.messages.map(message => message.message)).toContain('.env');
 	});
 
 	it('reports an empty payload list', async () => {
 		const project = await configuredProject();
 		const ui = new FakeUi();
-		expect(
-			await listWorkflow(ui, sandbox.options(project)),
-		).toEqual([]);
+		expect(await listWorkflow(ui, sandbox.options(project))).toEqual([]);
 		expect(ui.messages.some(message => message.message.includes('No payload'))).toBe(true);
 	});
 
@@ -741,18 +706,21 @@ describe('command workflows', () => {
 		expect(await readText(libraryProject, 'Secret.env')).toBe('payload');
 	});
 
-	it.runIf(process.platform === 'win32').each([false, true])('bulk push recognizes existing payload with different casing (identical: %s)', async identical => {
-		const project = await configuredProject();
-		await git(project, 'remote', 'add', 'origin', 'https://example.invalid/repo.git');
-		await writeFile(path.join(project, 'Secret.env'), 'current');
-		await writeFile(path.join(libraryProject, 'secret.env'), identical ? 'current' : 'old');
-		const ui = new FakeUi({confirm: [true]});
-		const result = await pushWorkflow(ui, true, sandbox.options(project));
-		expect(result.copied).toEqual(identical ? [] : ['secret.env']);
-		expect(ui.messages.some(item => item.message.startsWith('New untracked files'))).toBe(false);
-		expect(ui.messagesOf('prompt:confirm')).toHaveLength(identical ? 0 : 1);
-		expect(await readText(libraryProject, 'secret.env')).toBe('current');
-	});
+	it.runIf(process.platform === 'win32').each([false, true])(
+		'bulk push recognizes existing payload with different casing (identical: %s)',
+		async identical => {
+			const project = await configuredProject();
+			await git(project, 'remote', 'add', 'origin', 'https://example.invalid/repo.git');
+			await writeFile(path.join(project, 'Secret.env'), 'current');
+			await writeFile(path.join(libraryProject, 'secret.env'), identical ? 'current' : 'old');
+			const ui = new FakeUi({confirm: [true]});
+			const result = await pushWorkflow(ui, true, sandbox.options(project));
+			expect(result.copied).toEqual(identical ? [] : ['secret.env']);
+			expect(ui.messages.some(item => item.message.startsWith('New untracked files'))).toBe(false);
+			expect(ui.messagesOf('prompt:confirm')).toHaveLength(identical ? 0 : 1);
+			expect(await readText(libraryProject, 'secret.env')).toBe('current');
+		},
+	);
 
 	it.runIf(process.platform === 'win32')('declining a case-aliased overwrite preserves library payload', async () => {
 		const project = await configuredProject();
@@ -765,19 +733,23 @@ describe('command workflows', () => {
 		expect(await readText(libraryProject, 'secret.env')).toBe('keep');
 	});
 
-	it.runIf(process.platform !== 'win32').each(['add', 'push'])('%s preserves distinct case-sensitive payload names', async command => {
-		const project = await configuredProject();
-		await writeFile(path.join(project, 'Secret.env'), 'upper');
-		await writeFile(path.join(project, 'secret.env'), 'lower');
-		const ui = new FakeUi({confirm: [true, true]});
-		const options = sandbox.options(project);
-		const result = command === 'add'
-			? await addWorkflow(ui, ['Secret.env', 'secret.env', '.'], options)
-			: await pushWorkflow(ui, true, options);
-		expect(result.copied).toEqual(['Secret.env', 'secret.env']);
-		expect(await readText(libraryProject, 'Secret.env')).toBe('upper');
-		expect(await readText(libraryProject, 'secret.env')).toBe('lower');
-	});
+	it.runIf(process.platform !== 'win32').each(['add', 'push'])(
+		'%s preserves distinct case-sensitive payload names',
+		async command => {
+			const project = await configuredProject();
+			await writeFile(path.join(project, 'Secret.env'), 'upper');
+			await writeFile(path.join(project, 'secret.env'), 'lower');
+			const ui = new FakeUi({confirm: [true, true]});
+			const options = sandbox.options(project);
+			const result =
+				command === 'add'
+					? await addWorkflow(ui, ['Secret.env', 'secret.env', '.'], options)
+					: await pushWorkflow(ui, true, options);
+			expect(result.copied).toEqual(['Secret.env', 'secret.env']);
+			expect(await readText(libraryProject, 'Secret.env')).toBe('upper');
+			expect(await readText(libraryProject, 'secret.env')).toBe('lower');
+		},
+	);
 
 	it('formats byte previews compactly', () => {
 		expect(formatBytes(42)).toBe('42 B');
@@ -796,9 +768,14 @@ describe('command workflows', () => {
 		await writeFile(path.join(project, 'sentinel'), 'worktree');
 		const options = sandbox.options(project);
 		const ui = new FakeUi({confirm: [true, true]});
-		const operation = command === 'add' ? addWorkflow(ui, ['sentinel'], options)
-			: command === 'push' ? pushWorkflow(ui, false, options)
-			: command === 'pull' ? pullWorkflow(ui, options) : listWorkflow(ui, options);
+		const operation =
+			command === 'add'
+				? addWorkflow(ui, ['sentinel'], options)
+				: command === 'push'
+					? pushWorkflow(ui, false, options)
+					: command === 'pull'
+						? pullWorkflow(ui, options)
+						: listWorkflow(ui, options);
 		await expect(operation).rejects.toThrow(/link|junction/u);
 		expect(await readText(outside, 'sentinel')).toBe('outside');
 	});
@@ -811,7 +788,9 @@ describe('command workflows', () => {
 		await linkDirectory(outside, path.join(project, 'linked'));
 		await mkdir(path.join(libraryProject, 'linked'));
 		await writeFile(path.join(libraryProject, 'linked', 'secret'), 'original');
-		await expect(pushWorkflow(new FakeUi({confirm: [true]}), false, sandbox.options(project))).rejects.toThrow(/link|junction/u);
+		await expect(pushWorkflow(new FakeUi({confirm: [true]}), false, sandbox.options(project))).rejects.toThrow(
+			/link|junction/u,
+		);
 		expect(await readText(libraryProject, 'linked', 'secret')).toBe('original');
 	});
 
@@ -842,7 +821,6 @@ describe('command workflows', () => {
 		await expect(stat(path.join(outside, 'secret'))).rejects.toMatchObject({code: 'ENOENT'});
 	});
 
-
 	it('rejects a library junction above the project before writing its remote marker', async () => {
 		const project = path.join(sandbox.worktree, 'group', 'project');
 		await initRepository(project);
@@ -852,69 +830,88 @@ describe('command workflows', () => {
 		await mkdir(path.join(outside, 'project'), {recursive: true});
 		await linkDirectory(outside, path.join(sandbox.library, 'group'));
 		await registerProjects(sandbox, []);
-		await expect(addWorkflow(new FakeUi(), ['tracked.txt'], sandbox.options(project))).rejects.toThrow(/link|junction/u);
+		await expect(addWorkflow(new FakeUi(), ['tracked.txt'], sandbox.options(project))).rejects.toThrow(
+			/link|junction/u,
+		);
 		expect(await readdir(path.join(outside, 'project'))).toEqual([]);
 		expect((await loadConfig(sandbox)).projects).toEqual([]);
 	});
 
-	it.each(['add', 'push', 'pull', 'list'].flatMap(command =>
-		['ancestor', 'root'].map(boundary => ({command, boundary})),
-	))('$command refuses a project mapped inside an independent library Git repository at $boundary', async ({command, boundary}) => {
-		const project = path.join(sandbox.worktree, 'group', 'project');
-		await initRepository(project, {commit: false});
-		await git(project, 'remote', 'add', 'origin', 'https://example.invalid/repo.git');
-		await writeFile(path.join(project, 'private'), 'worktree payload');
-		const stored = path.join(sandbox.library, 'group', 'project');
-		await mkdir(stored, {recursive: true});
-		await mkdir(path.join(boundary === 'ancestor' ? path.dirname(stored) : stored, '.git'));
-		await writeFile(path.join(stored, 'private'), 'independent payload');
-		await registerProjects(sandbox, ['group/project']);
-		const options = sandbox.options(project);
-		const ui = new FakeUi({confirm: [true, true]});
-		await expect(command === 'add' ? addWorkflow(ui, ['private'], options)
-			: command === 'push' ? pushWorkflow(ui, false, options)
-			: command === 'pull' ? pullWorkflow(ui, options) : listWorkflow(ui, options)).rejects.toThrow('nested Git project');
-		expect(await readText(stored, 'private')).toBe('independent payload');
-		expect(await readText(project, 'private')).toBe('worktree payload');
-		expect(await readdir(stored)).toEqual(boundary === 'ancestor' ? ['private'] : ['.git', 'private']);
-	});
+	it.each(
+		['add', 'push', 'pull', 'list'].flatMap(command => ['ancestor', 'root'].map(boundary => ({command, boundary}))),
+	)(
+		'$command refuses a project mapped inside an independent library Git repository at $boundary',
+		async ({command, boundary}) => {
+			const project = path.join(sandbox.worktree, 'group', 'project');
+			await initRepository(project, {commit: false});
+			await git(project, 'remote', 'add', 'origin', 'https://example.invalid/repo.git');
+			await writeFile(path.join(project, 'private'), 'worktree payload');
+			const stored = path.join(sandbox.library, 'group', 'project');
+			await mkdir(stored, {recursive: true});
+			await mkdir(path.join(boundary === 'ancestor' ? path.dirname(stored) : stored, '.git'));
+			await writeFile(path.join(stored, 'private'), 'independent payload');
+			await registerProjects(sandbox, ['group/project']);
+			const options = sandbox.options(project);
+			const ui = new FakeUi({confirm: [true, true]});
+			await expect(
+				command === 'add'
+					? addWorkflow(ui, ['private'], options)
+					: command === 'push'
+						? pushWorkflow(ui, false, options)
+						: command === 'pull'
+							? pullWorkflow(ui, options)
+							: listWorkflow(ui, options),
+			).rejects.toThrow('nested Git project');
+			expect(await readText(stored, 'private')).toBe('independent payload');
+			expect(await readText(project, 'private')).toBe('worktree payload');
+			expect(await readdir(stored)).toEqual(boundary === 'ancestor' ? ['private'] : ['.git', 'private']);
+		},
+	);
 
-	it.each(['init', 'add'])('%s rejects reserved project identities before storing metadata or payload', async command => {
-		const project = path.join(sandbox.worktree, 'remote-repo.txt');
-		await initRepository(project, {commit: false});
-		await writeFile(path.join(project, 'private'), 'worktree payload');
-		if (command === 'add') {
-			await mkdir(sandbox.library);
-			await registerProjects(sandbox, []);
-		}
-		const ui = new FakeUi({select: ['existing'], text: [sandbox.library, sandbox.worktree], confirm: [true]});
-		const options = sandbox.options(project);
-		await expect(command === 'init' ? initWorkflow(ui, options) : addWorkflow(ui, ['private'], options)).rejects.toThrow('reserved');
-		expect(await readText(project, 'private')).toBe('worktree payload');
-		if (command === 'add') {
-			expect(await readdir(sandbox.library)).toEqual([]);
-			expect((await loadConfig(sandbox)).projects).toEqual([]);
-		} else {
-			await expect(stat(sandbox.library)).rejects.toMatchObject({code: 'ENOENT'});
-			await expect(stat(sandbox.configPath)).rejects.toMatchObject({code: 'ENOENT'});
-		}
-	});
+	it.each(['init', 'add'])(
+		'%s rejects reserved project identities before storing metadata or payload',
+		async command => {
+			const project = path.join(sandbox.worktree, 'remote-repo.txt');
+			await initRepository(project, {commit: false});
+			await writeFile(path.join(project, 'private'), 'worktree payload');
+			if (command === 'add') {
+				await mkdir(sandbox.library);
+				await registerProjects(sandbox, []);
+			}
+			const ui = new FakeUi({select: ['existing'], text: [sandbox.library, sandbox.worktree], confirm: [true]});
+			const options = sandbox.options(project);
+			await expect(
+				command === 'init' ? initWorkflow(ui, options) : addWorkflow(ui, ['private'], options),
+			).rejects.toThrow('reserved');
+			expect(await readText(project, 'private')).toBe('worktree payload');
+			if (command === 'add') {
+				expect(await readdir(sandbox.library)).toEqual([]);
+				expect((await loadConfig(sandbox)).projects).toEqual([]);
+			} else {
+				await expect(stat(sandbox.library)).rejects.toMatchObject({code: 'ENOENT'});
+				await expect(stat(sandbox.configPath)).rejects.toMatchObject({code: 'ENOENT'});
+			}
+		},
+	);
 
-	it.each(['push', 'pull'])('%s preserves an unregistered child inside an indexed file replaced by a directory', async command => {
-		const project = await configuredProject();
-		await rm(path.join(project, 'tracked.txt'));
-		const child = path.join(project, 'tracked.txt', 'child');
-		await initRepository(child, {commit: false});
-		const stored = path.join(libraryProject, 'tracked.txt', 'child', 'private');
-		await mkdir(path.dirname(stored), {recursive: true});
-		await writeFile(stored, 'child payload');
-		const options = sandbox.options(project);
-		const ui = new FakeUi({confirm: [true]});
-		const result = command === 'push' ? await pushWorkflow(ui, false, options) : await pullWorkflow(ui, options);
-		expect(result.removed).toEqual([]);
-		expect(result.copied).toEqual([]);
-		expect(await readFile(stored, 'utf8')).toBe('child payload');
-	});
+	it.each(['push', 'pull'])(
+		'%s preserves an unregistered child inside an indexed file replaced by a directory',
+		async command => {
+			const project = await configuredProject();
+			await rm(path.join(project, 'tracked.txt'));
+			const child = path.join(project, 'tracked.txt', 'child');
+			await initRepository(child, {commit: false});
+			const stored = path.join(libraryProject, 'tracked.txt', 'child', 'private');
+			await mkdir(path.dirname(stored), {recursive: true});
+			await writeFile(stored, 'child payload');
+			const options = sandbox.options(project);
+			const ui = new FakeUi({confirm: [true]});
+			const result = command === 'push' ? await pushWorkflow(ui, false, options) : await pullWorkflow(ui, options);
+			expect(result.removed).toEqual([]);
+			expect(result.copied).toEqual([]);
+			expect(await readFile(stored, 'utf8')).toBe('child payload');
+		},
+	);
 
 	it('preserves a library submodule directory when pruning its indexed gitlink', async () => {
 		const project = await configuredProject();
@@ -939,7 +936,6 @@ describe('command workflows', () => {
 		expect(result.copied).toEqual([]);
 		await expect(stat(path.join(libraryProject, 'secret.env'))).rejects.toMatchObject({code: 'ENOENT'});
 	});
-
 
 	it('preserves an uninitialized indexed submodule in every parent workflow', async () => {
 		const project = await configuredProject();
@@ -1052,7 +1048,10 @@ describe('command workflows', () => {
 		await writeFile(path.join(libraryProject, '.env'), 'library');
 		const controller = new AbortController();
 		const ui = new FakeUi({signal: controller.signal});
-		ui.confirm = async () => {controller.abort(new CancelledError()); return true;};
+		ui.confirm = async () => {
+			controller.abort(new CancelledError());
+			return true;
+		};
 		await expect(pullWorkflow(ui, sandbox.options(project))).rejects.toBeInstanceOf(CancelledError);
 		expect(await readText(project, '.env')).toBe('worktree');
 	});
@@ -1083,11 +1082,14 @@ describe('command workflows', () => {
 		await writeFile(path.join(stored, 'tracked.txt'), 'old tracked payload');
 		const ui = new FakeUi({confirm: command === 'push' ? [true, false] : [false]});
 		const options = sandbox.options(project);
-		await expect(command === 'add' ? addWorkflow(ui, ['a-new', 'z-existing'], options) : pushWorkflow(ui, true, options)).rejects.toBeInstanceOf(CancelledError);
+		await expect(
+			command === 'add' ? addWorkflow(ui, ['a-new', 'z-existing'], options) : pushWorkflow(ui, true, options),
+		).rejects.toBeInstanceOf(CancelledError);
 		expect(await readText(stored, 'z-existing')).toBe('preserve');
 		await expect(stat(path.join(stored, 'a-new'))).rejects.toMatchObject({code: 'ENOENT'});
 		expect(ui.messages.some(item => item.kind === 'warning' && item.message.includes('z-existing'))).toBe(true);
-		if (command === 'push') await expect(stat(path.join(stored, 'tracked.txt'))).rejects.toMatchObject({code: 'ENOENT'});
+		if (command === 'push')
+			await expect(stat(path.join(stored, 'tracked.txt'))).rejects.toMatchObject({code: 'ENOENT'});
 		else expect(await readText(stored, 'tracked.txt')).toBe('old tracked payload');
 	});
 
@@ -1099,29 +1101,34 @@ describe('command workflows', () => {
 		await mkdir(path.join(stored, 'z-conflict'));
 		const options = sandbox.options(project);
 		const ui = new FakeUi({confirm: [true, true]});
-		await expect(command === 'add' ? addWorkflow(ui, ['a-new', 'z-conflict'], options) : pushWorkflow(ui, true, options)).rejects.toThrow(/non-file|directory/u);
+		await expect(
+			command === 'add' ? addWorkflow(ui, ['a-new', 'z-conflict'], options) : pushWorkflow(ui, true, options),
+		).rejects.toThrow(/non-file|directory/u);
 		await expect(stat(path.join(stored, 'a-new'))).rejects.toMatchObject({code: 'ENOENT'});
 	});
 
-	it.each(['add', 'push'])('%s confirms replacements once and leaves identical files out of the preview', async command => {
-		const project = await configuredProject();
-		await git(project, 'remote', 'add', 'origin', 'https://example.invalid/repo.git');
-		const stored = libraryProject;
-		for (const name of ['first', 'second', 'same']) {
-			await writeFile(path.join(project, name), 'new');
-			await writeFile(path.join(stored, name), name === 'same' ? 'new' : 'old');
-		}
-		const ui = new FakeUi({confirm: [true]});
-		const options = sandbox.options(project);
-		if (command === 'add') await addWorkflow(ui, ['first', 'second', 'same'], options);
-		else await pushWorkflow(ui, false, options);
-		expect(ui.messagesOf('prompt:confirm')).toHaveLength(1);
-		const preview = ui.messages.find(item => item.message.startsWith('Will overwrite'))?.message;
-		expect(preview).toContain('2 differing');
-		expect(preview).toContain('first\nsecond');
-		expect(preview).not.toContain('same');
-		for (const name of ['first', 'second', 'same']) expect(await readText(stored, name)).toBe('new');
-	});
+	it.each(['add', 'push'])(
+		'%s confirms replacements once and leaves identical files out of the preview',
+		async command => {
+			const project = await configuredProject();
+			await git(project, 'remote', 'add', 'origin', 'https://example.invalid/repo.git');
+			const stored = libraryProject;
+			for (const name of ['first', 'second', 'same']) {
+				await writeFile(path.join(project, name), 'new');
+				await writeFile(path.join(stored, name), name === 'same' ? 'new' : 'old');
+			}
+			const ui = new FakeUi({confirm: [true]});
+			const options = sandbox.options(project);
+			if (command === 'add') await addWorkflow(ui, ['first', 'second', 'same'], options);
+			else await pushWorkflow(ui, false, options);
+			expect(ui.messagesOf('prompt:confirm')).toHaveLength(1);
+			const preview = ui.messages.find(item => item.message.startsWith('Will overwrite'))?.message;
+			expect(preview).toContain('2 differing');
+			expect(preview).toContain('first\nsecond');
+			expect(preview).not.toContain('same');
+			for (const name of ['first', 'second', 'same']) expect(await readText(stored, name)).toBe('new');
+		},
+	);
 
 	it.each(['add', 'push'])('%s stops when cancellation follows library overwrite approval', async command => {
 		const project = await configuredProject();
@@ -1131,10 +1138,14 @@ describe('command workflows', () => {
 		await writeFile(destination, 'old');
 		const controller = new AbortController();
 		const ui = new FakeUi({signal: controller.signal});
-		ui.confirm = async () => {controller.abort(new CancelledError()); return true;};
+		ui.confirm = async () => {
+			controller.abort(new CancelledError());
+			return true;
+		};
 		const options = sandbox.options(project);
-		await expect(command === 'add' ? addWorkflow(ui, ['.env'], options) : pushWorkflow(ui, false, options)).rejects.toBeInstanceOf(CancelledError);
+		await expect(
+			command === 'add' ? addWorkflow(ui, ['.env'], options) : pushWorkflow(ui, false, options),
+		).rejects.toBeInstanceOf(CancelledError);
 		expect(await readFile(destination, 'utf8')).toBe('old');
 	});
-
 });

@@ -1,13 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {
-	lstat,
-	mkdir,
-	readdir,
-	realpath,
-	rename,
-	rm,
-	rmdir,
-} from 'node:fs/promises';
+import {lstat, mkdir, readdir, realpath, rename, rm, rmdir} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -47,13 +39,27 @@ import {
 	removeTrackedLibraryPaths,
 	walkRegularFiles,
 } from './filesystem.js';
-import {createNestedProjectMatcher, decodePathBytes, fromPortablePath, isPathInside, isReservedPayloadPath, payloadPathIdentity, sortPayloadPaths} from './path-policy.js';
+import {
+	createNestedProjectMatcher,
+	decodePathBytes,
+	fromPortablePath,
+	isPathInside,
+	isReservedPayloadPath,
+	payloadPathIdentity,
+	sortPayloadPaths,
+} from './path-policy.js';
 import {
 	createTrackedPathMatcher,
 	discoverGitRepositories,
 	findGitRoot,
 	getRemotes,
-	effectiveAddress, fetchTrackingBranch, GitRepositoryNotFoundError, inspectPullPreflight, PullPreflightError, readBranchTracking, runGit,
+	effectiveAddress,
+	fetchTrackingBranch,
+	GitRepositoryNotFoundError,
+	inspectPullPreflight,
+	PullPreflightError,
+	readBranchTracking,
+	runGit,
 	getTrackedFileSet,
 	getUntrackedNonIgnoredFiles,
 	getUntrackedNonIgnoredFileSet,
@@ -100,7 +106,12 @@ export interface SyncReview {
 }
 
 export function isReviewSelection(plan: SyncReview, value: unknown): value is string[] {
-	if (!Array.isArray(value) || !value.length || value.length > plan.create.length + plan.replace.length + plan.removeFromLibrary.length) return false;
+	if (
+		!Array.isArray(value) ||
+		!value.length ||
+		value.length > plan.create.length + plan.replace.length + plan.removeFromLibrary.length
+	)
+		return false;
 	const available = new Set([...plan.create, ...plan.replace, ...plan.removeFromLibrary]);
 	for (const file of value) {
 		if (typeof file !== 'string' || !available.delete(file)) return false;
@@ -122,8 +133,15 @@ export interface WorkflowOptions extends ConfigPathOptions {
 
 function checkSelectedProject(options: WorkflowOptions, config: RepoLibConfig, gitRoot: string): void {
 	const selected = options.selectedProject;
-	if (selected && (selected.root !== gitRoot || selected.libraryRoot !== config.libraryRoot || selected.worktreeRoot !== config.worktreeRoot)) {
-		throw new RepoLibError('The selected project or workspace changed. Reload the library and select the project again.');
+	if (
+		selected &&
+		(selected.root !== gitRoot ||
+			selected.libraryRoot !== config.libraryRoot ||
+			selected.worktreeRoot !== config.worktreeRoot)
+	) {
+		throw new RepoLibError(
+			'The selected project or workspace changed. Reload the library and select the project again.',
+		);
 	}
 }
 
@@ -192,7 +210,11 @@ async function ensureDirectory(target: string, label: string) {
 	return readDirectoryIdentity(target, label);
 }
 
-async function assertInitDirectoryIdentity(target: string, expected: {dev: bigint; ino: bigint}, label: string): Promise<void> {
+async function assertInitDirectoryIdentity(
+	target: string,
+	expected: {dev: bigint; ino: bigint},
+	label: string,
+): Promise<void> {
 	await assertSafePath(target, target, {allowRoot: true, allowMissing: false});
 	const current = await readDirectoryIdentity(target, label);
 	if (current.dev !== expected.dev || current.ino !== expected.ino) {
@@ -233,11 +255,17 @@ function uniqueRemotes(remotes: readonly GitRemote[]): GitRemote[] {
 
 function assertDesktopMarkerAddress(address: string) {
 	if (displayRemoteAddress(address) !== address) {
-		throw new RepoLibError('Choose a fetch address without embedded credentials or hidden parameters before saving it to the library.');
+		throw new RepoLibError(
+			'Choose a fetch address without embedded credentials or hidden parameters before saving it to the library.',
+		);
 	}
 }
 
-async function selectRemote(ui: WorkflowUi, remotes: readonly GitRemote[], message = 'Select the remote repository to associate with this project'): Promise<GitRemote> {
+async function selectRemote(
+	ui: WorkflowUi,
+	remotes: readonly GitRemote[],
+	message = 'Select the remote repository to associate with this project',
+): Promise<GitRemote> {
 	const candidates = uniqueRemotes(remotes);
 	if (candidates.length === 0) {
 		throw new RepoLibError('No Git remotes are available.');
@@ -283,9 +311,7 @@ async function activeProject(
 	const [remotes, markerUrl, trackedFiles] = await drainAll([
 		getRemotes({gitRoot}, ui.signal),
 		readRemoteMarker(paths.libraryPath),
-		includeTrackedFiles
-			? getTrackedFileSet({gitRoot}, ui.signal)
-			: Promise.resolve(undefined),
+		includeTrackedFiles ? getTrackedFileSet({gitRoot}, ui.signal) : Promise.resolve(undefined),
 	] as const);
 	ui.signal?.throwIfAborted();
 	let remoteUrl = markerUrl;
@@ -306,7 +332,11 @@ async function activeProject(
 			await writeRemoteMarker(paths.libraryPath, remoteUrl, {exclusive: true});
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-				throw new RepoLibError('Remote association changed during registration; its current contents were preserved. Retry after other writers have stopped.', 1, {cause: error});
+				throw new RepoLibError(
+					'Remote association changed during registration; its current contents were preserved. Retry after other writers have stopped.',
+					1,
+					{cause: error},
+				);
 			}
 			throw error;
 		}
@@ -316,11 +346,7 @@ async function activeProject(
 	ui.signal?.throwIfAborted();
 	await assertLibraryProjectPath(config, paths.libraryPath);
 	if (!isRegisteredProject(config, relativePath)) {
-		config = await saveConfig(
-			{...config, projects: [...config.projects, relativePath]},
-			options,
-			config,
-		);
+		config = await saveConfig({...config, projects: [...config.projects, relativePath]}, options, config);
 	}
 
 	return {
@@ -356,8 +382,11 @@ async function repositorySettings(options: WorkflowOptions, signal?: AbortSignal
 		return readDirectoryIdentity(decodePathBytes(stdout).replace(/\r?\n$/u, ''), 'Git directory');
 	};
 	const [marker, remotes, tracking, directory, gitDirectory] = await drainAll([
-		readRemoteMarker(context.libraryPath), getRemotes(context, signal), readBranchTracking(context, signal),
-		readDirectoryIdentity(context.gitRoot, 'Checkout'), readGitDirectory(),
+		readRemoteMarker(context.libraryPath),
+		getRemotes(context, signal),
+		readBranchTracking(context, signal),
+		readDirectoryIdentity(context.gitRoot, 'Checkout'),
+		readGitDirectory(),
 	] as const);
 	return {config, context, marker, remotes: uniqueRemotes(remotes), tracking, directory, gitDirectory};
 }
@@ -373,9 +402,12 @@ export interface RepositoryInfo {
 
 export async function repositoryInfoWorkflow(options: WorkflowOptions, signal?: AbortSignal): Promise<RepositoryInfo> {
 	const {context, marker, remotes, tracking} = await repositorySettings(options, signal);
-	let status = remotes.length ? 'Choose a restore source.' : 'Local only. Restore copies private files without updating tracked source.';
+	let status = remotes.length
+		? 'Choose a restore source.'
+		: 'Local only. Restore copies private files without updating tracked source.';
 	let ready = false;
-	if (marker && !remotes.some(remote => remote.url === marker)) status = 'Saved source is missing from Git. Choose a configured restore source.';
+	if (marker && !remotes.some(remote => remote.url === marker))
+		status = 'Saved source is missing from Git. Choose a configured restore source.';
 	else if (marker) {
 		try {
 			await inspectPullPreflight(context, marker, signal);
@@ -386,14 +418,29 @@ export async function repositoryInfoWorkflow(options: WorkflowOptions, signal?: 
 			status = error.message;
 		}
 	}
-	return {branch: tracking.branch ?? null, upstream: tracking.upstream ?? null, source: marker ? displayRemoteAddress(marker) : null,
-		remotes: remotes.map(remote => ({name: remote.name, address: displayRemoteAddress(remote.url), selected: remote.url === marker})), status, ready};
+	return {
+		branch: tracking.branch ?? null,
+		upstream: tracking.upstream ?? null,
+		source: marker ? displayRemoteAddress(marker) : null,
+		remotes: remotes.map(remote => ({
+			name: remote.name,
+			address: displayRemoteAddress(remote.url),
+			selected: remote.url === marker,
+		})),
+		status,
+		ready,
+	};
 }
 
-async function checkedAddress(cwd: string | {gitRoot: string}, input: string, config: RepoLibConfig, signal?: AbortSignal) {
+async function checkedAddress(
+	cwd: string | {gitRoot: string},
+	input: string,
+	config: RepoLibConfig,
+	signal?: AbortSignal,
+) {
 	const address = connectionAddress(input);
 	const effective = connectionAddress(await effectiveAddress(cwd, address, signal));
-	if (address !== effective && await effectiveAddress(cwd, effective, signal) !== effective) {
+	if (address !== effective && (await effectiveAddress(cwd, effective, signal)) !== effective) {
 		throw new RepoLibError('Git would redirect this source again. Choose its final fetch URL.');
 	}
 	const local = /^file:\/\//iu.test(effective) ? fileURLToPath(effective) : effective;
@@ -403,15 +450,26 @@ async function checkedAddress(cwd: string | {gitRoot: string}, input: string, co
 	return {address, effective};
 }
 
-export async function configureRemoteWorkflow(ui: WorkflowUi, action: 'addRemote' | 'chooseRemote' | 'setUpstream', options: WorkflowOptions) {
+export async function configureRemoteWorkflow(
+	ui: WorkflowUi,
+	action: 'addRemote' | 'chooseRemote' | 'setUpstream',
+	options: WorkflowOptions,
+) {
 	const initial = await repositorySettings(options, ui.signal);
 	const {context, config, marker} = initial;
 	const current = async () => {
 		const fresh = await repositorySettings(options, ui.signal);
-		if (fresh.config.libraryRoot !== config.libraryRoot || fresh.config.worktreeRoot !== config.worktreeRoot ||
-			fresh.context.gitRoot !== context.gitRoot || fresh.directory.dev !== initial.directory.dev || fresh.directory.ino !== initial.directory.ino ||
-			fresh.gitDirectory.dev !== initial.gitDirectory.dev || fresh.gitDirectory.ino !== initial.gitDirectory.ino ||
-			fresh.marker !== marker) throw new RepoLibError('Project or restore source changed. Reopen repository settings.');
+		if (
+			fresh.config.libraryRoot !== config.libraryRoot ||
+			fresh.config.worktreeRoot !== config.worktreeRoot ||
+			fresh.context.gitRoot !== context.gitRoot ||
+			fresh.directory.dev !== initial.directory.dev ||
+			fresh.directory.ino !== initial.directory.ino ||
+			fresh.gitDirectory.dev !== initial.gitDirectory.dev ||
+			fresh.gitDirectory.ino !== initial.gitDirectory.ino ||
+			fresh.marker !== marker
+		)
+			throw new RepoLibError('Project or restore source changed. Reopen repository settings.');
 		ui.signal?.throwIfAborted();
 		return fresh;
 	};
@@ -420,63 +478,127 @@ export async function configureRemoteWorkflow(ui: WorkflowUi, action: 'addRemote
 		if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u.test(name) || name.endsWith('.lock') || name.includes('..')) {
 			throw new RepoLibError('Use a Git remote name made of letters, digits, dots, underscores or dashes.');
 		}
-		if (initial.remotes.some(remote => remote.name === name)) throw new RepoLibError('That remote name already exists.');
-		const input = await ui.text('Repository URL or absolute local path', 'https://host/team/project.git', {initial: ''});
+		if (initial.remotes.some(remote => remote.name === name))
+			throw new RepoLibError('That remote name already exists.');
+		const input = await ui.text('Repository URL or absolute local path', 'https://host/team/project.git', {
+			initial: '',
+		});
 		const {address, effective} = await checkedAddress(context, input, config, ui.signal);
-		if (!await ui.confirm(`Add "${name}" pointing to "${displayRemoteAddress(effective)}" in "${context.worktreePath}"? This saves the remote in Git configuration shared by linked worktrees.`, 'Add remote')) throw new CancelledError();
+		if (
+			!(await ui.confirm(
+				`Add "${name}" pointing to "${displayRemoteAddress(effective)}" in "${context.worktreePath}"? This saves the remote in Git configuration shared by linked worktrees.`,
+				'Add remote',
+			))
+		)
+			throw new CancelledError();
 		const fresh = await current();
-		if (fresh.remotes.some(remote => remote.name === name) || (await checkedAddress(context, address, config, ui.signal)).effective !== effective) {
+		if (
+			fresh.remotes.some(remote => remote.name === name) ||
+			(await checkedAddress(context, address, config, ui.signal)).effective !== effective
+		) {
 			throw new RepoLibError('Remote settings changed. Review the address again.');
 		}
 		await runGit(context, ['remote', 'add', '--', name, address], {signal: ui.signal});
 		ui.success(`Added Git remote "${name}".`);
 		return;
 	}
-	const optionsForAction = action === 'chooseRemote' ? initial.remotes : initial.remotes.filter(remote => remote.url === marker);
+	const optionsForAction =
+		action === 'chooseRemote' ? initial.remotes : initial.remotes.filter(remote => remote.url === marker);
 	if (!optionsForAction.length) throw new RepoLibError('Add a Git remote and choose its restore source first.');
 	const chosen = await selectRemote(ui, optionsForAction, 'Choose a Git remote and fetch URL');
 	const checkRemote = async () => {
 		const fresh = await current();
-		if (!fresh.remotes.some(remote => remote.name === chosen.name && remote.url === chosen.url)) throw new RepoLibError('The chosen remote changed. Review the settings again.');
+		if (!fresh.remotes.some(remote => remote.name === chosen.name && remote.url === chosen.url))
+			throw new RepoLibError('The chosen remote changed. Review the settings again.');
 		return fresh;
 	};
 	if (action === 'chooseRemote') {
-		if (chosen.url === marker) { ui.info('This URL is already the restore source.'); return; }
+		if (chosen.url === marker) {
+			ui.info('This URL is already the restore source.');
+			return;
+		}
 		const approved = await checkedAddress(context, chosen.url, config, ui.signal);
-		if (approved.effective !== chosen.url) throw new RepoLibError('Git would reinterpret this source. Use an unambiguous fetch URL.');
-		if (!await ui.confirm(`Use "${chosen.name}" (${displayRemoteAddress(chosen.url)}) as the restore source for "${context.relativePath}"? The Git branch and upstream stay as configured.`, 'Use this source')) throw new CancelledError();
+		if (approved.effective !== chosen.url)
+			throw new RepoLibError('Git would reinterpret this source. Use an unambiguous fetch URL.');
+		if (
+			!(await ui.confirm(
+				`Use "${chosen.name}" (${displayRemoteAddress(chosen.url)}) as the restore source for "${context.relativePath}"? The Git branch and upstream stay as configured.`,
+				'Use this source',
+			))
+		)
+			throw new CancelledError();
 		await checkRemote();
-		if ((await checkedAddress(context, chosen.url, config, ui.signal)).effective !== chosen.url) throw new RepoLibError('The fetch address changed. Review the source again.');
-		await writeRemoteMarker(context.libraryPath, chosen.url, marker === undefined ? {exclusive: true} : {beforeReplace: async () => {await checkRemote();}});
+		if ((await checkedAddress(context, chosen.url, config, ui.signal)).effective !== chosen.url)
+			throw new RepoLibError('The fetch address changed. Review the source again.');
+		await writeRemoteMarker(
+			context.libraryPath,
+			chosen.url,
+			marker === undefined
+				? {exclusive: true}
+				: {
+						beforeReplace: async () => {
+							await checkRemote();
+						},
+					},
+		);
 		ui.success(`Saved the restore source for "${context.relativePath}".`);
 		return;
 	}
 	const branch = initial.tracking.branch;
 	if (!branch) throw new RepoLibError('Check out a local branch before setting an upstream.');
-	if ((await runGit(context, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], {allowExitCodes: [0, 1], signal: ui.signal})).exitCode) throw new RepoLibError('The local branch needs a commit before it can track an upstream.');
+	if (
+		(
+			await runGit(context, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], {
+				allowExitCodes: [0, 1],
+				signal: ui.signal,
+			})
+		).exitCode
+	)
+		throw new RepoLibError('The local branch needs a commit before it can track an upstream.');
 	const target = await ui.text(`Remote branch on ${chosen.name}`, branch, {initial: branch});
 	const verifyTracking = async () => {
 		const fresh = await checkRemote();
 		if (fresh.remotes.find(remote => remote.name === chosen.name)?.url !== chosen.url) {
-			throw new RepoLibError('Git tracks the first fetch URL of a named remote. Add a separate remote name for this URL to set its upstream.');
+			throw new RepoLibError(
+				'Git tracks the first fetch URL of a named remote. Add a separate remote name for this URL to set its upstream.',
+			);
 		}
-		if (fresh.tracking.branch !== branch || fresh.tracking.remoteConfig !== initial.tracking.remoteConfig || fresh.tracking.mergeConfig !== initial.tracking.mergeConfig) throw new RepoLibError('Branch or upstream changed. Review the settings again.');
+		if (
+			fresh.tracking.branch !== branch ||
+			fresh.tracking.remoteConfig !== initial.tracking.remoteConfig ||
+			fresh.tracking.mergeConfig !== initial.tracking.mergeConfig
+		)
+			throw new RepoLibError('Branch or upstream changed. Review the settings again.');
 		const checked = await checkedAddress(context, chosen.url, config, ui.signal);
-		if (checked.effective !== checked.address) throw new RepoLibError('Git would reinterpret this source. Use an unambiguous fetch URL.');
+		if (checked.effective !== checked.address)
+			throw new RepoLibError('Git would reinterpret this source. Use an unambiguous fetch URL.');
 	};
-	if (!await ui.confirm(`Fetch "${target}" from "${displayRemoteAddress(chosen.url)}" and set "${branch}" to track "${chosen.name}/${target}"? This also changes the default upstream used by Git outside Repo Lib.`, 'Set upstream')) throw new CancelledError();
+	if (
+		!(await ui.confirm(
+			`Fetch "${target}" from "${displayRemoteAddress(chosen.url)}" and set "${branch}" to track "${chosen.name}/${target}"? This also changes the default upstream used by Git outside Repo Lib.`,
+			'Set upstream',
+		))
+	)
+		throw new CancelledError();
 	await verifyTracking();
-	const ref = await ui.busy('Fetching the selected branch', () => fetchTrackingBranch(context, chosen, target, ui.signal));
+	const ref = await ui.busy('Fetching the selected branch', () =>
+		fetchTrackingBranch(context, chosen, target, ui.signal),
+	);
 	await verifyTracking();
 	await runGit(context, ['branch', '--set-upstream-to=' + ref, '--', branch], {signal: ui.signal});
 	ui.success(`"${branch}" now tracks "${chosen.name}/${target}".`);
 }
 
 /** Clone into a newly reserved directory. Registration never imports private payload. */
-export async function cloneRepositoryWorkflow(ui: WorkflowUi, expected: Pick<RepoLibConfig, 'worktreeRoot' | 'libraryRoot'>, options: WorkflowOptions = {}): Promise<string> {
+export async function cloneRepositoryWorkflow(
+	ui: WorkflowUi,
+	expected: Pick<RepoLibConfig, 'worktreeRoot' | 'libraryRoot'>,
+	options: WorkflowOptions = {},
+): Promise<string> {
 	const workspace = async () => {
 		const config = await loadConfig(options);
-		if (config.worktreeRoot !== expected.worktreeRoot || config.libraryRoot !== expected.libraryRoot) throw new RepoLibError('The workspace changed. Reload before cloning.');
+		if (config.worktreeRoot !== expected.worktreeRoot || config.libraryRoot !== expected.libraryRoot)
+			throw new RepoLibError('The workspace changed. Reload before cloning.');
 		await assertConfiguredRootsExist(config);
 		await assertLibraryProjectPath(config, config.libraryRoot);
 		return config;
@@ -484,31 +606,62 @@ export async function cloneRepositoryWorkflow(ui: WorkflowUi, expected: Pick<Rep
 	const config = await workspace();
 	const input = await ui.text('Repository URL or absolute local path', 'https://host/team/project.git', {initial: ''});
 	const {address, effective} = await checkedAddress(config.worktreeRoot, input, config, ui.signal);
-	const suggestion = address.replace(/[/\\]+$/u, '').split(/[/\\:]/u).at(-1)?.replace(/\.git$/iu, '') ?? '';
+	const suggestion =
+		address
+			.replace(/[/\\]+$/u, '')
+			.split(/[/\\:]/u)
+			.at(-1)
+			?.replace(/\.git$/iu, '') ?? '';
 	const name = await ui.text('New folder in the worktree', 'Project folder', {initial: suggestion});
-	if (!name || name === '.' || name === '..' || name !== name.trim() || /[<>:"/\\|?*\p{Cc}\p{Cf}]/u.test(name) || /[. ]$/u.test(name) ||
-		/^(con|conin\$|conout\$|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/iu.test(name) || ['.git', 'remote-repo.txt'].includes(name.toLowerCase())) {
+	if (
+		!name ||
+		name === '.' ||
+		name === '..' ||
+		name !== name.trim() ||
+		/[<>:"/\\|?*\p{Cc}\p{Cf}]/u.test(name) ||
+		/[. ]$/u.test(name) ||
+		/^(con|conin\$|conout\$|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/iu.test(name) ||
+		['.git', 'remote-repo.txt'].includes(name.toLowerCase())
+	) {
 		throw new RepoLibError('Choose a new, portable folder name directly inside the worktree.');
 	}
 	const paths = projectPaths(config, name);
 	const checkDestination = async () => {
 		const fresh = await workspace();
-		if (isRegisteredProject(fresh, name) || getNestedProjects(fresh, name).length) throw new RepoLibError('That folder already belongs to a registered project.');
+		if (isRegisteredProject(fresh, name) || getNestedProjects(fresh, name).length)
+			throw new RepoLibError('That folder already belongs to a registered project.');
 		await assertSafePath(config.worktreeRoot, paths.worktreePath);
 		await assertLibraryProjectPath(config, paths.libraryPath);
-		if (await getPathType(paths.libraryPath) !== 'missing') throw new RepoLibError('A library folder with this name already exists. Choose another folder.');
+		if ((await getPathType(paths.libraryPath)) !== 'missing')
+			throw new RepoLibError('A library folder with this name already exists. Choose another folder.');
 		return fresh;
 	};
 	await checkDestination();
-	if (await getPathType(paths.worktreePath) !== 'missing') throw new RepoLibError('The checkout destination already exists. Use Add project for an existing checkout.');
-	if (!await ui.confirm(`Clone tracked source from "${displayRemoteAddress(effective)}" into "${paths.worktreePath}" and create its library entry at "${paths.libraryPath}"? Submodules stay uninitialized.`, 'Clone repository')) throw new CancelledError();
+	if ((await getPathType(paths.worktreePath)) !== 'missing')
+		throw new RepoLibError('The checkout destination already exists. Use Add project for an existing checkout.');
+	if (
+		!(await ui.confirm(
+			`Clone tracked source from "${displayRemoteAddress(effective)}" into "${paths.worktreePath}" and create its library entry at "${paths.libraryPath}"? Submodules stay uninitialized.`,
+			'Clone repository',
+		))
+	)
+		throw new CancelledError();
 	await checkDestination();
-	if ((await checkedAddress(config.worktreeRoot, address, config, ui.signal)).effective !== effective) throw new RepoLibError('The fetch address changed. Review the clone again.');
+	if ((await checkedAddress(config.worktreeRoot, address, config, ui.signal)).effective !== effective)
+		throw new RepoLibError('The fetch address changed. Review the clone again.');
 	let parentGit: string | undefined;
-	try { parentGit = await findGitRoot(config.worktreeRoot, ui.signal); } catch (error) { if (!(error instanceof GitRepositoryNotFoundError)) throw error; }
+	try {
+		parentGit = await findGitRoot(config.worktreeRoot, ui.signal);
+	} catch (error) {
+		if (!(error instanceof GitRepositoryNotFoundError)) throw error;
+	}
 	if (parentGit) {
 		const relative = path.relative(parentGit, paths.worktreePath).split(path.sep).join('/');
-		const indexed = await runGit({gitRoot: parentGit}, ['--literal-pathspecs', 'ls-files', '--cached', '-z', '--', relative], {signal: ui.signal});
+		const indexed = await runGit(
+			{gitRoot: parentGit},
+			['--literal-pathspecs', 'ls-files', '--cached', '-z', '--', relative],
+			{signal: ui.signal},
+		);
 		if (indexed.stdout.length) throw new RepoLibError('The enclosing Git index already owns this destination.');
 	}
 	ui.signal?.throwIfAborted();
@@ -522,14 +675,27 @@ export async function cloneRepositoryWorkflow(ui: WorkflowUi, expected: Pick<Rep
 		await verifyCheckout();
 		const transport = await checkedAddress(paths.worktreePath, effective, config, ui.signal);
 		if (transport.effective !== effective) throw new RepoLibError('The fetch address changed. Review the clone again.');
-		await ui.busy('Cloning tracked source', () => runGit(paths.worktreePath,
-			['clone', '--no-local', '--no-recurse-submodules', '--origin', 'origin', '--', effective, '.'], {signal: ui.signal}));
+		await ui.busy('Cloning tracked source', () =>
+			runGit(
+				paths.worktreePath,
+				['clone', '--no-local', '--no-recurse-submodules', '--origin', 'origin', '--', effective, '.'],
+				{signal: ui.signal},
+			),
+		);
 		await verifyCheckout();
-		const origins = (await getRemotes({gitRoot: paths.worktreePath}, ui.signal)).filter(remote => remote.name === 'origin');
+		const origins = (await getRemotes({gitRoot: paths.worktreePath}, ui.signal)).filter(
+			remote => remote.name === 'origin',
+		);
 		const origin = origins[0]?.url;
-		if (origins.length !== 1 || !origin || (origin !== effective &&
-			!(path.isAbsolute(origin) && path.isAbsolute(effective) && path.relative(effective, origin) === ''))) {
-			throw new RepoLibError('The cloned origin differs from the approved address. Inspect the checkout before registering it.');
+		if (
+			origins.length !== 1 ||
+			!origin ||
+			(origin !== effective &&
+				!(path.isAbsolute(origin) && path.isAbsolute(effective) && path.relative(effective, origin) === ''))
+		) {
+			throw new RepoLibError(
+				'The cloned origin differs from the approved address. Inspect the checkout before registering it.',
+			);
 		}
 		const fresh = await checkDestination();
 		ui.signal?.throwIfAborted();
@@ -542,16 +708,25 @@ export async function cloneRepositoryWorkflow(ui: WorkflowUi, expected: Pick<Rep
 		return name;
 	} catch (error) {
 		// Only remove an empty directory still owned by this operation. Keep completed source for recovery.
-		try { await verifyCheckout(); await rmdir(paths.worktreePath); }
-		catch { ui.warn(`Inspect "${paths.worktreePath}" before retrying. Use Add project if the clone completed.`); }
+		try {
+			await verifyCheckout();
+			await rmdir(paths.worktreePath);
+		} catch {
+			ui.warn(`Inspect "${paths.worktreePath}" before retrying. Use Add project if the clone completed.`);
+		}
 		throw error;
 	}
 }
 
-async function currentProjectConfig(active: ActiveProject<Omit<ProjectContext, 'nestedProjects'>>): Promise<RepoLibConfig> {
+async function currentProjectConfig(
+	active: ActiveProject<Omit<ProjectContext, 'nestedProjects'>>,
+): Promise<RepoLibConfig> {
 	const current = await loadConfig(active.options);
-	if (current.libraryRoot !== active.config.libraryRoot || current.worktreeRoot !== active.config.worktreeRoot ||
-		!isRegisteredProject(current, active.context.relativePath)) {
+	if (
+		current.libraryRoot !== active.config.libraryRoot ||
+		current.worktreeRoot !== active.config.worktreeRoot ||
+		!isRegisteredProject(current, active.context.relativePath)
+	) {
 		throw new RepoLibError('The workspace changed. Reload the project and review the sync again.');
 	}
 	await assertRegisteredProjectIdentity(current, active.context.relativePath);
@@ -564,22 +739,27 @@ async function withProjectBoundaries(
 	signal?: AbortSignal,
 ): Promise<ActiveProject> {
 	const config = await currentProjectConfig(active);
-	return {...active, config, context: {...active.context,
-		nestedProjects: await getProjectBoundaries(config, active.context.relativePath, signal),
-	}};
+	return {
+		...active,
+		config,
+		context: {
+			...active.context,
+			nestedProjects: await getProjectBoundaries(config, active.context.relativePath, signal),
+		},
+	};
 }
 
 function nestedRoots(context: ProjectContext, kind: 'worktree' | 'library'): string[] {
-	return context.nestedProjects.map(project =>
-		kind === 'worktree' ? project.worktreePath : project.libraryPath,
-	);
+	return context.nestedProjects.map(project => (kind === 'worktree' ? project.worktreePath : project.libraryPath));
 }
 
 async function assertLibraryProjectPath(config: RepoLibConfig, libraryPath: string): Promise<void> {
 	await assertSafePath(config.libraryRoot, config.libraryRoot, {allowRoot: true});
 	// Worktree traversal may start at a Git root. The library has no such exception.
 	if (await hasGitProjectBoundary(config.libraryRoot)) {
-		throw new RepoLibError(`The configured library root contains Git metadata: "${config.libraryRoot}". Choose a library outside this Git worktree.`);
+		throw new RepoLibError(
+			`The configured library root contains Git metadata: "${config.libraryRoot}". Choose a library outside this Git worktree.`,
+		);
 	}
 	if (libraryPath === config.libraryRoot) return;
 	if (await crossesNestedGitWorktree(config.libraryRoot, libraryPath)) {
@@ -610,14 +790,18 @@ async function assertCopyPlanBoundaries(
 	ui.signal?.throwIfAborted();
 	for (const {relativePath} of copies) {
 		if (isTracked(relativePath)) {
-			throw new RepoLibError(`Cannot copy "${relativePath}" because it or an ancestor became tracked while preparing synchronization. No payload files were copied; completed registration, Git updates and pruning remain. Retry after other Git operations have stopped.`);
+			throw new RepoLibError(
+				`Cannot copy "${relativePath}" because it or an ancestor became tracked while preparing synchronization. No payload files were copied; completed registration, Git updates and pruning remain. Retry after other Git operations have stopped.`,
+			);
 		}
 		for (const root of [context.worktreePath, context.libraryPath]) {
 			ui.signal?.throwIfAborted();
 			const target = path.join(root, fromPortablePath(relativePath));
 			await assertSafePath(root, target);
 			if (await crossesNestedGitWorktree(root, target)) {
-				throw new RepoLibError(`Cannot copy "${relativePath}" because a nested Git project appeared while preparing synchronization. No payload files were copied; completed registration, Git updates and pruning remain.`);
+				throw new RepoLibError(
+					`Cannot copy "${relativePath}" because a nested Git project appeared while preparing synchronization. No payload files were copied; completed registration, Git updates and pruning remain.`,
+				);
 			}
 		}
 	}
@@ -650,7 +834,13 @@ async function applyCopyPlan(
 		ui.signal?.throwIfAborted();
 		await assertLibraryProjectPath(active.config, active.context.libraryPath);
 		const localPath = fromPortablePath(relativePath);
-		await copyFileAtomic(path.join(sourceRoot, localPath), path.join(destinationRoot, localPath), destinationRoot, state, sourceRoot);
+		await copyFileAtomic(
+			path.join(sourceRoot, localPath),
+			path.join(destinationRoot, localPath),
+			destinationRoot,
+			state,
+			sourceRoot,
+		);
 		copied.push(relativePath);
 	}
 	return copied;
@@ -665,7 +855,12 @@ interface PendingCleanup {
 	apply(selected?: ReadonlySet<string>): Promise<void>;
 }
 
-function reviewFileReader(active: ActiveProject, changes: readonly PlannedCopy[], plan: SyncReview, cleanup?: PendingCleanup): ReadReviewFile {
+function reviewFileReader(
+	active: ActiveProject,
+	changes: readonly PlannedCopy[],
+	plan: SyncReview,
+	cleanup?: PendingCleanup,
+): ReadReviewFile {
 	const copies = new Map(changes.map(copy => [copy.relativePath, copy]));
 	return async (relative, signal) => {
 		const copy = copies.get(relative);
@@ -688,7 +883,8 @@ function reviewFileReader(active: ActiveProject, changes: readonly PlannedCopy[]
 			}
 			for (const root of [context.worktreePath, context.libraryPath]) {
 				const target = path.join(root, local);
-				if (await crossesNestedGitWorktree(root, target)) throw new RepoLibError('File now belongs to a nested project.');
+				if (await crossesNestedGitWorktree(root, target))
+					throw new RepoLibError('File now belongs to a nested project.');
 				if (copy || root === context.libraryPath) await assertSafePath(root, target);
 			}
 			const tracked = createTrackedPathMatcher(await getTrackedFileSet(context, signal));
@@ -700,7 +896,8 @@ function reviewFileReader(active: ActiveProject, changes: readonly PlannedCopy[]
 		const before = removal ?? copy?.state.destination;
 		const after = copy?.state.source;
 		const sizes = {beforeBytes: before ? Number(before.size) : null, afterBytes: after ? Number(after.size) : null};
-		if ((sizes.beforeBytes ?? 0) > maxReviewBytes || (sizes.afterBytes ?? 0) > maxReviewBytes) return {kind: 'large', ...sizes};
+		if ((sizes.beforeBytes ?? 0) > maxReviewBytes || (sizes.afterBytes ?? 0) > maxReviewBytes)
+			return {kind: 'large', ...sizes};
 		const oldText = before ? await readReviewText(removal ? stored : destination, before, signal) : '';
 		const newText = after ? await readReviewText(source, after, signal) : '';
 		await check();
@@ -711,7 +908,10 @@ function reviewFileReader(active: ActiveProject, changes: readonly PlannedCopy[]
 
 /** Drain read-only inspections in input order before prompting or publishing. */
 async function syncCopies(
-	ui: WorkflowUi, active: ActiveProject, files: readonly string[], selection: CopySelection,
+	ui: WorkflowUi,
+	active: ActiveProject,
+	files: readonly string[],
+	selection: CopySelection,
 	cleanup?: PendingCleanup,
 ): Promise<Pick<SyncSummary, 'copied' | 'notSelected'>> {
 	const {libraryPath, worktreePath} = active.context;
@@ -719,24 +919,33 @@ async function syncCopies(
 	const sourceRoot = restoring ? libraryPath : worktreePath;
 	const destinationRoot = restoring ? worktreePath : libraryPath;
 	await assertLibraryProjectPath(active.config, libraryPath);
-	const inspected = await mapConcurrent(files, COPY_PLAN_CONCURRENCY, async relativePath => {
-		ui.signal?.throwIfAborted();
-		const local = fromPortablePath(relativePath);
-		const source = path.join(sourceRoot, local);
-		const destination = path.join(destinationRoot, local);
-		await assertSafePath(sourceRoot, source, {allowMissing: false});
-		await assertSafePath(destinationRoot, destination);
-		if ((restoring && selection.isTracked(relativePath)) ||
-			await crossesNestedGitWorktree(worktreePath, path.join(worktreePath, local)) ||
-			await crossesNestedGitWorktree(libraryPath, path.join(libraryPath, local))) {
-			if (restoring) return `${relativePath} (nested-project)`;
-			throw new RepoLibError(`Cannot compare "${relativePath}" because a nested Git project appeared while preparing synchronization. No payload files were copied; completed registration and pruning remain.`);
-		}
-		// Approval and publication must use the same destination snapshot.
-		const state = await captureCopyState(source, destination);
-		if (state.destination?.size === state.source.size && await filesEqual(source, destination, ui.signal)) return;
-		return {relativePath, state};
-	}, ui.signal);
+	const inspected = await mapConcurrent(
+		files,
+		COPY_PLAN_CONCURRENCY,
+		async relativePath => {
+			ui.signal?.throwIfAborted();
+			const local = fromPortablePath(relativePath);
+			const source = path.join(sourceRoot, local);
+			const destination = path.join(destinationRoot, local);
+			await assertSafePath(sourceRoot, source, {allowMissing: false});
+			await assertSafePath(destinationRoot, destination);
+			if (
+				(restoring && selection.isTracked(relativePath)) ||
+				(await crossesNestedGitWorktree(worktreePath, path.join(worktreePath, local))) ||
+				(await crossesNestedGitWorktree(libraryPath, path.join(libraryPath, local)))
+			) {
+				if (restoring) return `${relativePath} (nested-project)`;
+				throw new RepoLibError(
+					`Cannot compare "${relativePath}" because a nested Git project appeared while preparing synchronization. No payload files were copied; completed registration and pruning remain.`,
+				);
+			}
+			// Approval and publication must use the same destination snapshot.
+			const state = await captureCopyState(source, destination);
+			if (state.destination?.size === state.source.size && (await filesEqual(source, destination, ui.signal))) return;
+			return {relativePath, state};
+		},
+		ui.signal,
+	);
 
 	let changed: PlannedCopy[] = [];
 	const differing: string[] = [];
@@ -753,9 +962,12 @@ async function syncCopies(
 	let notSelected: string[] = [];
 	if (ui.reviewSync && (changed.length || removals.length)) {
 		const review: SyncReview = {
-			direction: selection.direction, sourceRoot, destinationRoot,
+			direction: selection.direction,
+			sourceRoot,
+			destinationRoot,
 			create: changed.filter(item => !item.state.destination).map(item => item.relativePath),
-			replace: differing, removeFromLibrary: removals,
+			replace: differing,
+			removeFromLibrary: removals,
 		};
 		const approved = await ui.reviewSync(review, reviewFileReader(active, changed, review, cleanup));
 		if (approved === false) throw new CancelledError('Sync cancelled before changing any private files.');
@@ -772,13 +984,20 @@ async function syncCopies(
 	} else if (differing.length > 0) {
 		const target = restoring ? 'Pull will overwrite' : 'Will overwrite';
 		const kind = restoring ? 'untracked' : 'library';
-		ui.warn(`${target} ${differing.length} differing ${kind} ${differing.length === 1 ? 'file' : 'files'}:\n${differing.join('\n')}`);
-		const prompt = restoring ? 'Overwrite these worktree files with the library copies?'
+		ui.warn(
+			`${target} ${differing.length} differing ${kind} ${differing.length === 1 ? 'file' : 'files'}:\n${differing.join('\n')}`,
+		);
+		const prompt = restoring
+			? 'Overwrite these worktree files with the library copies?'
 			: 'Overwrite these library files with the worktree copies?';
 		if (!(await ui.confirm(prompt))) {
-			if (!restoring) throw new CancelledError('Cancelled; no payload files were copied. Completed registration and pruning remain.');
-			throw new CancelledError(active.remoteUrl === undefined
-				? 'Cancelled; no payload files were restored.' : 'Cancelled; Git was updated, but no payload files were restored.');
+			if (!restoring)
+				throw new CancelledError('Cancelled; no payload files were copied. Completed registration and pruning remain.');
+			throw new CancelledError(
+				active.remoteUrl === undefined
+					? 'Cancelled; no payload files were restored.'
+					: 'Cancelled; Git was updated, but no payload files were restored.',
+			);
 		}
 	}
 	const bulk = selection.direction === 'store' && selection.bulkAdditions?.size;
@@ -800,15 +1019,23 @@ async function syncCopies(
 		const additions = selection.bulkAdditions;
 		const pending = changed.filter(file => additions.has(file.relativePath));
 		if (pending.length > 0) {
-			const eligible = await getUntrackedNonIgnoredFileSet(active.context, pending.map(file => file.relativePath), ui.signal);
+			const eligible = await getUntrackedNonIgnoredFileSet(
+				active.context,
+				pending.map(file => file.relativePath),
+				ui.signal,
+			);
 			const stale = pending.find(file => !eligible.has(file.relativePath));
 			if (stale) {
-				throw new RepoLibError(`Git no longer lists "${stale.relativePath}" as untracked and non-ignored. No payload files were copied. Retry push to review the current additions.`);
+				throw new RepoLibError(
+					`Git no longer lists "${stale.relativePath}" as untracked and non-ignored. No payload files were copied. Retry push to review the current additions.`,
+				);
 			}
 		}
 	}
-	const checkCleanup = cleanup && (changed.length || removals.length) && selectedRemovals?.size !== 0
-		? () => cleanup.apply(selectedRemovals) : undefined;
+	const checkCleanup =
+		cleanup && (changed.length || removals.length) && selectedRemovals?.size !== 0
+			? () => cleanup.apply(selectedRemovals)
+			: undefined;
 	const copied = await applyCopyPlan(ui, active, changed, sourceRoot, destinationRoot, checkCleanup);
 	return notSelected.length ? {copied, notSelected} : {copied};
 }
@@ -838,25 +1065,34 @@ async function scanForSync(ui: WorkflowUi, active: ActiveProject) {
 				const fresh = await planTrackedLibraryCleanup(context.libraryPath, candidates, ...args);
 				assertSameCleanupPlan(approved, fresh.files);
 				if (!approved.size) return;
-				const result = await removeTrackedLibraryPaths(context.libraryPath, new Set(approved.keys()), ...args, approved);
+				const result = await removeTrackedLibraryPaths(
+					context.libraryPath,
+					new Set(approved.keys()),
+					...args,
+					approved,
+				);
 				for (const file of result.removed) removed.push(file);
-				if (removed.length !== approved.size) throw new RepoLibError('Library paths changed while applying the approved removals. Review the remaining changes.');
+				if (removed.length !== approved.size)
+					throw new RepoLibError(
+						'Library paths changed while applying the approved removals. Review the remaining changes.',
+					);
 			},
 		};
 	} else {
 		cleanup = await removeTrackedLibraryPaths(context.libraryPath, tracked, ...args);
 	}
-	const payload = await walkRegularFiles(context.libraryPath, {excludedRoots, mirrorRoot: context.worktreePath}, ui.signal);
+	const payload = await walkRegularFiles(
+		context.libraryPath,
+		{excludedRoots, mirrorRoot: context.worktreePath},
+		ui.signal,
+	);
 	const skipped = [...cleanup.skipped, ...payload.skipped].map(item => `${item.relativePath} (${item.reason})`);
 	const isTracked = createTrackedPathMatcher(tracked);
 	const files = pending ? payload.files.filter(file => !isTracked(file)) : payload.files;
 	return {isTracked, files, removed: cleanup.removed, skipped, pending};
 }
 
-export async function initWorkflow(
-	ui: WorkflowUi,
-	options: WorkflowOptions = {},
-): Promise<RepoLibConfig> {
+export async function initWorkflow(ui: WorkflowUi, options: WorkflowOptions = {}): Promise<RepoLibConfig> {
 	ui.signal?.throwIfAborted();
 	ui.warn('The repo-lib library is plaintext storage. Keep it private and never commit or publish it.');
 	const mode = await ui.select('How should the library be created?', [
@@ -876,14 +1112,9 @@ export async function initWorkflow(
 	ui.signal?.throwIfAborted();
 	const worktreeIdentity = await ensureDirectory(baseConfig.worktreeRoot, 'Worktree directory');
 	const destinationExisted = await assertLibraryDestination(baseConfig.libraryRoot);
-	const destinationIdentity = destinationExisted
-		? await lstat(baseConfig.libraryRoot, {bigint: true})
-		: undefined;
+	const destinationIdentity = destinationExisted ? await lstat(baseConfig.libraryRoot, {bigint: true}) : undefined;
 	await mkdir(path.dirname(baseConfig.libraryRoot), {recursive: true});
-	const stagingRoot = path.join(
-		path.dirname(baseConfig.libraryRoot),
-		`.repo-lib-init-${process.pid}-${randomUUID()}`,
-	);
+	const stagingRoot = path.join(path.dirname(baseConfig.libraryRoot), `.repo-lib-init-${process.pid}-${randomUUID()}`);
 	if (!destinationExisted) await mkdir(stagingRoot, {recursive: false, mode: 0o700});
 
 	const projects: string[] = [];
@@ -904,24 +1135,23 @@ export async function initWorkflow(
 			const repositories = await ui.busy('Discovering Git projects', () =>
 				discoverGitRepositories(baseConfig.worktreeRoot, ui.signal),
 			);
-			const repositoriesWithRemotes = await ui.busy(
-				'Reading Git remotes',
-				() =>
-					mapConcurrent(
-						repositories, 4, async repository => ({
-							repository,
-							remotes: await getRemotes({gitRoot: repository}, ui.signal),
-						}), ui.signal,
-					),
+			const repositoriesWithRemotes = await ui.busy('Reading Git remotes', () =>
+				mapConcurrent(
+					repositories,
+					4,
+					async repository => ({
+						repository,
+						remotes: await getRemotes({gitRoot: repository}, ui.signal),
+					}),
+					ui.signal,
+				),
 			);
 			for (const {repository, remotes} of repositoriesWithRemotes) {
 				ui.signal?.throwIfAborted();
 				const relativePath = relativeProjectPath(baseConfig, repository);
 				const projectStage = path.join(stagingRoot, fromPortablePath(relativePath));
 				if (remotes.length === 0) {
-					ui.warn(
-						`${relativePath} has no remote. Its tracked source will not be stored by repo-lib.`,
-					);
+					ui.warn(`${relativePath} has no remote. Its tracked source will not be stored by repo-lib.`);
 					const register = await ui.confirm(
 						`Register ${relativePath} as a local-only project? You can add a remote and run repo-lib push later.`,
 					);
@@ -982,15 +1212,19 @@ export async function initWorkflow(
 				}
 				ui.signal?.throwIfAborted();
 			} catch (error) {
-				ui.warn(`Initialization could not finish. The library at "${baseConfig.libraryRoot}" and any completed entries were preserved. Inspect its contents before retrying initialization.`);
+				ui.warn(
+					`Initialization could not finish. The library at "${baseConfig.libraryRoot}" and any completed entries were preserved. Inspect its contents before retrying initialization.`,
+				);
 				throw error;
 			}
 		} else {
 			await assertStagingIdentity();
 			// POSIX rename would replace a directory created while choices were
 			// pending, discarding its identity and permissions even when empty.
-			if (await getPathType(baseConfig.libraryRoot) !== 'missing') {
-				throw new RepoLibError('Library destination appeared during initialization; its current contents were preserved. Inspect it before retrying.');
+			if ((await getPathType(baseConfig.libraryRoot)) !== 'missing') {
+				throw new RepoLibError(
+					'Library destination appeared during initialization; its current contents were preserved. Inspect it before retrying.',
+				);
 			}
 			await rename(stagingRoot, baseConfig.libraryRoot);
 			published = true;
@@ -998,14 +1232,13 @@ export async function initWorkflow(
 		let config: RepoLibConfig;
 		try {
 			await assertInitDirectoryIdentity(baseConfig.worktreeRoot, worktreeIdentity, 'Worktree directory');
-			config = await saveConfig(
-				{...baseConfig, projects},
-				options,
-			);
+			config = await saveConfig({...baseConfig, projects}, options);
 		} catch (error) {
 			// The published path can already contain files from another writer.
 			// A configuration failure must not recursively delete that directory.
-			ui.warn(`Configuration could not be saved. The library at "${baseConfig.libraryRoot}" was preserved. Inspect its contents before retrying initialization.`);
+			ui.warn(
+				`Configuration could not be saved. The library at "${baseConfig.libraryRoot}" was preserved. Inspect its contents before retrying initialization.`,
+			);
 			throw error;
 		}
 		ui.success(
@@ -1022,7 +1255,9 @@ export async function initWorkflow(
 				await assertStagingIdentity();
 				await rm(stagingRoot, {force: true, recursive: true});
 			} catch {
-				ui.warn(`Initialization staging at "${stagingRoot}" could not be safely cleaned. Any remaining contents were preserved; inspect this path before retrying.`);
+				ui.warn(
+					`Initialization staging at "${stagingRoot}" could not be safely cleaned. Any remaining contents were preserved; inspect this path before retrying.`,
+				);
 			}
 		}
 		throw error;
@@ -1120,7 +1355,10 @@ export async function pushWorkflow(
 		const {worktreePath, libraryPath} = active.context;
 		const isWithinNestedProject = createNestedProjectMatcher(nestedRoots(active.context, 'worktree'));
 		const discovered = await getUntrackedNonIgnoredFiles(active.context, ui.signal, {
-			isTracked, libraryRoot: libraryPath, isChild: isWithinNestedProject, skipped,
+			isTracked,
+			libraryRoot: libraryPath,
+			isChild: isWithinNestedProject,
+			skipped,
 		});
 		for (const relativePath of discovered) {
 			ui.signal?.throwIfAborted();
@@ -1142,8 +1380,8 @@ export async function pushWorkflow(
 			const source = path.join(worktreePath, local);
 			if (
 				isWithinNestedProject(source) ||
-				await crossesNestedGitWorktree(worktreePath, source) ||
-				await crossesNestedGitWorktree(libraryPath, path.join(libraryPath, local)) ||
+				(await crossesNestedGitWorktree(worktreePath, source)) ||
+				(await crossesNestedGitWorktree(libraryPath, path.join(libraryPath, local))) ||
 				isTracked(relativePath)
 			) {
 				skipped.push(`${relativePath} (nested-project)`);
@@ -1178,9 +1416,7 @@ export async function pushWorkflow(
 			continue;
 		}
 		const source = path.join(active.context.worktreePath, fromPortablePath(relativePath));
-		if (
-			await crossesNestedGitWorktree(active.context.worktreePath, source)
-		) {
+		if (await crossesNestedGitWorktree(active.context.worktreePath, source)) {
 			skipped.push(`${relativePath} (nested-project)`);
 			continue;
 		}
@@ -1193,7 +1429,13 @@ export async function pushWorkflow(
 		}
 		toCopy.push(relativePath);
 	}
-	const result = await syncCopies(ui, active, toCopy, {direction: 'store', bulkAdditions: new Set(newlyDiscovered)}, pending);
+	const result = await syncCopies(
+		ui,
+		active,
+		toCopy,
+		{direction: 'store', bulkAdditions: new Set(newlyDiscovered)},
+		pending,
+	);
 
 	ui.signal?.throwIfAborted();
 	ui.success(
@@ -1203,10 +1445,7 @@ export async function pushWorkflow(
 	return {...result, removed, skipped};
 }
 
-export async function pullWorkflow(
-	ui: WorkflowUi,
-	options: WorkflowOptions = {},
-): Promise<SyncSummary> {
+export async function pullWorkflow(ui: WorkflowUi, options: WorkflowOptions = {}): Promise<SyncSummary> {
 	const registered = await activeProject(ui, options);
 	if (registered.remoteUrl === undefined) {
 		ui.warn('This project has no remote. Git source will not be updated; only library payload can be restored.');
@@ -1217,7 +1456,7 @@ export async function pullWorkflow(
 			const current = await currentProjectConfig(registered);
 			if (approved) {
 				await assertLibraryProjectPath(current, registered.context.libraryPath);
-				if (await readRemoteMarker(registered.context.libraryPath) !== source) {
+				if ((await readRemoteMarker(registered.context.libraryPath)) !== source) {
 					throw new RepoLibError('The saved restore source changed. Review the Git update again.');
 				}
 			}
@@ -1225,14 +1464,21 @@ export async function pullWorkflow(
 		};
 		if (approved) {
 			const prompt = `Fast-forward "${approved.branch}" in "${approved.root}" from "${approved.upstream}" at "${displayRemoteAddress(source)}"? A completed Git update stays in place if you cancel the private-file review.`;
-			if (!await ui.confirm(prompt, 'Update tracked source')) throw new CancelledError('Cancelled before updating Git.');
+			if (!(await ui.confirm(prompt, 'Update tracked source')))
+				throw new CancelledError('Cancelled before updating Git.');
 			await verifySource();
 		}
 		await ui.busy('Pulling tracked source with Git (fast-forward only)', () =>
-			pullFastForward(registered.context, source, ui.signal, async () => {
-				const current = await verifySource();
-				return getNestedProjects(current, registered.context.relativePath).map(child => child.worktreePath);
-			}, approved),
+			pullFastForward(
+				registered.context,
+				source,
+				ui.signal,
+				async () => {
+					const current = await verifySource();
+					return getNestedProjects(current, registered.context.relativePath).map(child => child.worktreePath);
+				},
+				approved,
+			),
 		);
 		if (ui.reviewSync) ui.info('Git fast-forward check completed. Any tracked source updates are in place.');
 	}
@@ -1250,10 +1496,7 @@ export async function pullWorkflow(
 	return {...result, removed, skipped};
 }
 
-export async function listWorkflow(
-	ui: WorkflowUi,
-	options: WorkflowOptions = {},
-): Promise<string[]> {
+export async function listWorkflow(ui: WorkflowUi, options: WorkflowOptions = {}): Promise<string[]> {
 	ui.signal?.throwIfAborted();
 	const config = await loadConfig(options);
 	await assertConfiguredRootsExist(config);
@@ -1261,14 +1504,21 @@ export async function listWorkflow(
 	checkSelectedProject(options, config, context.gitRoot);
 	context.nestedProjects = await getProjectBoundaries(config, context.relativePath, ui.signal, context.nestedProjects);
 	await assertLibraryProjectPath(config, context.libraryPath);
-	const payload = await walkRegularFiles(context.libraryPath, {
-		excludedRoots: nestedRoots(context, 'library'),
-		mirrorRoot: context.worktreePath,
-	}, ui.signal);
+	const payload = await walkRegularFiles(
+		context.libraryPath,
+		{
+			excludedRoots: nestedRoots(context, 'library'),
+			mirrorRoot: context.worktreePath,
+		},
+		ui.signal,
+	);
 	const visible: string[] = [];
 	for (const file of payload.files) {
 		ui.signal?.throwIfAborted();
-		if (!(await crossesNestedGitWorktree(context.worktreePath, path.join(context.worktreePath, fromPortablePath(file))))) visible.push(file);
+		if (
+			!(await crossesNestedGitWorktree(context.worktreePath, path.join(context.worktreePath, fromPortablePath(file))))
+		)
+			visible.push(file);
 	}
 	ui.signal?.throwIfAborted();
 	if (visible.length === 0) {

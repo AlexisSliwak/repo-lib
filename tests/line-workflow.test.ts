@@ -30,7 +30,10 @@ it('streams complete messages in order without terminal layout or styling', asyn
 it('drains active work after losing stdout and preserves cleanup diagnostics on stderr', async () => {
 	const output = captureOutput();
 	const errors: string[] = [];
-	vi.spyOn(process.stderr, 'write').mockImplementation(value => {errors.push(String(value)); return true;});
+	vi.spyOn(process.stderr, 'write').mockImplementation(value => {
+		errors.push(String(value));
+		return true;
+	});
 	const listeners = process.stdout.listeners('error');
 	let cleanupFinished = false;
 	const result = await runLineWorkflow(async ui => {
@@ -54,56 +57,70 @@ it('drains active work after losing stdout and preserves cleanup diagnostics on 
 it('reports output failure after the last line is queued', async () => {
 	const error = new Error('output device unavailable');
 	vi.spyOn(process.stdout, 'write').mockImplementation((_value, _encoding, callback) => {
-		if (callback) setImmediate(() => {
-			callback(error);
-			process.stdout.emit('error', error);
-		});
+		if (callback)
+			setImmediate(() => {
+				callback(error);
+				process.stdout.emit('error', error);
+			});
 		return true;
 	});
 	const errors: string[] = [];
-	vi.spyOn(process.stderr, 'write').mockImplementation(value => {errors.push(String(value)); return true;});
+	vi.spyOn(process.stderr, 'write').mockImplementation(value => {
+		errors.push(String(value));
+		return true;
+	});
 	expect(await runLineWorkflow(async ui => ui.success('Finished'))).toBe(1);
 	expect(errors).toEqual(['repo-lib: Cannot write command output: output device unavailable\n']);
 });
 
 it('preserves cancellation while the final stdout write drains', async () => {
 	vi.spyOn(process.stdout, 'write').mockImplementation((_value, _encoding, callback) => {
-		if (callback) setImmediate(() => {
-			process.emit('SIGINT', 'SIGINT');
-			callback(null);
-		});
+		if (callback)
+			setImmediate(() => {
+				process.emit('SIGINT', 'SIGINT');
+				callback(null);
+			});
 		return true;
 	});
 	const errors: string[] = [];
-	vi.spyOn(process.stderr, 'write').mockImplementation(value => {errors.push(String(value)); return true;});
+	vi.spyOn(process.stderr, 'write').mockImplementation(value => {
+		errors.push(String(value));
+		return true;
+	});
 	expect(await runLineWorkflow(async ui => ui.info('Last listing entry'))).toBe(130);
 	expect(errors.join('')).toContain('Cancelled');
 });
 
 it.each(['text', 'select', 'confirm'] as const)('fails a piped %s prompt before accepting input', async kind => {
 	const output = captureOutput();
-	expect(await runLineWorkflow(async ui => {
-		if (kind === 'select') await ui.select('Choose', []);
-		else await ui[kind]('Continue?');
-		ui.success('unexpected');
-	})).toBe(1);
+	expect(
+		await runLineWorkflow(async ui => {
+			if (kind === 'select') await ui.select('Choose', []);
+			else await ui[kind]('Continue?');
+			ui.success('unexpected');
+		}),
+	).toBe(1);
 	expect(output).toEqual(['repo-lib\n', '× This command requires an interactive terminal for input.\n']);
 });
 
-it.each([false, true])('drains interrupted work and preserves cleanup diagnostics (cleanup failed=%s)', async cleanupFailed => {
-	const output = captureOutput();
-	const listeners = process.listeners('SIGINT');
-	const result = await runLineWorkflow(async ui => {
-		await ui.busy('Copying', async () => {
-			process.emit('SIGINT', 'SIGINT');
-			expect(ui.signal?.aborted).toBe(true);
-			await Promise.resolve();
-			if (cleanupFailed) throw new AtomicCleanupError('fixture.tmp', ui.signal!.reason, new Error('fixture cleanup failed'));
+it.each([false, true])(
+	'drains interrupted work and preserves cleanup diagnostics (cleanup failed=%s)',
+	async cleanupFailed => {
+		const output = captureOutput();
+		const listeners = process.listeners('SIGINT');
+		const result = await runLineWorkflow(async ui => {
+			await ui.busy('Copying', async () => {
+				process.emit('SIGINT', 'SIGINT');
+				expect(ui.signal?.aborted).toBe(true);
+				await Promise.resolve();
+				if (cleanupFailed)
+					throw new AtomicCleanupError('fixture.tmp', ui.signal!.reason, new Error('fixture cleanup failed'));
+			});
+			ui.success('unexpected');
 		});
-		ui.success('unexpected');
-	});
-	expect(result).toBe(130);
-	expect(output.at(-1)).toMatch(cleanupFailed ? /fixture cleanup failed/u : /Cancelled/u);
-	expect(output.join('')).not.toContain('unexpected');
-	expect(process.listeners('SIGINT')).toEqual(listeners);
-});
+		expect(result).toBe(130);
+		expect(output.at(-1)).toMatch(cleanupFailed ? /fixture cleanup failed/u : /Cancelled/u);
+		expect(output.join('')).not.toContain('unexpected');
+		expect(process.listeners('SIGINT')).toEqual(listeners);
+	},
+);

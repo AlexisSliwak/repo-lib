@@ -1,7 +1,16 @@
 import {spawn} from 'node:child_process';
 import {readdir, realpath} from 'node:fs/promises';
 import path from 'node:path';
-import {assertValidPathBytes, createNestedProjectMatcher, decodePathBytes, fromPortablePath, isGitMetadataName, isReservedPayloadPath, payloadPathIdentity, sortPayloadPaths} from './path-policy.js';
+import {
+	assertValidPathBytes,
+	createNestedProjectMatcher,
+	decodePathBytes,
+	fromPortablePath,
+	isGitMetadataName,
+	isReservedPayloadPath,
+	payloadPathIdentity,
+	sortPayloadPaths,
+} from './path-policy.js';
 import {assertSafePath, crossesNestedGitWorktree, isGitAdministrativeDirectory} from './filesystem.js';
 import {validateRemoteUrl} from './remote-url.js';
 import {drainAll, mapConcurrent} from './concurrency.js';
@@ -12,11 +21,21 @@ const DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 // A caller (including a Git hook) must not redirect our cwd-based repository,
 // index, or object lookup. Keep transport/authentication and global config env.
 const LOCAL_GIT_ENVIRONMENT = new Set([
-	'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG', 'GIT_CONFIG_PARAMETERS',
-	'GIT_CONFIG_COUNT', 'GIT_OBJECT_DIRECTORY', 'GIT_DIR', 'GIT_WORK_TREE',
-	'GIT_IMPLICIT_WORK_TREE', 'GIT_GRAFT_FILE', 'GIT_INDEX_FILE',
-	'GIT_NO_REPLACE_OBJECTS', 'GIT_REPLACE_REF_BASE', 'GIT_PREFIX',
-	'GIT_SHALLOW_FILE', 'GIT_COMMON_DIR',
+	'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+	'GIT_CONFIG',
+	'GIT_CONFIG_PARAMETERS',
+	'GIT_CONFIG_COUNT',
+	'GIT_OBJECT_DIRECTORY',
+	'GIT_DIR',
+	'GIT_WORK_TREE',
+	'GIT_IMPLICIT_WORK_TREE',
+	'GIT_GRAFT_FILE',
+	'GIT_INDEX_FILE',
+	'GIT_NO_REPLACE_OBJECTS',
+	'GIT_REPLACE_REF_BASE',
+	'GIT_PREFIX',
+	'GIT_SHALLOW_FILE',
+	'GIT_COMMON_DIR',
 ]);
 
 /** A directory can discover its repository. A selected worktree must keep its own index. */
@@ -157,16 +176,16 @@ export async function runGit(
 		let outputLimitError: Error | undefined;
 		let processError: Error | undefined;
 		if (options.input) {
-			child.stdin!.on('error', (error: Error) => {processError ??= error;});
+			child.stdin!.on('error', (error: Error) => {
+				processError ??= error;
+			});
 			child.stdin!.end(options.input);
 		}
 
 		const collect = (target: Buffer[]) => (chunk: Buffer) => {
 			outputBytes += chunk.length;
 			if (outputBytes > maxOutputBytes && outputLimitError === undefined) {
-				outputLimitError = new Error(
-					`Git output exceeded the ${maxOutputBytes} byte safety limit`,
-				);
+				outputLimitError = new Error(`Git output exceeded the ${maxOutputBytes} byte safety limit`);
 				child.kill();
 				return;
 			}
@@ -180,7 +199,9 @@ export async function runGit(
 		child.stderr!.on('data', collect(stderrChunks));
 		// Abort emits error before the process and its stdio have closed. Do not
 		// let callers start cleanup or replacement work while Git is still alive.
-		child.once('error', error => {processError = error;});
+		child.once('error', error => {
+			processError = error;
+		});
 		child.once('close', (code, signal) => {
 			if (outputLimitError !== undefined) {
 				reject(outputLimitError);
@@ -233,11 +254,10 @@ function nulDelimited(buffer: Buffer): string[] {
 export async function findGitRoot(startPath: string, signal?: AbortSignal): Promise<string> {
 	signal?.throwIfAborted();
 	const canonicalStart = await canonicalDirectory(startPath);
-	const result = await runGit(
-		canonicalStart,
-		['rev-parse', '--path-format=absolute', '--show-toplevel'],
-		{allowExitCodes: [0, 128], signal},
-	);
+	const result = await runGit(canonicalStart, ['rev-parse', '--path-format=absolute', '--show-toplevel'], {
+		allowExitCodes: [0, 128],
+		signal,
+	});
 
 	const root = result.exitCode === 0 ? pathOutput(result) : '';
 	if (!root) throw new GitRepositoryNotFoundError(canonicalStart);
@@ -260,11 +280,10 @@ export async function isGitWorkTree(directory: string, signal?: AbortSignal): Pr
 		return false;
 	}
 
-	const result = await runGit(
-		canonical,
-		['rev-parse', '--is-inside-work-tree', '--show-toplevel'],
-		{allowExitCodes: [0, 128], signal},
-	);
+	const result = await runGit(canonical, ['rev-parse', '--is-inside-work-tree', '--show-toplevel'], {
+		allowExitCodes: [0, 128],
+		signal,
+	});
 	if (result.exitCode !== 0) {
 		return false;
 	}
@@ -275,8 +294,7 @@ export async function isGitWorkTree(directory: string, signal?: AbortSignal): Pr
 		return false;
 	}
 
-	const isRoot =
-		path.relative(await canonicalDirectory(output.slice(prefix[0].length)), canonical) === '';
+	const isRoot = path.relative(await canonicalDirectory(output.slice(prefix[0].length)), canonical) === '';
 	return isRoot;
 }
 
@@ -292,8 +310,10 @@ export async function discoverGitRepositories(searchRoot: string, signal?: Abort
 	const visit = async (directory: string): Promise<void> => {
 		signal?.throwIfAborted();
 		if (await isGitAdministrativeDirectory(directory)) return;
-		const entries = (await readdir(directory, {withFileTypes: true, encoding: 'buffer'}))
-			.map(entry => ({entry, name: decodePathBytes(entry.name)}));
+		const entries = (await readdir(directory, {withFileTypes: true, encoding: 'buffer'})).map(entry => ({
+			entry,
+			name: decodePathBytes(entry.name),
+		}));
 		signal?.throwIfAborted();
 		const hasGitMarker = entries.some(({name}) => isGitMetadataName(name));
 		if (hasGitMarker && (await isGitWorkTree(directory, signal))) {
@@ -376,7 +396,11 @@ export async function getTrackedFileSet(repoRoot: GitLocation, signal?: AbortSig
 export async function getUntrackedNonIgnoredFileSet(root: GitLocation, files: readonly string[], signal?: AbortSignal) {
 	const found = new Set<string>();
 	const query = async (batch: string[]) => {
-		const result = await runGit(root, ['--literal-pathspecs', 'ls-files', '--others', '--exclude-standard', '-z', '--', ...batch], {signal});
+		const result = await runGit(
+			root,
+			['--literal-pathspecs', 'ls-files', '--others', '--exclude-standard', '-z', '--', ...batch],
+			{signal},
+		);
 		for (const file of nulDelimited(result.stdout)) found.add(file);
 	};
 	let batch: string[] = [];
@@ -402,7 +426,11 @@ interface DiscoveryScope {
 }
 
 /** Inspect directories before giving Git pathspecs: ls-files otherwise recurses into bare repositories. */
-export async function getUntrackedNonIgnoredFiles(repoRoot: GitLocation, signal?: AbortSignal, scope?: DiscoveryScope): Promise<string[]> {
+export async function getUntrackedNonIgnoredFiles(
+	repoRoot: GitLocation,
+	signal?: AbortSignal,
+	scope?: DiscoveryScope,
+): Promise<string[]> {
 	const root = await resolveGitLocation(repoRoot, signal);
 	const isTracked = scope?.isTracked ?? createTrackedPathMatcher(await getTrackedFileSet(root, signal));
 	const leaves: string[] = [];
@@ -412,8 +440,16 @@ export async function getUntrackedNonIgnoredFiles(repoRoot: GitLocation, signal?
 		for (const directory of directories) {
 			signal?.throwIfAborted();
 			const absolute = path.join(root.gitRoot, fromPortablePath(directory));
-			if (directory && (scope?.isChild(absolute) || await crossesNestedGitWorktree(root.gitRoot, absolute) ||
-				(scope && await crossesNestedGitWorktree(scope.libraryRoot, path.join(scope.libraryRoot, fromPortablePath(directory)))))) {
+			if (
+				directory &&
+				(scope?.isChild(absolute) ||
+					(await crossesNestedGitWorktree(root.gitRoot, absolute)) ||
+					(scope &&
+						(await crossesNestedGitWorktree(
+							scope.libraryRoot,
+							path.join(scope.libraryRoot, fromPortablePath(directory)),
+						))))
+			) {
 				scope?.skipped.push(`${directory} (nested-project)`);
 				continue;
 			}
@@ -428,7 +464,9 @@ export async function getUntrackedNonIgnoredFiles(repoRoot: GitLocation, signal?
 		}
 		if (next.length === 0) break;
 		const result = await runGit(root, ['check-ignore', '-z', '--stdin'], {
-			signal, input: Buffer.from(next.join('\0') + '\0'), allowExitCodes: [0, 1],
+			signal,
+			input: Buffer.from(next.join('\0') + '\0'),
+			allowExitCodes: [0, 1],
 		});
 		const ignored = new Set(nulDelimited(result.stdout));
 		directories = next.filter(name => !ignored.has(name)).map(name => name.slice(2));
@@ -445,13 +483,11 @@ export async function hasCleanTrackedWorktree(repoRoot: string, signal?: AbortSi
 }
 
 async function readCleanTrackedWorktree(root: GitLocation, signal?: AbortSignal): Promise<boolean> {
-	const result = await runGit(root, [
-		'status',
-		'--porcelain=v1',
-		'--untracked-files=no',
-		'--ignore-submodules=untracked',
-		'-z',
-	], {signal});
+	const result = await runGit(
+		root,
+		['status', '--porcelain=v1', '--untracked-files=no', '--ignore-submodules=untracked', '-z'],
+		{signal},
+	);
 	return result.stdout.length === 0;
 }
 
@@ -478,11 +514,10 @@ export async function getUpstream(repoRoot: string, signal?: AbortSignal): Promi
 }
 
 async function readUpstream(root: GitLocation, signal?: AbortSignal): Promise<string | undefined> {
-	const result = await runGit(
-		root,
-		['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'],
-		{allowExitCodes: [0, 128], signal},
-	);
+	const result = await runGit(root, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'], {
+		allowExitCodes: [0, 128],
+		signal,
+	});
 	const upstream = pathOutput(result);
 	return result.exitCode === 0 && upstream.length > 0 ? upstream : undefined;
 }
@@ -519,10 +554,7 @@ export async function inspectPullPreflight(
 	}
 
 	if (upstream === undefined) {
-		throw new PullPreflightError(
-			'missing-upstream',
-			`Branch ${branch} has no configured upstream`,
-		);
+		throw new PullPreflightError('missing-upstream', `Branch ${branch} has no configured upstream`);
 	}
 
 	const [remoteResult, mergeResult] = await drainAll([
@@ -535,33 +567,21 @@ export async function inspectPullPreflight(
 	signal?.throwIfAborted();
 	const [remoteName] = nulDelimited(remoteResult.stdout);
 	if (!remoteName) {
-		throw new PullPreflightError(
-			'missing-upstream-remote',
-			`Branch ${branch} has no configured upstream remote`,
-		);
+		throw new PullPreflightError('missing-upstream-remote', `Branch ${branch} has no configured upstream remote`);
 	}
 	if (remoteName === '.') {
-		throw new PullPreflightError(
-			'local-upstream',
-			`Branch ${branch} tracks a local branch, not a remote repository`,
-		);
+		throw new PullPreflightError('local-upstream', `Branch ${branch} tracks a local branch, not a remote repository`);
 	}
 
 	// Other remotes are not used by this pull. Keep validation proportional to
 	// the selected remote, retaining raw-value and insteadOf expansion checks.
 	const matchingRemoteUrls = (await readRemoteUrls(root, remoteName, signal)).map(remote => remote.url);
 	if (matchingRemoteUrls.length === 0) {
-		throw new PullPreflightError(
-			'missing-upstream-remote',
-			`Upstream remote ${remoteName} has no fetch URL`,
-		);
+		throw new PullPreflightError('missing-upstream-remote', `Upstream remote ${remoteName} has no fetch URL`);
 	}
 
 	if (!matchingRemoteUrls.includes(expectedRemoteUrl)) {
-		throw new PullPreflightError(
-			'remote-url-mismatch',
-			`Upstream remote ${remoteName} does not match remote-repo.txt`,
-		);
+		throw new PullPreflightError('remote-url-mismatch', `Upstream remote ${remoteName} does not match remote-repo.txt`);
 	}
 
 	// Fetch interprets its repository argument again: a remote name or another
@@ -595,40 +615,74 @@ export const assertPullReady = inspectPullPreflight;
 export async function readBranchTracking(root: SelectedWorktree, signal?: AbortSignal) {
 	const [branch, upstream] = await drainAll([readCurrentBranch(root, signal), readUpstream(root, signal)] as const);
 	// A fetch can resolve an already configured upstream without changing these settings.
-	const setting = async (key: string) => branch
-		? (await runGit(root, ['config', '--null', '--get-all', 'branch.' + branch + '.' + key], {allowExitCodes: [0, 1], signal})).stdout.toString('utf8')
-		: '';
+	const setting = async (key: string) =>
+		branch
+			? (
+					await runGit(root, ['config', '--null', '--get-all', 'branch.' + branch + '.' + key], {
+						allowExitCodes: [0, 1],
+						signal,
+					})
+				).stdout.toString('utf8')
+			: '';
 	const [remoteConfig, mergeConfig] = await drainAll([setting('remote'), setting('merge')]);
 	return {branch, upstream, remoteConfig, mergeConfig};
 }
 
 export async function effectiveAddress(cwd: GitLocation, address: string, signal?: AbortSignal) {
-	return decodePathBytes((await runGit(cwd, ['ls-remote', '--get-url', '--', address], {signal})).stdout).replace(/\n$/u, '');
+	return decodePathBytes((await runGit(cwd, ['ls-remote', '--get-url', '--', address], {signal})).stdout).replace(
+		/\n$/u,
+		'',
+	);
 }
 
-export async function fetchTrackingBranch(root: SelectedWorktree, remote: GitRemote, branch: string, signal?: AbortSignal) {
+export async function fetchTrackingBranch(
+	root: SelectedWorktree,
+	remote: GitRemote,
+	branch: string,
+	signal?: AbortSignal,
+) {
 	const tracking = `refs/remotes/${remote.name}/${branch}`;
 	const valid = await runGit(root, ['check-ref-format', 'refs/heads/' + branch], {allowExitCodes: [0, 1], signal});
-	if (valid.exitCode || branch === 'HEAD' || branch.startsWith('-')) throw new Error('Enter a valid remote branch name.');
-	const specs = await runGit(root, ['config', '--null', '--get-all', `remote.${remote.name}.fetch`], {allowExitCodes: [0, 1], signal});
+	if (valid.exitCode || branch === 'HEAD' || branch.startsWith('-'))
+		throw new Error('Enter a valid remote branch name.');
+	const specs = await runGit(root, ['config', '--null', '--get-all', `remote.${remote.name}.fetch`], {
+		allowExitCodes: [0, 1],
+		signal,
+	});
 	const fetchSpecs = nulDelimited(specs.stdout);
 	if (fetchSpecs.length !== 1 || fetchSpecs[0]!.replace(/^\+/u, '') !== `refs/heads/*:refs/remotes/${remote.name}/*`) {
 		throw new Error('This remote uses custom fetch mappings. Configure its branch upstream with Git.');
 	}
 	const symbolic = await runGit(root, ['symbolic-ref', '--quiet', tracking], {allowExitCodes: [0, 1, 128], signal});
 	if (!symbolic.exitCode) throw new Error('Choose a branch instead of a symbolic tracking reference.');
-	await runGit(root, ['fetch', '--no-recurse-submodules', '--no-tags', '--refmap=', '--', remote.url,
-		`refs/heads/${branch}:${tracking}`], {signal});
+	await runGit(
+		root,
+		[
+			'fetch',
+			'--no-recurse-submodules',
+			'--no-tags',
+			'--refmap=',
+			'--',
+			remote.url,
+			`refs/heads/${branch}:${tracking}`,
+		],
+		{signal},
+	);
 	return tracking;
 }
 
 /** Inspect tree records only. Git's own fast-forward can write files before the payload review. */
 async function checkIncomingProjectBoundaries(
-	root: SelectedWorktree, incoming: string, registeredChildren: readonly string[], signal?: AbortSignal,
+	root: SelectedWorktree,
+	incoming: string,
+	registeredChildren: readonly string[],
+	signal?: AbortSignal,
 ): Promise<void> {
-	const diff = await runGit(root, [
-		'diff', '--raw', '-z', '--no-renames', '--no-ext-diff', '--ignore-submodules=none', `HEAD...${incoming}`, '--',
-	], {signal});
+	const diff = await runGit(
+		root,
+		['diff', '--raw', '-z', '--no-renames', '--no-ext-diff', '--ignore-submodules=none', `HEAD...${incoming}`, '--'],
+		{signal},
+	);
 	const records = nulDelimited(diff.stdout);
 	const childRoots = [...registeredChildren];
 	const removedTrackedSymlinks = new Set<string>();
@@ -656,9 +710,14 @@ async function checkIncomingProjectBoundaries(
 		// that entry still belong to the child, including a deinitialized submodule.
 		const pointer = newMode === '160000' || (oldMode === '160000' && newMode === '000000');
 		const scope = pointer ? path.dirname(target) : target;
-		if (isNested(scope) || (newMode !== '000000' && ancestorsOfChildren.has(payloadPathIdentity(target))) ||
-			await crossesNestedGitWorktree(root.gitRoot, scope, removedTrackedSymlinks)) {
-			throw new Error(`Git update would change "${relative}" inside a nested project. The parent branch was not updated.`);
+		if (
+			isNested(scope) ||
+			(newMode !== '000000' && ancestorsOfChildren.has(payloadPathIdentity(target))) ||
+			(await crossesNestedGitWorktree(root.gitRoot, scope, removedTrackedSymlinks))
+		) {
+			throw new Error(
+				`Git update would change "${relative}" inside a nested project. The parent branch was not updated.`,
+			);
 		}
 	}
 }
@@ -676,35 +735,43 @@ export async function pullFastForward(
 	approved?: PullPreflight,
 ): Promise<PullResult> {
 	const preflight = await inspectPullPreflight(repoRoot, expectedRemoteUrl, signal);
-	if (approved && (approved.root !== preflight.root || approved.branch !== preflight.branch ||
-		approved.remoteName !== preflight.remoteName || approved.mergeRef !== preflight.mergeRef)) {
+	if (
+		approved &&
+		(approved.root !== preflight.root ||
+			approved.branch !== preflight.branch ||
+			approved.remoteName !== preflight.remoteName ||
+			approved.mergeRef !== preflight.mergeRef)
+	) {
 		throw new Error('The branch or upstream changed. Review the Git update again.');
 	}
 	signal?.throwIfAborted();
 	const root = {gitRoot: preflight.root};
-	const fetched = await runGit(root, [
-		'fetch',
-		'--no-recurse-submodules',
-		'--',
-		expectedRemoteUrl,
-		preflight.mergeRef,
-	], {signal});
+	const fetched = await runGit(
+		root,
+		['fetch', '--no-recurse-submodules', '--', expectedRemoteUrl, preflight.mergeRef],
+		{signal},
+	);
 	signal?.throwIfAborted();
 	const incoming = pathOutput(await runGit(root, ['rev-parse', '--verify', 'FETCH_HEAD^{commit}'], {signal}));
-	await checkIncomingProjectBoundaries(root, incoming, await readRegisteredChildren?.() ?? [], signal);
-	if (await readCurrentBranch(root, signal) !== preflight.branch) {
+	await checkIncomingProjectBoundaries(root, incoming, (await readRegisteredChildren?.()) ?? [], signal);
+	if ((await readCurrentBranch(root, signal)) !== preflight.branch) {
 		throw new Error('The selected branch changed during fetch. Retry the pull from the intended branch.');
 	}
-	const result = await runGit(root, [
-		'-c', 'submodule.recurse=false',
-		'merge',
-		'--ff-only',
-		'--no-overwrite-ignore',
-		'--no-autostash',
-		'--no-squash',
-		'--',
-		incoming,
-	], {signal});
+	const result = await runGit(
+		root,
+		[
+			'-c',
+			'submodule.recurse=false',
+			'merge',
+			'--ff-only',
+			'--no-overwrite-ignore',
+			'--no-autostash',
+			'--no-squash',
+			'--',
+			incoming,
+		],
+		{signal},
+	);
 	return {
 		...preflight,
 		stdout: Buffer.concat([fetched.stdout, result.stdout]).toString('utf8'),

@@ -5,9 +5,9 @@ import {errorMessage} from './core/errors.js';
 import type {WorkflowUi} from './core/workflows.js';
 
 async function version(): Promise<string> {
-	const packageJson = JSON.parse(
-		await readFile(new URL('../package.json', import.meta.url), 'utf8'),
-	) as {version?: unknown};
+	const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')) as {
+		version?: unknown;
+	};
 	return typeof packageJson.version === 'string' ? packageJson.version : 'unknown';
 }
 
@@ -30,14 +30,18 @@ async function main(args: readonly string[]): Promise<number> {
 	}
 
 	const workflow = async (ui: WorkflowUi) => {
-		const {addWorkflow, initWorkflow, listWorkflow, pullWorkflow, pushWorkflow} =
-			await import('./core/workflows.js');
+		const {addWorkflow, initWorkflow, listWorkflow, pullWorkflow, pushWorkflow} = await import('./core/workflows.js');
 		switch (command.name) {
-			case 'init': return initWorkflow(ui);
-			case 'add': return addWorkflow(ui, command.paths);
-			case 'push': return pushWorkflow(ui, command.all);
-			case 'pull': return pullWorkflow(ui);
-			case 'list': return listWorkflow(ui);
+			case 'init':
+				return initWorkflow(ui);
+			case 'add':
+				return addWorkflow(ui, command.paths);
+			case 'push':
+				return pushWorkflow(ui, command.all);
+			case 'pull':
+				return pullWorkflow(ui);
+			case 'list':
+				return listWorkflow(ui);
 		}
 	};
 
@@ -52,10 +56,7 @@ async function main(args: readonly string[]): Promise<number> {
 		import('react'),
 		import('./ui/workflow-app.js'),
 	]);
-	const instance = render(
-		createElement(WorkflowApp, {workflow, interactive}),
-		{exitOnCtrlC: false, interactive},
-	);
+	const instance = render(createElement(WorkflowApp, {workflow, interactive}), {exitOnCtrlC: false, interactive});
 	const result = await instance.waitUntilExit();
 	return typeof result === 'number' ? result : 0;
 }

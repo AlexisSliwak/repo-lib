@@ -4,8 +4,13 @@ import {expect, it} from 'vitest';
 import {readText, createSandbox, FakeUi, git} from './helpers.js';
 import {createProjectPair, registerProjects, runSync, syncCommands} from './workflow-fixture.js';
 
-it.each(syncCommands.flatMap(command => ['worktree', 'library'].flatMap(side => ['directory', 'file'].map(marker => ({command, side, marker})))))(
-	'$command preserves its entire plan when a nested Git $marker appears in the $side during approval', async ({command, side, marker}) => {
+it.each(
+	syncCommands.flatMap(command =>
+		['worktree', 'library'].flatMap(side => ['directory', 'file'].map(marker => ({command, side, marker}))),
+	),
+)(
+	'$command preserves its entire plan when a nested Git $marker appears in the $side during approval',
+	async ({command, side, marker}) => {
 		await using sandbox = await createSandbox();
 		const {project, library} = await createProjectPair(sandbox);
 		if (command !== 'pull') await git(project, 'remote', 'add', 'origin', 'https://example.invalid/repo');

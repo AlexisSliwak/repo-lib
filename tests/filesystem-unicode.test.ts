@@ -11,10 +11,12 @@ it.each(['root', 'target'])('rejects an unpaired surrogate in a %s before it ali
 	const actualFile = path.join(actualRoot, 'payload');
 	await writeFile(actualFile, 'preserve');
 	const malformedRoot = path.join(sandbox.worktree, '\uD800');
-	await expect(assertSafePath(
-		side === 'root' ? malformedRoot : sandbox.worktree,
-		side === 'root' ? actualFile : path.join(malformedRoot, 'payload'),
-	)).rejects.toThrow(/Unicode/u);
+	await expect(
+		assertSafePath(
+			side === 'root' ? malformedRoot : sandbox.worktree,
+			side === 'root' ? actualFile : path.join(malformedRoot, 'payload'),
+		),
+	).rejects.toThrow(/Unicode/u);
 	expect(await readFile(actualFile, 'utf8')).toBe('preserve');
 });
 
@@ -23,7 +25,9 @@ it('does not publish a malformed missing destination as a replacement-character 
 	await mkdir(sandbox.library);
 	const source = path.join(sandbox.worktree, 'source');
 	await writeFile(source, 'synthetic payload');
-	await expect(copyFileAtomic(source, path.join(sandbox.library, '\uD800'), sandbox.library)).rejects.toThrow(/Unicode/u);
+	await expect(copyFileAtomic(source, path.join(sandbox.library, '\uD800'), sandbox.library)).rejects.toThrow(
+		/Unicode/u,
+	);
 	await expect(readFile(path.join(sandbox.library, '\uFFFD'))).rejects.toMatchObject({code: 'ENOENT'});
 });
 

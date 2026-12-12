@@ -37,7 +37,9 @@ it('reads index membership without encoding sort keys and retains ordered array 
 	expect(tracked).toEqual(knownNames);
 	expect(encoding.mock.calls.filter(([value]) => typeof value === 'string' && knownNames.has(value))).toHaveLength(0);
 	encoding.mockRestore();
-	expect(await getTrackedFiles(sandbox.worktree)).toEqual([...knownNames].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))));
+	expect(await getTrackedFiles(sandbox.worktree)).toEqual(
+		[...knownNames].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))),
+	);
 });
 
 it('extracts only gitlink names from staged records, including the first and last record', async () => {
@@ -56,14 +58,17 @@ it('extracts only gitlink names from staged records, including the first and las
 	expect(await getGitlinkPaths(fixture.worktree)).toEqual(expected);
 });
 
-it.runIf(process.platform !== 'win32')('validates ordinary indexed path bytes even when there are no gitlinks', async () => {
-	await using fixture = await createSandbox();
-	await initRepository(fixture.worktree);
-	const filename = Buffer.concat([Buffer.from(path.join(fixture.worktree, 'raw-')), Buffer.from([0xff])]);
-	await writeFile(filename, 'ordinary');
-	await git(fixture.worktree, 'add', '--all');
-	await expect(getGitlinkPaths(fixture.worktree)).rejects.toThrow(/valid UTF-8/u);
-});
+it.runIf(process.platform !== 'win32')(
+	'validates ordinary indexed path bytes even when there are no gitlinks',
+	async () => {
+		await using fixture = await createSandbox();
+		await initRepository(fixture.worktree);
+		const filename = Buffer.concat([Buffer.from(path.join(fixture.worktree, 'raw-')), Buffer.from([0xff])]);
+		await writeFile(filename, 'ordinary');
+		await git(fixture.worktree, 'add', '--all');
+		await expect(getGitlinkPaths(fixture.worktree)).rejects.toThrow(/valid UTF-8/u);
+	},
+);
 
 it('deduplicates unmerged gitlinks without decoding ordinary stage records as one large string', async () => {
 	await using fixture = await createSandbox();
@@ -73,12 +78,15 @@ it('deduplicates unmerged gitlinks without decoding ordinary stage records as on
 	const records = Array.from({length: 256}, (_, i) => `100644 ${blob}\tfile-${i}`);
 	records.push(`160000 ${head} 2\tsubmodule`, `160000 ${head} 3\tsubmodule`);
 	execFileSync('git', ['update-index', '--index-info'], {
-		cwd: fixture.worktree, env: fixtureGitEnvironment(), input: records.join('\n') + '\n',
+		cwd: fixture.worktree,
+		env: fixtureGitEnvironment(),
+		input: records.join('\n') + '\n',
 	});
 	const toString = vi.spyOn(Buffer.prototype, 'toString');
 	const links = await getGitlinkPaths(fixture.worktree);
-	const decodedWholeIndex = toString.mock.calls.some(([encoding, start, end], i) =>
-		encoding === 'utf8' && start === undefined && end === undefined && toString.mock.contexts[i]!.length > 10_000,
+	const decodedWholeIndex = toString.mock.calls.some(
+		([encoding, start, end], i) =>
+			encoding === 'utf8' && start === undefined && end === undefined && toString.mock.contexts[i]!.length > 10_000,
 	);
 	toString.mockRestore();
 	expect(links).toEqual(['submodule']);

@@ -7,18 +7,24 @@ import {createSandbox} from './helpers.js';
 const measured = vi.hoisted(() => ({reads: 0, readLimit: Infinity}));
 vi.mock('node:fs/promises', async importOriginal => {
 	const actual = await importOriginal<typeof import('node:fs/promises')>();
-	return {...actual, open: async (...args: Parameters<typeof actual.open>) => {
-		const handle = await actual.open(...args);
-		const read = handle.read.bind(handle);
-		handle.read = (async (...args: Parameters<typeof read>) => {
-			const [buffer, offset, length, position] = args as unknown as [Buffer, number, number, number | null];
-			measured.reads++;
-			return read(buffer, offset, Math.min(length, measured.readLimit), position);
-		}) as typeof handle.read;
-		return handle;
-	}};
+	return {
+		...actual,
+		open: async (...args: Parameters<typeof actual.open>) => {
+			const handle = await actual.open(...args);
+			const read = handle.read.bind(handle);
+			handle.read = (async (...args: Parameters<typeof read>) => {
+				const [buffer, offset, length, position] = args as unknown as [Buffer, number, number, number | null];
+				measured.reads++;
+				return read(buffer, offset, Math.min(length, measured.readLimit), position);
+			}) as typeof handle.read;
+			return handle;
+		},
+	};
 });
-afterEach(() => {measured.reads = 0; measured.readLimit = Infinity;});
+afterEach(() => {
+	measured.reads = 0;
+	measured.readLimit = Infinity;
+});
 
 it.each([
 	{size: 0, reads: 2},

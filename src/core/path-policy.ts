@@ -16,7 +16,8 @@ export function payloadPathIdentity(value: string): string {
 
 /** Preserve UTF-8 byte ordering with one encoding per path, not per comparison. */
 export function sortPayloadPaths(paths: readonly string[]): string[] {
-	return paths.map(value => ({value, bytes: Buffer.from(value)}))
+	return paths
+		.map(value => ({value, bytes: Buffer.from(value)}))
 		.sort((first, second) => first.bytes.compare(second.bytes))
 		.map(entry => entry.value);
 }
@@ -24,7 +25,9 @@ export function sortPayloadPaths(paths: readonly string[]): string[] {
 /** Reject lossy decoding: distinct native filenames must never share an identity. */
 export function assertValidPathBytes(value: Buffer): void {
 	if (!isUtf8(value)) {
-		throw new Error('A path is not valid UTF-8 and cannot be mapped safely. Rename it with a UTF-8 filename before syncing.');
+		throw new Error(
+			'A path is not valid UTF-8 and cannot be mapped safely. Rename it with a UTF-8 filename before syncing.',
+		);
 	}
 }
 
@@ -33,11 +36,7 @@ export function decodePathBytes(value: Buffer): string {
 	return value.toString('utf8');
 }
 
-export function isPathInside(
-	parent: string,
-	candidate: string,
-	options: {allowEqual?: boolean} = {},
-): boolean {
+export function isPathInside(parent: string, candidate: string, options: {allowEqual?: boolean} = {}): boolean {
 	const comparable = (value: string): string => {
 		const normalized = path.resolve(value);
 		return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
@@ -51,10 +50,7 @@ export function rootsOverlap(first: string, second: string): boolean {
 	return isPathInside(first, second) || isPathInside(second, first);
 }
 
-export function pathCrossesNestedProject(
-	candidate: string,
-	nestedProjectRoots: readonly string[],
-): boolean {
+export function pathCrossesNestedProject(candidate: string, nestedProjectRoots: readonly string[]): boolean {
 	return nestedProjectRoots.some(root => isPathInside(root, candidate));
 }
 

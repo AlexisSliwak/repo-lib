@@ -3,7 +3,11 @@ import type {RepositoryInfo, ReviewContents, SelectOption, SyncReview, SyncSumma
 export const commands = [
 	'init',
 	'register',
-	'clone', 'repository', 'addRemote', 'chooseRemote', 'setUpstream',
+	'clone',
+	'repository',
+	'addRemote',
+	'chooseRemote',
+	'setUpstream',
 	'addFiles',
 	'addFolder',
 	'push',

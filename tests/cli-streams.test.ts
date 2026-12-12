@@ -6,7 +6,7 @@ const render = vi.hoisted(() => vi.fn(() => ({waitUntilExit: async () => 130})))
 vi.mock('ink', () => ({render}));
 vi.mock('../src/ui/workflow-app.js', () => ({WorkflowApp: () => null}));
 vi.mock('../src/core/workflows.js', async importOriginal => ({
-	...await importOriginal<typeof import('../src/core/workflows.js')>(),
+	...(await importOriginal<typeof import('../src/core/workflows.js')>()),
 	initWorkflow: async (ui: WorkflowUi) => ui.confirm('Continue?'),
 	listWorkflow: async (ui: WorkflowUi) => {
 		ui.info('first');
@@ -45,7 +45,11 @@ async function run(command: string, inputTerminal: boolean, outputTerminal: bool
 	return output.join('');
 }
 
-it.each([[true, false], [false, true], [false, false]] as const)(
+it.each([
+	[true, false],
+	[false, true],
+	[false, false],
+] as const)(
 	'rejects prompts visibly when streams are redirected (stdin TTY=%s, stdout TTY=%s)',
 	async (inputTerminal, outputTerminal) => {
 		const output = await run('init', inputTerminal, outputTerminal);
@@ -61,7 +65,12 @@ it('enables visible Ink prompts when both terminal streams are attached', async 
 	expect(process.exitCode).toBe(130);
 });
 
-it.each([[true, true], [true, false], [false, true], [false, false]] as const)(
+it.each([
+	[true, true],
+	[true, false],
+	[false, true],
+	[false, false],
+] as const)(
 	'writes each listing once without allocating an Ink frame (stdin TTY=%s, stdout TTY=%s)',
 	async (inputTerminal, outputTerminal) => {
 		const output = await run('list', inputTerminal, outputTerminal);

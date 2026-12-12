@@ -7,7 +7,8 @@ import {validateRemoteUrl} from '../src/core/remote-url.js';
 import {createSandbox, git, initRepository} from './helpers.js';
 
 it.each([' -remote.git', '  -remote.git', '\t-remote.git', '\u00a0-remote.git', ' -remote.git '])(
-	'preserves significant leading whitespace before a dash in %j', async url => {
+	'preserves significant leading whitespace before a dash in %j',
+	async url => {
 		await using sandbox = await createSandbox();
 		expect(validateRemoteUrl(url)).toBe(url);
 		await writeRemoteMarker(sandbox.library, url);
@@ -15,9 +16,12 @@ it.each([' -remote.git', '  -remote.git', '\t-remote.git', '\u00a0-remote.git', 
 	},
 );
 
-it.each(['', ' \t ', '-remote.git', '--upload-pack=unsafe', ' remote\n', ' remote\0'])('still rejects empty, option-like and multiline/NUL remote %j', url => {
-	expect(() => validateRemoteUrl(url)).toThrow();
-});
+it.each(['', ' \t ', '-remote.git', '--upload-pack=unsafe', ' remote\n', ' remote\0'])(
+	'still rejects empty, option-like and multiline/NUL remote %j',
+	url => {
+		expect(() => validateRemoteUrl(url)).toThrow();
+	},
+);
 
 it('discovers and fetches a real relative local remote whose filename starts with space then dash', async () => {
 	await using sandbox = await createSandbox();

@@ -13,7 +13,9 @@ import {
 	pullWorkflow,
 	pushWorkflow,
 	registerWorkflow,
-	cloneRepositoryWorkflow, configureRemoteWorkflow, repositoryInfoWorkflow,
+	cloneRepositoryWorkflow,
+	configureRemoteWorkflow,
+	repositoryInfoWorkflow,
 } from '../src/core/workflows.js';
 import {commands, type Command, type Workspace} from './contracts.js';
 import {Operations} from './operations.js';
@@ -40,83 +42,86 @@ async function readWorkspace(): Promise<Workspace | null> {
 
 async function run(command: Command, project: unknown) {
 	const owner = window!;
-	return operations.run(async ui => {
-		const current = await readWorkspace();
-		if (command === 'init') {
-			if (current) throw new Error('A library is already configured. Reload the workspace.');
-			await initWorkflow(ui, {cwd: homedir()});
-			return {};
-		}
-		if (
-			!current ||
-			!displayed ||
-			displayed.libraryRoot !== current.libraryRoot ||
-			displayed.worktreeRoot !== current.worktreeRoot
-		) {
-			throw new Error('The workspace changed. Reload the library before continuing.');
-		}
-		if (command === 'clone') return {project: await cloneRepositoryWorkflow(ui, current)};
-		let cwd: string;
-		if (command === 'register') {
-			const choice = await dialog.showOpenDialog(owner, {
-				title: 'Choose a Git project in your worktree',
-				defaultPath: current.worktreeRoot,
-				properties: ['openDirectory'],
-			});
-			if (choice.canceled || !choice.filePaths[0]) throw new CancelledError();
-			cwd = choice.filePaths[0];
-		} else {
-			if (
-				typeof project !== 'string' ||
-				!current.projects.includes(project) ||
-				!displayed.projects.includes(project)
-			) {
-				throw new Error('This project is no longer registered. Reload the library.');
-			}
-			cwd = projectPaths({...current, schemaVersion: 1}, project).worktreePath;
-		}
-		await assertSafePath(current.worktreeRoot, cwd, {allowRoot: true, allowMissing: false});
-		const root = await canonicalizePath(cwd);
-		const options = {
-			cwd,
-			selectedProject: {root, worktreeRoot: current.worktreeRoot, libraryRoot: current.libraryRoot},
-		};
-		ui.signal?.throwIfAborted();
-		switch (command) {
-			case 'register':
-				return {project: await registerWorkflow(ui, options)};
-			case 'repository':
-				return {repository: await repositoryInfoWorkflow(options, ui.signal)};
-			case 'addRemote':
-			case 'chooseRemote':
-			case 'setUpstream':
-				await configureRemoteWorkflow(ui, command, options);
+	return operations.run(
+		async ui => {
+			const current = await readWorkspace();
+			if (command === 'init') {
+				if (current) throw new Error('A library is already configured. Reload the workspace.');
+				await initWorkflow(ui, {cwd: homedir()});
 				return {};
-			case 'list':
-				return {files: await listWorkflow(ui, options)};
-			case 'pull':
-				return {summary: await pullWorkflow(ui, options)};
-			case 'push':
-			case 'discover':
-				return {summary: await pushWorkflow(ui, command === 'discover', options)};
-			case 'addFiles':
-			case 'addFolder': {
-				const folder = command === 'addFolder';
-				const choice = await dialog.showOpenDialog(owner, {
-					title: folder ? 'Choose a folder to store' : 'Choose files to store',
-					defaultPath: cwd,
-					properties: [
-						folder ? 'openDirectory' : 'openFile',
-						'multiSelections',
-						'showHiddenFiles',
-						'dontAddToRecent',
-					],
-				});
-				if (choice.canceled || !choice.filePaths.length) throw new CancelledError();
-				return {summary: await addWorkflow(ui, choice.filePaths, options)};
 			}
-		}
-	}, command === 'list' || command === 'repository');
+			if (
+				!current ||
+				!displayed ||
+				displayed.libraryRoot !== current.libraryRoot ||
+				displayed.worktreeRoot !== current.worktreeRoot
+			) {
+				throw new Error('The workspace changed. Reload the library before continuing.');
+			}
+			if (command === 'clone') return {project: await cloneRepositoryWorkflow(ui, current)};
+			let cwd: string;
+			if (command === 'register') {
+				const choice = await dialog.showOpenDialog(owner, {
+					title: 'Choose a Git project in your worktree',
+					defaultPath: current.worktreeRoot,
+					properties: ['openDirectory'],
+				});
+				if (choice.canceled || !choice.filePaths[0]) throw new CancelledError();
+				cwd = choice.filePaths[0];
+			} else {
+				if (
+					typeof project !== 'string' ||
+					!current.projects.includes(project) ||
+					!displayed.projects.includes(project)
+				) {
+					throw new Error('This project is no longer registered. Reload the library.');
+				}
+				cwd = projectPaths({...current, schemaVersion: 1}, project).worktreePath;
+			}
+			await assertSafePath(current.worktreeRoot, cwd, {allowRoot: true, allowMissing: false});
+			const root = await canonicalizePath(cwd);
+			const options = {
+				cwd,
+				selectedProject: {root, worktreeRoot: current.worktreeRoot, libraryRoot: current.libraryRoot},
+			};
+			ui.signal?.throwIfAborted();
+			switch (command) {
+				case 'register':
+					return {project: await registerWorkflow(ui, options)};
+				case 'repository':
+					return {repository: await repositoryInfoWorkflow(options, ui.signal)};
+				case 'addRemote':
+				case 'chooseRemote':
+				case 'setUpstream':
+					await configureRemoteWorkflow(ui, command, options);
+					return {};
+				case 'list':
+					return {files: await listWorkflow(ui, options)};
+				case 'pull':
+					return {summary: await pullWorkflow(ui, options)};
+				case 'push':
+				case 'discover':
+					return {summary: await pushWorkflow(ui, command === 'discover', options)};
+				case 'addFiles':
+				case 'addFolder': {
+					const folder = command === 'addFolder';
+					const choice = await dialog.showOpenDialog(owner, {
+						title: folder ? 'Choose a folder to store' : 'Choose files to store',
+						defaultPath: cwd,
+						properties: [
+							folder ? 'openDirectory' : 'openFile',
+							'multiSelections',
+							'showHiddenFiles',
+							'dontAddToRecent',
+						],
+					});
+					if (choice.canceled || !choice.filePaths.length) throw new CancelledError();
+					return {summary: await addWorkflow(ui, choice.filePaths, options)};
+				}
+			}
+		},
+		command === 'list' || command === 'repository',
+	);
 }
 
 function trusted(event: Electron.IpcMainInvokeEvent) {

@@ -8,13 +8,19 @@ import {createProjectPair, registerProjects, runSync, syncCommands} from './work
 const state = vi.hoisted(() => ({afterCopy: undefined as (() => Promise<void>) | undefined, copies: 0}));
 vi.mock('../src/core/filesystem.js', async importOriginal => {
 	const actual = await importOriginal<typeof import('../src/core/filesystem.js')>();
-	return {...actual, copyFileAtomic: async (...args: Parameters<typeof actual.copyFileAtomic>) => {
-		await actual.copyFileAtomic(...args);
-		state.copies++;
-		await state.afterCopy?.();
-	}};
+	return {
+		...actual,
+		copyFileAtomic: async (...args: Parameters<typeof actual.copyFileAtomic>) => {
+			await actual.copyFileAtomic(...args);
+			state.copies++;
+			await state.afterCopy?.();
+		},
+	};
 });
-afterEach(() => {state.afterCopy = undefined; state.copies = 0;});
+afterEach(() => {
+	state.afterCopy = undefined;
+	state.copies = 0;
+});
 
 it.each(syncCommands)('%s stops before the next copy when the mapped library becomes a Git project', async command => {
 	const sandbox = await createSandbox();
@@ -35,7 +41,9 @@ it.each(syncCommands)('%s stops before the next copy when the mapped library bec
 		const operation = runSync(command, ui, options, ['a-first', 'b-second']);
 		await expect(operation).rejects.toThrow(/nested Git/u);
 		expect(state.copies).toBe(1);
-		expect(await readText(command === 'pull' ? project : library, 'a-first')).toBe(command === 'pull' ? 'library' : 'worktree');
+		expect(await readText(command === 'pull' ? project : library, 'a-first')).toBe(
+			command === 'pull' ? 'library' : 'worktree',
+		);
 		expect(await readText(project, 'b-second')).toBe('worktree');
 		expect(await readText(library, 'b-second')).toBe('library');
 		expect(ui.messagesOf('success')).toEqual([]);

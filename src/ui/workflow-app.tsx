@@ -69,12 +69,18 @@ export function WorkflowApp({
 	const ui = useMemo<WorkflowUi>(
 		() => ({
 			signal: cancellation.current.signal,
-			text: (message, defaultValue) => ask<string>(message, answer =>
-				<TextInput {...(defaultValue === undefined ? {} : {defaultValue})} onSubmit={answer} />),
-			select: (message, options) => ask<string>(message, answer =>
-				<Select options={[...options]} visibleOptionCount={Math.min(7, options.length)} onChange={answer} />),
-			confirm: message => ask<boolean>(message, answer =>
-				<ConfirmInput defaultChoice="cancel" onConfirm={() => answer(true)} onCancel={() => answer(false)} />),
+			text: (message, defaultValue) =>
+				ask<string>(message, answer => (
+					<TextInput {...(defaultValue === undefined ? {} : {defaultValue})} onSubmit={answer} />
+				)),
+			select: (message, options) =>
+				ask<string>(message, answer => (
+					<Select options={[...options]} visibleOptionCount={Math.min(7, options.length)} onChange={answer} />
+				)),
+			confirm: message =>
+				ask<boolean>(message, answer => (
+					<ConfirmInput defaultChoice="cancel" onConfirm={() => answer(true)} onCancel={() => answer(false)} />
+				)),
 			info: message => append('info', message),
 			warn: message => append('warning', message),
 			success: message => append('success', message),

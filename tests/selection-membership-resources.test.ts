@@ -17,8 +17,10 @@ it('does not compare every pair of disjoint selected directories', async () => {
 	let files: string[];
 	try {
 		({files} = await collectSelectedFiles(sandbox.worktree, directories, []));
-		pairChecks = relative.mock.calls.filter(([first, second]) => first !== second &&
-			identities.has(first.toLowerCase()) && identities.has(second.toLowerCase())).length;
+		pairChecks = relative.mock.calls.filter(
+			([first, second]) =>
+				first !== second && identities.has(first.toLowerCase()) && identities.has(second.toLowerCase()),
+		).length;
 	} finally {
 		relative.mockRestore();
 	}
@@ -43,5 +45,8 @@ it.runIf(process.platform !== 'win32')('preserves distinct case-sensitive select
 		await mkdir(directory);
 		await writeFile(path.join(directory, 'payload'), 'synthetic');
 	}
-	expect((await collectSelectedFiles(sandbox.worktree, directories, [])).files).toEqual(['Private/payload', 'private/payload']);
+	expect((await collectSelectedFiles(sandbox.worktree, directories, [])).files).toEqual([
+		'Private/payload',
+		'private/payload',
+	]);
 });

@@ -43,27 +43,31 @@ it('stops remote pull when the selected repository disappears before fetching', 
 	expect(ui.messagesOf('success')).toEqual([]);
 });
 
-it.each(['ordinary', 'linked worktree', 'separate Git directory'])('uses the index of a stable %s and still discovers it from a subdirectory', async kind => {
-	await using sandbox = await createSandbox();
-	const source = path.join(sandbox.root, 'source');
-	await initRepository(source);
-	const remote = await publishToBareRemote(sandbox, source);
-	const project = path.join(sandbox.worktree, 'project');
-	if (kind === 'linked worktree') {
-		await git(source, 'worktree', 'add', '-b', 'consumer', project);
-	} else {
-		const layout = kind === 'separate Git directory' ? ['--separate-git-dir', path.join(sandbox.root, 'separate.git')] : [];
-		await git(sandbox.worktree, 'clone', ...layout, '--branch', 'main', remote, project);
-		if (kind === 'ordinary') await git(project, 'config', 'core.worktree', '..');
-	}
-	const subdirectory = path.join(project, 'deeper');
-	await mkdir(subdirectory);
-	await writeFile(path.join(subdirectory, 'local.dat'), 'synthetic');
-	await mkdir(sandbox.library);
-	await registerProjects(sandbox, ['project']);
-	expect(await getTrackedFileSet(subdirectory)).toEqual(new Set(['tracked.txt']));
-	expect(await getRemotes(subdirectory)).toEqual([{name: 'origin', url: remote}]);
-	const ui = new FakeUi({confirm: [true]});
-	expect((await pushWorkflow(ui, true, sandbox.options(subdirectory))).copied).toEqual(['deeper/local.dat']);
-	expect(await readText(sandbox.library, 'project', 'deeper', 'local.dat')).toBe('synthetic');
-});
+it.each(['ordinary', 'linked worktree', 'separate Git directory'])(
+	'uses the index of a stable %s and still discovers it from a subdirectory',
+	async kind => {
+		await using sandbox = await createSandbox();
+		const source = path.join(sandbox.root, 'source');
+		await initRepository(source);
+		const remote = await publishToBareRemote(sandbox, source);
+		const project = path.join(sandbox.worktree, 'project');
+		if (kind === 'linked worktree') {
+			await git(source, 'worktree', 'add', '-b', 'consumer', project);
+		} else {
+			const layout =
+				kind === 'separate Git directory' ? ['--separate-git-dir', path.join(sandbox.root, 'separate.git')] : [];
+			await git(sandbox.worktree, 'clone', ...layout, '--branch', 'main', remote, project);
+			if (kind === 'ordinary') await git(project, 'config', 'core.worktree', '..');
+		}
+		const subdirectory = path.join(project, 'deeper');
+		await mkdir(subdirectory);
+		await writeFile(path.join(subdirectory, 'local.dat'), 'synthetic');
+		await mkdir(sandbox.library);
+		await registerProjects(sandbox, ['project']);
+		expect(await getTrackedFileSet(subdirectory)).toEqual(new Set(['tracked.txt']));
+		expect(await getRemotes(subdirectory)).toEqual([{name: 'origin', url: remote}]);
+		const ui = new FakeUi({confirm: [true]});
+		expect((await pushWorkflow(ui, true, sandbox.options(subdirectory))).copied).toEqual(['deeper/local.dat']);
+		expect(await readText(sandbox.library, 'project', 'deeper', 'local.dat')).toBe('synthetic');
+	},
+);

@@ -3,15 +3,16 @@ import {reviewPanel, type ReviewPreferences} from './review.js';
 import type {Answer, Command, Outcome, Progress, Prompt, Workspace} from './contracts.js';
 
 const api = window.repoLib;
-document
-	.querySelectorAll<HTMLElement>('[data-icon]')
-	.forEach(el => el.replaceChildren(icon(el.dataset.icon as Icon)));
+document.querySelectorAll<HTMLElement>('[data-icon]').forEach(el => el.replaceChildren(icon(el.dataset.icon as Icon)));
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const titles: Record<Command, string> = {
 	init: 'Set up library',
 	register: 'Add project',
-	clone: 'Clone repository', repository: 'Repository settings', addRemote: 'Add Git remote',
-	chooseRemote: 'Choose restore source', setUpstream: 'Set branch upstream',
+	clone: 'Clone repository',
+	repository: 'Repository settings',
+	addRemote: 'Add Git remote',
+	chooseRemote: 'Choose restore source',
+	setUpstream: 'Set branch upstream',
 	addFiles: 'Add files',
 	addFolder: 'Add folder',
 	push: 'Refresh stored files',
@@ -33,7 +34,9 @@ const preferences: ReviewPreferences = {layout: 'Unified', selectAll: true};
 try {
 	preferences.layout = localStorage.getItem('review-layout') === 'Split' ? 'Split' : 'Unified';
 	preferences.selectAll = localStorage.getItem('review-selection') !== 'none';
-} catch { /* Settings still apply to this window when profile storage is unavailable. */ }
+} catch {
+	/* Settings still apply to this window when profile storage is unavailable. */
+}
 let loadError = '';
 let workspaceError = '';
 let listing = false;
@@ -53,9 +56,7 @@ const names: Record<View, string> = {
 };
 const pathOrder = new Intl.Collator(undefined, {numeric: true});
 const errorText = (e: unknown) =>
-	e instanceof Error
-		? e.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
-		: String(e);
+	e instanceof Error ? e.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '') : String(e);
 const base = (value: string) => value.split(/[\\/]/).filter(Boolean).at(-1) ?? value;
 const projectName = (id: string) => (id === '.' ? base(workspace?.worktreeRoot ?? '.') : base(id));
 
@@ -67,11 +68,7 @@ function heading(title: string, lead: string, action?: HTMLElement) {
 	return el;
 }
 function note(title: string, body: string, glyph: Icon = 'folder') {
-	return group(
-		'empty',
-		group('tile-icon', icon(glyph)),
-		group('', node('h3', '', title), node('p', 'muted', body)),
-	);
+	return group('empty', group('tile-icon', icon(glyph)), group('', node('h3', '', title), node('p', 'muted', body)));
 }
 function headerBar(title: string, total?: number) {
 	const label = group('section-title', node('h2', '', title));
@@ -132,22 +129,41 @@ async function openProject(id: string, page: 'project' | 'remotes' = 'project') 
 	}
 }
 function setupPanel() {
-	const diagram = group('directory-pair',
+	const diagram = group(
+		'directory-pair',
 		group('directory', icon('folder'), node('strong', '', 'Worktree'), node('span', '', 'Git projects')),
 		node('span', 'direction-arrow', '⇄'),
-		group('directory library-directory', icon('archive'), node('strong', '', 'Library'), node('span', '', 'Private files')),
+		group(
+			'directory library-directory',
+			icon('archive'),
+			node('strong', '', 'Library'),
+			node('span', '', 'Private files'),
+		),
 	);
-	return group('setup-panel', diagram, node('h2', '', 'Connect your folders'),
-		node('p', 'muted', 'Choose the worktree that holds your Git projects and a separate directory for your private files.'),
-		button('Set up library', () => launch('init'), 'primary', 'plus'));
+	return group(
+		'setup-panel',
+		diagram,
+		node('h2', '', 'Connect your folders'),
+		node(
+			'p',
+			'muted',
+			'Choose the worktree that holds your Git projects and a separate directory for your private files.',
+		),
+		button('Set up library', () => launch('init'), 'primary', 'plus'),
+	);
 }
 function libraryView() {
 	content.append(
 		heading(
 			'Project library',
 			workspace ? workspace.libraryRoot : 'Store and restore private project files on this machine.',
-			workspace ? group('tool-actions', button('Clone repository', () => launch('clone'), '', 'restore'),
-				button('Add project', () => launch('register'), 'primary', 'plus')) : undefined,
+			workspace
+				? group(
+						'tool-actions',
+						button('Clone repository', () => launch('clone'), '', 'restore'),
+						button('Add project', () => launch('register'), 'primary', 'plus'),
+					)
+				: undefined,
 		),
 	);
 	if (workspaceError) {
@@ -220,8 +236,7 @@ function searchable(title: string, values: string[], item: (s: string) => HTMLEl
 			: matches.slice(start, start + size);
 		list.className = matches.length ? (grid ? 'grid' : 'row-list') : '';
 		list.replaceChildren(...visible.map(item));
-		if (!matches.length)
-			list.append(note('No matches', 'Try a different name or clear your search.', 'search'));
+		if (!matches.length) list.append(note('No matches', 'Try a different name or clear your search.', 'search'));
 		pager.replaceChildren();
 		if (matches.length > size) {
 			const prev = button(
@@ -262,7 +277,13 @@ function problem(message: string) {
 function projectView() {
 	content.append(button('Project library', () => route('library'), 'link back', 'back'));
 	const location = project === '.' ? workspace?.worktreeRoot : project.includes('/') ? project : '';
-	content.append(heading(projectName(project), location ?? '', button('Repository settings', () => void openProject(project, 'remotes'), '', 'settings')));
+	content.append(
+		heading(
+			projectName(project),
+			location ?? '',
+			button('Repository settings', () => void openProject(project, 'remotes'), '', 'settings'),
+		),
+	);
 	if (listing) {
 		content.append(
 			group(
@@ -277,18 +298,27 @@ function projectView() {
 		problem(workspaceError || loadError);
 		return;
 	}
-	const store = group('sync-tool',
+	const store = group(
+		'sync-tool',
 		group('tool-heading', icon('store'), node('h2', '', 'Store in library')),
 		node('p', 'muted', 'Choose private files, refresh stored copies, or discover new non-ignored files.'),
-		group('tool-actions',
+		group(
+			'tool-actions',
 			button('Add files', () => launch('addFiles'), 'primary', 'plus'),
 			button('Add folder', () => launch('addFolder')),
 			button('Refresh stored', () => launch('push')),
-			button('Discover new', () => launch('discover'))));
-	const restore = group('sync-tool',
+			button('Discover new', () => launch('discover')),
+		),
+	);
+	const restore = group(
+		'sync-tool',
 		group('tool-heading', icon('restore'), node('h2', '', 'Restore to worktree')),
 		node('p', 'muted', 'Copy private files from this library back into the project.'),
-		group('tool-actions', button('Restore', () => launch('pull'), '', 'restore')));
+		group(
+			'tool-actions',
+			button('Restore', () => launch('pull'), '', 'restore'),
+		),
+	);
 	content.append(group('sync-tools', store, restore));
 	if (!files.length) {
 		content.append(
@@ -300,20 +330,36 @@ function projectView() {
 	searchable('Stored files', files, file => group('row', icon('file'), node('span', 'path', file)));
 }
 function repositoryView() {
-	content.append(button('Project files', () => void openProject(project), 'link back', 'back'),
-		heading('Repository settings', project));
-	if (listing) { content.append(node('p', 'muted', 'Reading local Git configuration…')); return; }
-	if (!repository || workspaceError || loadError) { problem(workspaceError || loadError || 'Repository settings unavailable.'); return; }
+	content.append(
+		button('Project files', () => void openProject(project), 'link back', 'back'),
+		heading('Repository settings', project),
+	);
+	if (listing) {
+		content.append(node('p', 'muted', 'Reading local Git configuration…'));
+		return;
+	}
+	if (!repository || workspaceError || loadError) {
+		problem(workspaceError || loadError || 'Repository settings unavailable.');
+		return;
+	}
 	const info = repository;
 	const upstream = button('Set upstream', () => launch('setUpstream'));
 	upstream.disabled = !info.branch || !info.remotes.some(remote => remote.selected);
 	const source = button('Choose restore source', () => launch('chooseRemote'));
 	source.disabled = !info.remotes.length;
-	const row = (label: string, value: string) => group('detail-line', node('strong', '', label), node('span', 'path', value));
-	content.append(headerBar('Tracked source'), group('panel',
-		row('Local branch', info.branch ?? 'Detached HEAD'), row('Upstream branch', info.upstream ?? 'No resolved upstream'),
-		row('Restore source', info.source ?? 'None selected'), node('p', 'message ' + (info.ready ? 'success' : 'info'), info.status),
-		group('tool-actions', source, upstream)));
+	const row = (label: string, value: string) =>
+		group('detail-line', node('strong', '', label), node('span', 'path', value));
+	content.append(
+		headerBar('Tracked source'),
+		group(
+			'panel',
+			row('Local branch', info.branch ?? 'Detached HEAD'),
+			row('Upstream branch', info.upstream ?? 'No resolved upstream'),
+			row('Restore source', info.source ?? 'None selected'),
+			node('p', 'message ' + (info.ready ? 'success' : 'info'), info.status),
+			group('tool-actions', source, upstream),
+		),
+	);
 	const remoteList = group('panel');
 	for (const remote of info.remotes) {
 		const line = row(remote.name, remote.address);
@@ -330,26 +376,65 @@ function settingsView() {
 	content.append(heading('Workspace details', 'The library and worktree used by the desktop app and CLI.'));
 	const saveStatus = node('p', 'muted preference-status');
 	saveStatus.setAttribute('role', 'status');
-	const preference = (id: string, label: string, choices: string[][], current: string, update: (value: string) => void) => {
+	const preference = (
+		id: string,
+		label: string,
+		choices: string[][],
+		current: string,
+		update: (value: string) => void,
+	) => {
 		const select = node('select');
 		select.id = id;
 		for (const [key, title] of choices) {
-			const option = node('option', '', title!); option.value = key!; select.append(option);
+			const option = node('option', '', title!);
+			option.value = key!;
+			select.append(option);
 		}
 		select.value = current;
 		select.onchange = () => {
 			update(select.value);
-			try { localStorage.setItem(id, select.value); saveStatus.textContent = 'Preferences saved.'; }
-			catch { saveStatus.textContent = 'Applied for this window. Profile storage is unavailable.'; }
+			try {
+				localStorage.setItem(id, select.value);
+				saveStatus.textContent = 'Preferences saved.';
+			} catch {
+				saveStatus.textContent = 'Applied for this window. Profile storage is unavailable.';
+			}
 		};
-		const name = node('label', '', label); name.htmlFor = id;
+		const name = node('label', '', label);
+		name.htmlFor = id;
 		return group('detail-line', name, select);
 	};
-	content.append(headerBar('File review defaults'), group('panel review-settings',
-		preference('review-layout', 'Diff layout', [['Unified','Unified'],['Split','Side by side']], preferences.layout,
-			value => {preferences.layout = value === 'Split' ? 'Split' : 'Unified';}),
-		preference('review-selection', 'Initial selection', [['all', 'All files checked'], ['none','Choose files individually']], preferences.selectAll ? 'all' : 'none',
-			value => {preferences.selectAll = value === 'all';}), saveStatus));
+	content.append(
+		headerBar('File review defaults'),
+		group(
+			'panel review-settings',
+			preference(
+				'review-layout',
+				'Diff layout',
+				[
+					['Unified', 'Unified'],
+					['Split', 'Side by side'],
+				],
+				preferences.layout,
+				value => {
+					preferences.layout = value === 'Split' ? 'Split' : 'Unified';
+				},
+			),
+			preference(
+				'review-selection',
+				'Initial selection',
+				[
+					['all', 'All files checked'],
+					['none', 'Choose files individually'],
+				],
+				preferences.selectAll ? 'all' : 'none',
+				value => {
+					preferences.selectAll = value === 'all';
+				},
+			),
+			saveStatus,
+		),
+	);
 	if (workspaceError) {
 		problem(workspaceError);
 		return;
@@ -361,21 +446,9 @@ function settingsView() {
 	content.append(
 		group(
 			'panel',
-			group(
-				'detail-line',
-				node('strong', '', 'Library directory'),
-				node('span', 'path', workspace.libraryRoot),
-			),
-			group(
-				'detail-line',
-				node('strong', '', 'Worktree directory'),
-				node('span', 'path', workspace.worktreeRoot),
-			),
-			group(
-				'detail-line',
-				node('strong', '', 'Projects'),
-				node('span', '', String(workspace.projects.length)),
-			),
+			group('detail-line', node('strong', '', 'Library directory'), node('span', 'path', workspace.libraryRoot)),
+			group('detail-line', node('strong', '', 'Worktree directory'), node('span', 'path', workspace.worktreeRoot)),
+			group('detail-line', node('strong', '', 'Projects'), node('span', '', String(workspace.projects.length))),
 		),
 	);
 	content.append(
@@ -408,8 +481,7 @@ function counts(outcome: Outcome) {
 			const detail = node('details');
 			detail.append(node('summary', '', `${paths.length} ${label}`));
 			detail.ontoggle = () => {
-				if (detail.open && detail.childElementCount === 1)
-					detail.append(node('pre', 'message', paths.join('\n')));
+				if (detail.open && detail.childElementCount === 1) detail.append(node('pre', 'message', paths.join('\n')));
 			};
 			result.append(detail);
 		}
@@ -418,18 +490,11 @@ function counts(outcome: Outcome) {
 }
 function activityView() {
 	content.append(
-		heading(
-			'Session activity',
-			'Operations performed in this window. Activity is cleared when you close it.',
-		),
+		heading('Session activity', 'Operations performed in this window. Activity is cleared when you close it.'),
 	);
 	if (!history.length) {
 		content.append(
-			note(
-				'No operations this session',
-				'Setup, file additions, refreshes and restores will appear here.',
-				'activity',
-			),
+			note('No operations this session', 'Setup, file additions, refreshes and restores will appear here.', 'activity'),
 		);
 		return;
 	}
@@ -481,7 +546,8 @@ function render() {
 	document.querySelectorAll<HTMLButtonElement>('[data-view]').forEach(el => {
 		const selected = el.dataset.view === view;
 		el.classList.toggle('active', selected);
-		selected ? el.setAttribute('aria-current', 'page') : el.removeAttribute('aria-current');
+		if (selected) el.setAttribute('aria-current', 'page');
+		else el.removeAttribute('aria-current');
 		el.disabled = syncing || listing;
 	});
 	$<HTMLButtonElement>('refresh').disabled = syncing || listing;
@@ -518,7 +584,8 @@ function stopButton() {
 async function execute(command: Command) {
 	const running = active!;
 	$('operation-state').textContent = ['addFiles', 'addFolder', 'push', 'discover', 'pull'].includes(command)
-		? 'Preparing file review…' : 'Working…';
+		? 'Preparing file review…'
+		: 'Working…';
 	$('operation-actions').replaceChildren(stopButton());
 	let outcome: Outcome;
 	try {
@@ -543,7 +610,9 @@ async function execute(command: Command) {
 			'strong',
 			'pill ' + outcome.status,
 			outcome.status === 'completed'
-				? (outcome.summary && !outcome.summary.copied.length && !outcome.summary.removed.length ? 'No private-file changes' : 'Completed')
+				? outcome.summary && !outcome.summary.copied.length && !outcome.summary.removed.length
+					? 'No private-file changes'
+					: 'Completed'
 				: outcome.status === 'cancelled'
 					? 'Cancelled'
 					: 'Operation failed',
@@ -580,7 +649,8 @@ function showQuestion(prompt: Prompt) {
 		question = undefined;
 		field.replaceChildren();
 		actions.replaceChildren(stopButton());
-		$('operation-state').textContent = prompt.kind === 'review' && Array.isArray(value) ? 'Applying selected changes…' : 'Working…';
+		$('operation-state').textContent =
+			prompt.kind === 'review' && Array.isArray(value) ? 'Applying selected changes…' : 'Working…';
 		try {
 			if (await api.answer(prompt.id, value)) return;
 			throw new Error('This choice was not accepted. Review your selection and try again.');
@@ -600,11 +670,16 @@ function showQuestion(prompt: Prompt) {
 		const selection = node('span', 'selection-count');
 		selection.setAttribute('role', 'status');
 		const apply = button('Apply', () => void respond(review.selectedFiles()), 'primary');
-		const review = reviewPanel(prompt.plan, file => api.preview(prompt.id, file), selected => {
-			selection.textContent = `${selected} of ${count} selected`;
-			apply.textContent = `Apply ${selected} ${selected === 1 ? 'change' : 'changes'}`;
-			apply.disabled = selected === 0;
-		}, preferences);
+		const review = reviewPanel(
+			prompt.plan,
+			file => api.preview(prompt.id, file),
+			selected => {
+				selection.textContent = `${selected} of ${count} selected`;
+				apply.textContent = `Apply ${selected} ${selected === 1 ? 'change' : 'changes'}`;
+				apply.disabled = selected === 0;
+			},
+			preferences,
+		);
 		field.append(review.panel);
 		actions.replaceChildren(selection, cancel, apply);
 		cancel.focus();
@@ -693,12 +768,7 @@ document.querySelectorAll<HTMLButtonElement>('[data-view]').forEach(el => {
 });
 $('refresh').onclick = () => void reload();
 document.addEventListener('keydown', event => {
-	if (
-		modal.open ||
-		!['/', 'f'].includes(event.key) ||
-		(event.key === 'f' && !event.ctrlKey && !event.metaKey)
-	)
-		return;
+	if (modal.open || !['/', 'f'].includes(event.key) || (event.key === 'f' && !event.ctrlKey && !event.metaKey)) return;
 	const target = event.target as HTMLElement;
 	if (event.key === '/' && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
 	const input = content.querySelector<HTMLInputElement>('input[type="search"]');

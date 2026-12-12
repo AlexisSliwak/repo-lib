@@ -1,9 +1,4 @@
-import {
-	mkdir,
-	readFile,
-	stat,
-	writeFile,
-} from 'node:fs/promises';
+import {mkdir, readFile, stat, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {afterEach, beforeEach, describe, expect, it} from 'vitest';
 import {
@@ -29,11 +24,14 @@ describe('filesystem safety and payload operations', () => {
 		await sandbox.cleanup();
 	});
 
-	it.runIf(process.platform !== 'win32')('rejects a non-UTF-8 filename instead of selecting a Unicode lookalike', async () => {
-		await writeFile(Buffer.concat([Buffer.from(`${sandbox.worktree}/`), Buffer.from([0xff])]), 'raw');
-		await writeFile(path.join(sandbox.worktree, '\uFFFD'), 'different file');
-		await expect(walkRegularFiles(sandbox.worktree)).rejects.toThrow(/UTF-8/u);
-	});
+	it.runIf(process.platform !== 'win32')(
+		'rejects a non-UTF-8 filename instead of selecting a Unicode lookalike',
+		async () => {
+			await writeFile(Buffer.concat([Buffer.from(`${sandbox.worktree}/`), Buffer.from([0xff])]), 'raw');
+			await writeFile(path.join(sandbox.worktree, '\uFFFD'), 'different file');
+			await expect(walkRegularFiles(sandbox.worktree)).rejects.toThrow(/UTF-8/u);
+		},
+	);
 
 	it('recognizes all reserved metadata path segments', () => {
 		expect(isReservedPayloadPath('.git/config')).toBe(true);
@@ -43,7 +41,8 @@ describe('filesystem safety and payload operations', () => {
 	});
 
 	it.runIf(process.platform === 'win32').for(['source', 'destination', 'missing descendant'])(
-		'rejects a Windows short-name %s without changing existing files', async (side, testContext) => {
+		'rejects a Windows short-name %s without changing existing files',
+		async (side, testContext) => {
 			const name = 'long-payload-filename.txt';
 			const source = path.join(sandbox.worktree, name);
 			const destination = path.join(sandbox.library, name);
@@ -57,14 +56,18 @@ describe('filesystem safety and payload operations', () => {
 				await mkdir(path.join(sandbox.library, folder));
 				const alias = await shortFilename(sandbox.library, folder);
 				if (alias.toLowerCase() === folder) testContext.skip();
-				await expect(copyFileAtomic(source, path.join(sandbox.library, alias, 'new'), sandbox.library)).rejects.toThrow(/path alias/iu);
+				await expect(copyFileAtomic(source, path.join(sandbox.library, alias, 'new'), sandbox.library)).rejects.toThrow(
+					/path alias/iu,
+				);
 				await expect(stat(path.join(sandbox.library, folder, 'new'))).rejects.toMatchObject({code: 'ENOENT'});
 			} else {
-				await expect(copyFileAtomic(
-					side === 'source' ? path.join(sandbox.worktree, sourceAlias) : source,
-					side === 'destination' ? path.join(sandbox.library, destinationAlias) : destination,
-					sandbox.library,
-				)).rejects.toThrow(/path alias/iu);
+				await expect(
+					copyFileAtomic(
+						side === 'source' ? path.join(sandbox.worktree, sourceAlias) : source,
+						side === 'destination' ? path.join(sandbox.library, destinationAlias) : destination,
+						sandbox.library,
+					),
+				).rejects.toThrow(/path alias/iu);
 			}
 			expect(await readFile(source, 'utf8')).toBe('new');
 			expect(await readFile(destination, 'utf8')).toBe('keep');
@@ -79,16 +82,19 @@ describe('filesystem safety and payload operations', () => {
 	});
 
 	it.runIf(process.platform === 'win32').each(['source', 'destination'])(
-		'rejects a stream %s without replacing ordinary file contents', async side => {
+		'rejects a stream %s without replacing ordinary file contents',
+		async side => {
 			const source = path.join(sandbox.worktree, 'payload');
 			const destination = path.join(sandbox.library, 'payload');
 			await writeFile(source, 'new');
 			await writeFile(destination, 'keep');
-			await expect(copyFileAtomic(
-				side === 'source' ? `${source}::$DATA` : source,
-				side === 'destination' ? `${destination}::$DATA` : destination,
-				sandbox.library,
-			)).rejects.toThrow('alternate data streams');
+			await expect(
+				copyFileAtomic(
+					side === 'source' ? `${source}::$DATA` : source,
+					side === 'destination' ? `${destination}::$DATA` : destination,
+					sandbox.library,
+				),
+			).rejects.toThrow('alternate data streams');
 			expect(await readFile(destination, 'utf8')).toBe('keep');
 			expect(await readFile(source, 'utf8')).toBe('new');
 		},
@@ -138,9 +144,7 @@ describe('filesystem safety and payload operations', () => {
 			relativePath: 'remote-repo.txt',
 			reason: 'reserved',
 		});
-		await expect(
-			collectSelectedFiles(project, [path.join(project, '..', 'outside')], []),
-		).rejects.toThrow('escapes');
+		await expect(collectSelectedFiles(project, [path.join(project, '..', 'outside')], [])).rejects.toThrow('escapes');
 	});
 
 	it('collects an explicit file and excludes a selected nested project', async () => {
@@ -149,13 +153,7 @@ describe('filesystem safety and payload operations', () => {
 		await mkdir(nested, {recursive: true});
 		await writeFile(path.join(project, 'one.txt'), 'one');
 		await writeFile(path.join(nested, 'two.txt'), 'two');
-		expect(
-			await collectSelectedFiles(
-				project,
-				[path.join(project, 'one.txt'), nested],
-				[nested],
-			),
-		).toEqual({
+		expect(await collectSelectedFiles(project, [path.join(project, 'one.txt'), nested], [nested])).toEqual({
 			files: ['one.txt'],
 			skipped: [{relativePath: 'nested', reason: 'nested-project'}],
 		});
@@ -171,12 +169,10 @@ describe('filesystem safety and payload operations', () => {
 
 		const blocked = path.join(sandbox.library, 'blocked');
 		await mkdir(blocked);
-		await expect(copyFileAtomic(source, blocked, sandbox.library)).rejects.toThrow(
-			'non-file destination',
+		await expect(copyFileAtomic(source, blocked, sandbox.library)).rejects.toThrow('non-file destination');
+		await expect(copyFileAtomic(sandbox.worktree, path.join(sandbox.library, 'bad'), sandbox.library)).rejects.toThrow(
+			'Only regular files',
 		);
-		await expect(
-			copyFileAtomic(sandbox.worktree, path.join(sandbox.library, 'bad'), sandbox.library),
-		).rejects.toThrow('Only regular files');
 		expect(await filesEqual(source, path.join(sandbox.library, 'missing'))).toBe(false);
 		await writeFile(path.join(sandbox.library, 'different'), 'different size');
 		expect(await filesEqual(source, path.join(sandbox.library, 'different'))).toBe(false);
@@ -209,9 +205,7 @@ describe('filesystem safety and payload operations', () => {
 			code: 'ENOENT',
 		});
 		expect(await readText(sandbox.library, '.env')).toBe('good');
-		expect(await readText(sandbox.library, 'remote-repo.txt')).toBe(
-			'url\n',
-		);
+		expect(await readText(sandbox.library, 'remote-repo.txt')).toBe('url\n');
 	});
 
 	it('skips nested tracked paths and preserves an exact directory conflict', async () => {
@@ -220,36 +214,32 @@ describe('filesystem safety and payload operations', () => {
 		await writeFile(path.join(nested, 'inside', 'keep'), 'keep');
 		await mkdir(path.join(sandbox.library, 'conflict'), {recursive: true});
 		await writeFile(path.join(sandbox.library, 'conflict', 'old'), 'old');
-		const result = await removeTrackedLibraryPaths(
-			sandbox.library,
-			new Set(['nested/inside/keep', 'missing.txt']),
-			[nested],
-		);
-		expect(result.removed).toEqual([]);
-		expect(result.skipped).toEqual([
-			{relativePath: 'nested/inside/keep', reason: 'nested-project'},
+		const result = await removeTrackedLibraryPaths(sandbox.library, new Set(['nested/inside/keep', 'missing.txt']), [
+			nested,
 		]);
+		expect(result.removed).toEqual([]);
+		expect(result.skipped).toEqual([{relativePath: 'nested/inside/keep', reason: 'nested-project'}]);
 		expect(await readText(nested, 'inside', 'keep')).toBe('keep');
-		await expect(removeTrackedLibraryPaths(sandbox.library, new Set(['conflict']), [])).rejects.toThrow(/directory.*tracked/u);
+		await expect(removeTrackedLibraryPaths(sandbox.library, new Set(['conflict']), [])).rejects.toThrow(
+			/directory.*tracked/u,
+		);
 		expect(await readText(sandbox.library, 'conflict', 'old')).toBe('old');
 	});
 
 	it('checks that every destination remains inside its root', async () => {
-		await expect(
-			assertSafePath(sandbox.library, path.join(sandbox.library, '..', 'outside')),
-		).rejects.toThrow('escapes');
-		await expect(
-			assertSafePath(sandbox.library, sandbox.library, {allowRoot: true}),
-		).resolves.toBeUndefined();
+		await expect(assertSafePath(sandbox.library, path.join(sandbox.library, '..', 'outside'))).rejects.toThrow(
+			'escapes',
+		);
+		await expect(assertSafePath(sandbox.library, sandbox.library, {allowRoot: true})).resolves.toBeUndefined();
 		await expect(
 			assertSafePath(sandbox.library, path.join(sandbox.library, 'missing'), {
 				allowMissing: false,
 			}),
 		).rejects.toThrow('does not exist');
 		await writeFile(path.join(sandbox.library, 'file'), 'blocker');
-		await expect(
-			assertSafePath(sandbox.library, path.join(sandbox.library, 'file', 'child')),
-		).rejects.toThrow('non-directory blocks');
+		await expect(assertSafePath(sandbox.library, path.join(sandbox.library, 'file', 'child'))).rejects.toThrow(
+			'non-directory blocks',
+		);
 	});
 
 	it('does not follow directory links or junctions', async () => {
@@ -264,9 +254,7 @@ describe('filesystem safety and payload operations', () => {
 			relativePath: 'linked',
 			reason: 'link',
 		});
-		await expect(assertSafePath(sandbox.library, path.join(link, 'secret'))).rejects.toThrow(
-			'not followed',
-		);
+		await expect(assertSafePath(sandbox.library, path.join(link, 'secret'))).rejects.toThrow('not followed');
 	});
 
 	it('skips an exact indexed link but rejects a linked ancestor during cleanup', async () => {
@@ -276,25 +264,34 @@ describe('filesystem safety and payload operations', () => {
 		const link = path.join(sandbox.library, 'tracked');
 		await linkDirectory(outside, link);
 		expect(await removeTrackedLibraryPaths(sandbox.library, new Set(['tracked']), [])).toEqual({
-			removed: [], skipped: [{relativePath: 'tracked', reason: 'link'}],
+			removed: [],
+			skipped: [{relativePath: 'tracked', reason: 'link'}],
 		});
-		await expect(removeTrackedLibraryPaths(sandbox.library, new Set(['tracked/sentinel']), [])).rejects.toThrow(/links|junctions/u);
+		await expect(removeTrackedLibraryPaths(sandbox.library, new Set(['tracked/sentinel']), [])).rejects.toThrow(
+			/links|junctions/u,
+		);
 		expect(await readText(outside, 'sentinel')).toBe('preserve');
 	});
 
-	it.each(['registered', 'git', 'metadata', 'link'])('preserves a tracked directory containing a %s boundary', async kind => {
-		const target = path.join(sandbox.library, 'conflict');
-		const child = path.join(target, 'child');
-		await mkdir(child, {recursive: true});
-		await writeFile(path.join(child, 'sentinel'), 'keep');
-		if (kind === 'git') await mkdir(path.join(child, '.git'));
-		if (kind === 'metadata') await writeFile(path.join(child, 'remote-repo.txt'), 'metadata');
-		if (kind === 'link') await linkDirectory(sandbox.worktree, path.join(child, 'alias'));
-		const result = await removeTrackedLibraryPaths(sandbox.library, new Set(['conflict']), kind === 'registered' ? [child] : []);
-		expect(result.removed).toEqual([]);
-		expect(await readText(child, 'sentinel')).toBe('keep');
-	});
-
+	it.each(['registered', 'git', 'metadata', 'link'])(
+		'preserves a tracked directory containing a %s boundary',
+		async kind => {
+			const target = path.join(sandbox.library, 'conflict');
+			const child = path.join(target, 'child');
+			await mkdir(child, {recursive: true});
+			await writeFile(path.join(child, 'sentinel'), 'keep');
+			if (kind === 'git') await mkdir(path.join(child, '.git'));
+			if (kind === 'metadata') await writeFile(path.join(child, 'remote-repo.txt'), 'metadata');
+			if (kind === 'link') await linkDirectory(sandbox.worktree, path.join(child, 'alias'));
+			const result = await removeTrackedLibraryPaths(
+				sandbox.library,
+				new Set(['conflict']),
+				kind === 'registered' ? [child] : [],
+			);
+			expect(result.removed).toEqual([]);
+			expect(await readText(child, 'sentinel')).toBe('keep');
+		},
+	);
 
 	it('compares empty files and differences across multiple bounded blocks', async () => {
 		const first = path.join(sandbox.worktree, 'first');
@@ -320,23 +317,25 @@ describe('filesystem safety and payload operations', () => {
 		expect(await readText(nested, 'secret')).toBe('keep');
 	});
 
-	it.each(['directory', 'file'])('preserves payload below a worktree Git %s boundary inside a tracked directory conflict', async markerType => {
-		const child = path.join(sandbox.worktree, 'conflict', 'child');
-		await mkdir(child, {recursive: true});
-		if (markerType === 'directory') await mkdir(path.join(child, '.git'));
-		else await writeFile(path.join(child, '.git'), 'gitdir: elsewhere');
-		const stored = path.join(sandbox.library, 'conflict', 'child', 'private');
-		await mkdir(path.dirname(stored), {recursive: true});
-		await writeFile(stored, 'child payload');
-		const result = await removeTrackedLibraryPaths(sandbox.library, new Set(['conflict']), [], sandbox.worktree);
-		expect(result.removed).toEqual([]);
-		expect(result.skipped).toEqual([{relativePath: 'conflict', reason: 'nested-project'}]);
-		expect(await readFile(stored, 'utf8')).toBe('child payload');
-	});
+	it.each(['directory', 'file'])(
+		'preserves payload below a worktree Git %s boundary inside a tracked directory conflict',
+		async markerType => {
+			const child = path.join(sandbox.worktree, 'conflict', 'child');
+			await mkdir(child, {recursive: true});
+			if (markerType === 'directory') await mkdir(path.join(child, '.git'));
+			else await writeFile(path.join(child, '.git'), 'gitdir: elsewhere');
+			const stored = path.join(sandbox.library, 'conflict', 'child', 'private');
+			await mkdir(path.dirname(stored), {recursive: true});
+			await writeFile(stored, 'child payload');
+			const result = await removeTrackedLibraryPaths(sandbox.library, new Set(['conflict']), [], sandbox.worktree);
+			expect(result.removed).toEqual([]);
+			expect(result.skipped).toEqual([{relativePath: 'conflict', reason: 'nested-project'}]);
+			expect(await readFile(stored, 'utf8')).toBe('child payload');
+		},
+	);
 
 	it.runIf(process.platform === 'win32')('reserves metadata names regardless of casing', () => {
 		expect(isReservedPayloadPath('.GIT/config')).toBe(true);
 		expect(isReservedPayloadPath('nested/REMOTE-REPO.TXT')).toBe(true);
 	});
-
 });

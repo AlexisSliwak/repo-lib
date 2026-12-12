@@ -31,7 +31,9 @@ export async function runLineWorkflow(
 		process.stdout.write(`${useTerminalColors ? styleText(['bold', 'cyan'], 'repo-lib') : 'repo-lib'}\n`);
 		await workflow({
 			signal,
-			text: requireTerminal, select: requireTerminal, confirm: requireTerminal,
+			text: requireTerminal,
+			select: requireTerminal,
+			confirm: requireTerminal,
 			info: message => write('info', message),
 			warn: message => write('warning', message),
 			success: message => write('success', message),
@@ -48,17 +50,22 @@ export async function runLineWorkflow(
 	process.on('SIGINT', interrupt);
 	process.stdout.on('error', handleOutputError);
 	try {
-		const failure = await execute().then(() => undefined, (error: unknown) => workflowFailure(error, signal));
+		const failure = await execute().then(
+			() => undefined,
+			(error: unknown) => workflowFailure(error, signal),
+		);
 		if (failure && !outputError) write(failure.code === 130 ? 'warning' : 'error', failure.message);
 		if (!outputError) {
 			// Stream errors can arrive after the workflow has queued its last line.
-			await new Promise<void>(resolve => process.stdout.write('', 'utf8', error => {
-				if (error) {
-					handleOutputError(error);
-					// Node emits 'error' after invoking the write callback.
-					setImmediate(resolve);
-				} else resolve();
-			}));
+			await new Promise<void>(resolve =>
+				process.stdout.write('', 'utf8', error => {
+					if (error) {
+						handleOutputError(error);
+						// Node emits 'error' after invoking the write callback.
+						setImmediate(resolve);
+					} else resolve();
+				}),
+			);
 		}
 		if (outputError) {
 			if (failure && failure.message !== outputError.message) process.stderr.write(`repo-lib: ${failure.message}\n`);

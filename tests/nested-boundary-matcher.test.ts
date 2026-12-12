@@ -7,15 +7,39 @@ import {readText, createSandbox} from './helpers.js';
 
 it('matches the existing containment policy for roots, descendants, siblings, and normalized paths', () => {
 	const base = path.resolve('synthetic-worktree');
-	const candidates = [base, path.dirname(base), path.join(base, 'child'), path.join(base, 'child', 'file'), path.join(base, 'child-other', 'file'), path.join(base, 'CHILD', 'file'), path.join(base, 'child', '..', 'sibling'), path.join(base, '子', '😀'), path.join(base, '..', 'outside')];
-	const rootSets = [[], [path.join(base, 'child')], [path.join(base, 'child') + path.sep], [path.join(base, 'child'), path.join(base, 'child', 'deep'), path.join(base, 'child')], [base], [path.parse(base).root], [path.join(base, '子')]];
+	const candidates = [
+		base,
+		path.dirname(base),
+		path.join(base, 'child'),
+		path.join(base, 'child', 'file'),
+		path.join(base, 'child-other', 'file'),
+		path.join(base, 'CHILD', 'file'),
+		path.join(base, 'child', '..', 'sibling'),
+		path.join(base, '子', '😀'),
+		path.join(base, '..', 'outside'),
+	];
+	const rootSets = [
+		[],
+		[path.join(base, 'child')],
+		[path.join(base, 'child') + path.sep],
+		[path.join(base, 'child'), path.join(base, 'child', 'deep'), path.join(base, 'child')],
+		[base],
+		[path.parse(base).root],
+		[path.join(base, '子')],
+	];
 	if (process.platform === 'win32') {
-		candidates.push('C:\\child\\payload', 'D:\\child\\payload', '\\\\server\\share\\child\\payload', '\\\\server\\other\\child');
+		candidates.push(
+			'C:\\child\\payload',
+			'D:\\child\\payload',
+			'\\\\server\\share\\child\\payload',
+			'\\\\server\\other\\child',
+		);
 		rootSets.push(['C:\\child'], ['D:\\'], ['\\\\server\\share\\child'], ['\\\\server\\share\\']);
 	}
 	for (const roots of rootSets) {
 		const matches = createNestedProjectMatcher(roots);
-		for (const candidate of candidates) expect(matches(candidate), JSON.stringify({roots, candidate})).toBe(pathCrossesNestedProject(candidate, roots));
+		for (const candidate of candidates)
+			expect(matches(candidate), JSON.stringify({roots, candidate})).toBe(pathCrossesNestedProject(candidate, roots));
 	}
 });
 
@@ -42,12 +66,19 @@ it('rebuilds boundary snapshots between operations and preserves excluded payloa
 	await writeFile(path.join(protectedRoot, 'payload'), 'protected');
 	await writeFile(path.join(sandbox.library, 'ordinary'), 'ordinary');
 	const boundaries = Array.from({length: 100}, (_, index) => path.join(sandbox.library, `other-${index}`));
-	expect((await walkRegularFiles(sandbox.library, {excludedRoots: boundaries})).files).toEqual(['child/payload', 'ordinary']);
+	expect((await walkRegularFiles(sandbox.library, {excludedRoots: boundaries})).files).toEqual([
+		'child/payload',
+		'ordinary',
+	]);
 	boundaries.push(protectedRoot);
 	const walked = await walkRegularFiles(sandbox.library, {excludedRoots: boundaries});
 	expect(walked.files).toEqual(['ordinary']);
 	expect(walked.skipped).toContainEqual({relativePath: 'child', reason: 'nested-project'});
-	const selected = await collectSelectedFiles(sandbox.library, [sandbox.library, path.join(protectedRoot, 'payload')], boundaries);
+	const selected = await collectSelectedFiles(
+		sandbox.library,
+		[sandbox.library, path.join(protectedRoot, 'payload')],
+		boundaries,
+	);
 	expect(selected.files).toEqual(['ordinary']);
 	expect(selected.skipped).toContainEqual({relativePath: 'child/payload', reason: 'nested-project'});
 	const removed = await removeTrackedLibraryPaths(sandbox.library, new Set(['child/payload', 'ordinary']), boundaries);
@@ -69,7 +100,9 @@ it('prepares excluded roots once across disjoint explicit directory walks', asyn
 	try {
 		const {files} = await collectSelectedFiles(sandbox.worktree, selected, excluded);
 		expect(files).toHaveLength(selected.length);
-		expect(resolve.mock.calls.filter(args => args.length === 1 && excludedSet.has(args[0]!))).toHaveLength(excluded.length);
+		expect(resolve.mock.calls.filter(args => args.length === 1 && excludedSet.has(args[0]!))).toHaveLength(
+			excluded.length,
+		);
 	} finally {
 		resolve.mockRestore();
 	}

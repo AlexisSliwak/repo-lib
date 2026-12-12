@@ -37,7 +37,11 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
 
-      - name: Check types, tests, coverage and builds
+      - name: Audit dependencies
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 24
+        run: pnpm audit --audit-level high
+
+      - name: Check formatting, lint, types, tests, coverage and builds
         run: pnpm run check
 
       - name: Exercise desktop workflows

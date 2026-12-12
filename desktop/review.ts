@@ -4,7 +4,10 @@ import {diffText, splitRows, type DiffLine, type TextDiff} from './diff.js';
 import {button, group, icon, node} from './elements.js';
 
 type Layout = 'Unified' | 'Split';
-export interface ReviewPreferences {layout: Layout; selectAll: boolean}
+export interface ReviewPreferences {
+	layout: Layout;
+	selectAll: boolean;
+}
 type Action = 'create' | 'replace' | 'remove';
 const statuses = {create: 'Added', replace: 'Modified', remove: 'Deleted'};
 const escapeControl = (char: string) => '\\u{' + char.codePointAt(0)!.toString(16) + '}';
@@ -39,7 +42,9 @@ function renderLines(diff: TextDiff, layout: Layout) {
 		changes.append(node('div', 'diff-hunk', hunk.header));
 		if (layout === 'Split') {
 			for (const row of splitRows(hunk.lines)) {
-				changes.append(group('diff-pair', lineCell(row.left, 'old', diff.showEndings), lineCell(row.right, 'new', diff.showEndings)));
+				changes.append(
+					group('diff-pair', lineCell(row.left, 'old', diff.showEndings), lineCell(row.right, 'new', diff.showEndings)),
+				);
 			}
 		} else {
 			for (const line of hunk.lines) changes.append(lineCell(line, 'both', diff.showEndings));
@@ -56,11 +61,18 @@ function size(bytes: number | null) {
 	return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-export function reviewPanel(plan: SyncReview, read: (file: string) => Promise<Preview>, onSelection: (count: number) => void, preferences: ReviewPreferences) {
+export function reviewPanel(
+	plan: SyncReview,
+	read: (file: string) => Promise<Preview>,
+	onSelection: (count: number) => void,
+	preferences: ReviewPreferences,
+) {
 	const storing = plan.direction === 'store';
-	const roots = group('review-roots',
+	const roots = group(
+		'review-roots',
 		group('', node('span', '', storing ? 'From worktree' : 'From library'), node('code', '', plan.sourceRoot)),
-		group('', node('span', '', storing ? 'To library' : 'To worktree'), node('code', '', plan.destinationRoot)));
+		group('', node('span', '', storing ? 'To library' : 'To worktree'), node('code', '', plan.destinationRoot)),
+	);
 	const groups = [
 		{action: 'create', paths: plan.create, title: storing ? 'New library copies' : 'New worktree files'},
 		{action: 'replace', paths: plan.replace, title: storing ? 'Overwrite in library' : 'Overwrite in worktree'},
@@ -70,7 +82,10 @@ export function reviewPanel(plan: SyncReview, read: (file: string) => Promise<Pr
 	const included = new Set<string>(preferences.selectAll ? all : []);
 	const count = all.length;
 	const list = group('change-files');
-	const nav = group('diff-nav', group('diff-toolbar', node('h3', '', 'Changed files'), node('span', 'count', String(count))));
+	const nav = group(
+		'diff-nav',
+		group('diff-toolbar', node('h3', '', 'Changed files'), node('span', 'count', String(count))),
+	);
 	nav.setAttribute('role', 'navigation');
 	nav.setAttribute('aria-label', 'Changed files');
 	const title = node('h3', 'diff-filename', 'File diff');
@@ -79,16 +94,20 @@ export function reviewPanel(plan: SyncReview, read: (file: string) => Promise<Pr
 	controls.setAttribute('role', 'group');
 	controls.setAttribute('aria-label', 'Diff layout');
 	const header = group('diff-toolbar', icon('file'), title, stats, controls);
-	const hide = button('×', () => {
-		ticket++;
-		selected = undefined;
-		preview = undefined;
-		diff = null;
-		const row = list.querySelector<HTMLButtonElement>('[aria-current]');
-		row?.removeAttribute('aria-current');
-		paint();
-		(row ?? list.querySelector('button'))?.focus();
-	}, 'icon-button');
+	const hide = button(
+		'×',
+		() => {
+			ticket++;
+			selected = undefined;
+			preview = undefined;
+			diff = null;
+			const row = list.querySelector<HTMLButtonElement>('[aria-current]');
+			row?.removeAttribute('aria-current');
+			paint();
+			(row ?? list.querySelector('button'))?.focus();
+		},
+		'icon-button',
+	);
 	hide.title = 'Hide file contents';
 	hide.setAttribute('aria-label', hide.title);
 	header.append(hide);
@@ -122,12 +141,15 @@ export function reviewPanel(plan: SyncReview, read: (file: string) => Promise<Pr
 		title.textContent = visiblePath(selected.file);
 		title.title = title.textContent;
 		stats.replaceChildren();
-		if (diff) stats.append(node('span', 'plus-lines', '+' + diff.added), node('span', 'minus-lines', '−' + diff.removed));
+		if (diff)
+			stats.append(node('span', 'plus-lines', '+' + diff.added), node('span', 'minus-lines', '−' + diff.removed));
 		sides.replaceChildren();
 		const destination = storing || selected.action === 'remove' ? 'Library' : 'Worktree';
 		if (preview && preview.kind !== 'unavailable') {
-			sides.append(node('span', '', `${destination} before · ${size(preview.beforeBytes)}`),
-				node('span', '', `After sync · ${size(preview.afterBytes)}`));
+			sides.append(
+				node('span', '', `${destination} before · ${size(preview.beforeBytes)}`),
+				node('span', '', `After sync · ${size(preview.afterBytes)}`),
+			);
 		}
 		if (diff?.hunks.length) body.replaceChildren(renderLines(diff, layout));
 		else {
@@ -143,7 +165,10 @@ export function reviewPanel(plan: SyncReview, read: (file: string) => Promise<Pr
 		body.scrollTop = 0;
 	};
 	for (const mode of ['Unified', 'Split'] as const) {
-		const control = button(mode, () => {layout = mode; paint();});
+		const control = button(mode, () => {
+			layout = mode;
+			paint();
+		});
 		buttons.set(mode, control);
 		controls.append(control);
 	}
@@ -181,7 +206,8 @@ export function reviewPanel(plan: SyncReview, read: (file: string) => Promise<Pr
 			else included.delete(file);
 		}
 		matchingChecked = bulk.checked ? matching.length : 0;
-		for (const box of list.querySelectorAll<HTMLInputElement>('input[type=checkbox]')) box.checked = included.has(box.value);
+		for (const box of list.querySelectorAll<HTMLInputElement>('input[type=checkbox]'))
+			box.checked = included.has(box.value);
 		updateSelection();
 	};
 	const renderFiles = (query: string) => {
@@ -197,7 +223,11 @@ export function reviewPanel(plan: SyncReview, read: (file: string) => Promise<Pr
 				if (included.has(file)) matchingChecked++;
 			}
 			const rows = node('ul', 'review-paths');
-			const section = group('review-group', group('review-heading', node('h3', '', heading), node('span', 'group-count', String(filtered.length))), rows);
+			const section = group(
+				'review-group',
+				group('review-heading', node('h3', '', heading), node('span', 'group-count', String(filtered.length))),
+				rows,
+			);
 			const pager = group('pager');
 			let page = 0;
 			const pageSize = 50;
@@ -226,8 +256,22 @@ export function reviewPanel(plan: SyncReview, read: (file: string) => Promise<Pr
 				}
 				pager.replaceChildren();
 				if (filtered.length <= pageSize) return;
-				const prev = button('Previous', () => {page--; update();}, 'small');
-				const next = button('Next', () => {page++; update();}, 'small');
+				const prev = button(
+					'Previous',
+					() => {
+						page--;
+						update();
+					},
+					'small',
+				);
+				const next = button(
+					'Next',
+					() => {
+						page++;
+						update();
+					},
+					'small',
+				);
 				prev.disabled = !page;
 				next.disabled = (page + 1) * pageSize >= filtered.length;
 				pager.append(prev, node('span', '', `${page + 1} / ${Math.ceil(filtered.length / pageSize)}`), next);

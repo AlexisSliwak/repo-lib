@@ -20,7 +20,10 @@ vi.mock('node:fs/promises', async importOriginal => {
 	};
 });
 
-afterEach(() => {special.path = ''; special.reads = 0;});
+afterEach(() => {
+	special.path = '';
+	special.reads = 0;
+});
 
 it.each(['load', 'save'])('rejects a special configuration file before %s I/O', async operation => {
 	await using sandbox = await createSandbox();
@@ -30,8 +33,9 @@ it.each(['load', 'save'])('rejects a special configuration file before %s I/O', 
 	await writeFile(sandbox.configPath, original);
 	// Model a FIFO/device without opening a real blocking stream on Windows.
 	special.path = sandbox.configPath;
-	await expect(operation === 'load' ? loadConfig(sandbox)
-		: saveConfig(config, {configPath: sandbox.configPath})).rejects.toThrow(/regular.*file/u);
+	await expect(
+		operation === 'load' ? loadConfig(sandbox) : saveConfig(config, {configPath: sandbox.configPath}),
+	).rejects.toThrow(/regular.*file/u);
 	expect(special.reads).toBe(0);
 	special.path = '';
 	expect(await readFile(sandbox.configPath, 'utf8')).toBe(original);

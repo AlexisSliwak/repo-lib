@@ -5,7 +5,8 @@ import {readText, createSandbox, FakeUi, git, initRepository} from './helpers.js
 import {registerProjects, runSync, syncCommands} from './workflow-fixture.js';
 
 it.each(syncCommands.flatMap(command => ['valid', 'unfinished'].map(change => ({command, change}))))(
-	'$command preserves a $change remote marker created during remote selection', async ({command, change}) => {
+	'$command preserves a $change remote marker created during remote selection',
+	async ({command, change}) => {
 		await using sandbox = await createSandbox();
 		const project = path.join(sandbox.worktree, 'project');
 		const library = path.join(sandbox.library, 'project');

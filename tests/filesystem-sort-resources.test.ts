@@ -6,8 +6,14 @@ import {sortPayloadPaths} from '../src/core/path-policy.js';
 import {createSandbox, type Sandbox} from './helpers.js';
 
 let sandbox: Sandbox;
-beforeEach(async () => {sandbox = await createSandbox(); await mkdir(sandbox.library);});
-afterEach(async () => {vi.restoreAllMocks(); await sandbox.cleanup();});
+beforeEach(async () => {
+	sandbox = await createSandbox();
+	await mkdir(sandbox.library);
+});
+afterEach(async () => {
+	vi.restoreAllMocks();
+	await sandbox.cleanup();
+});
 
 it('preserves caller input, duplicate entries and significant filename whitespace', () => {
 	const names = Object.freeze(['z ', 'a\n', ' z', 'a\n']);
@@ -17,7 +23,7 @@ it('preserves caller input, duplicate entries and significant filename whitespac
 });
 
 it('bounds filename encoding during a wide directory walk to linear work', async () => {
-	const names = Array.from({length: 200}, (_,index) => `payload-${(index * 79) % 200}`);
+	const names = Array.from({length: 200}, (_, index) => `payload-${(index * 79) % 200}`);
 	await Promise.all(names.map(name => writeFile(path.join(sandbox.worktree, name), 'synthetic')));
 	const encoded = vi.spyOn(Buffer, 'from');
 	const result = await walkRegularFiles(sandbox.worktree);
@@ -37,7 +43,15 @@ it('retains UTF-8 byte ordering across walking, explicit selection and pruning',
 		await writeFile(path.join(sandbox.library, name), 'synthetic');
 	}
 	expect((await walkRegularFiles(sandbox.worktree)).files).toEqual(expected);
-	expect((await collectSelectedFiles(sandbox.worktree, names.map(name => path.join(sandbox.worktree, name)), [])).files).toEqual(expected);
+	expect(
+		(
+			await collectSelectedFiles(
+				sandbox.worktree,
+				names.map(name => path.join(sandbox.worktree, name)),
+				[],
+			)
+		).files,
+	).toEqual(expected);
 	expect((await removeTrackedLibraryPaths(sandbox.library, new Set(names), [])).removed).toEqual(expected);
 });
 

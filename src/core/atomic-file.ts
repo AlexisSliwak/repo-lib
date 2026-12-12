@@ -24,10 +24,7 @@ export async function replaceFileAtomic(
 	destination: string,
 	stage: (temporary: string) => Promise<void>,
 ): Promise<void> {
-	const temporary = path.join(
-		path.dirname(destination),
-		`.repo-lib-${process.pid}-${randomUUID()}.tmp`,
-	);
+	const temporary = path.join(path.dirname(destination), `.repo-lib-${process.pid}-${randomUUID()}.tmp`);
 	try {
 		await stage(temporary);
 		await rename(temporary, destination);

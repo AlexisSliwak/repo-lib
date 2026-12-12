@@ -8,26 +8,47 @@ import {readText, createSandbox, git, initRepository} from './helpers.js';
 
 afterEach(() => cleanup());
 
-it.each([false, true])('requires a fresh choice for consecutive select prompts (same options: %s)', async sameOptions => {
-	const answers: string[] = [];
-	const options = [{label: 'Remote A', value: 'a'}, {label: 'Remote B', value: 'b'}];
-	const instance = render(<WorkflowApp interactive workflow={async ui => {
-		answers.push(await ui.select('First project remote', options));
-		answers.push(await ui.select('Second project remote', sameOptions ? options : [{label: 'Remote C', value: 'c'}, {label: 'Remote D', value: 'd'}]));
-		ui.success('Finished choosing');
-	}} />);
-	await expect.poll(() => instance.lastFrame()).toContain('First project remote');
-	await new Promise<void>(resolve => setImmediate(resolve));
-	instance.stdin.write('\u001B[B');
-	await expect.poll(() => instance.lastFrame()).toMatch(/[❯>] Remote B/u);
-	instance.stdin.write('\r');
-	await expect.poll(() => instance.lastFrame()).toContain('Second project remote');
-	await new Promise<void>(resolve => setImmediate(resolve));
-	expect(answers).toEqual(['b']);
-	expect(instance.lastFrame()).toMatch(sameOptions ? /[❯>] Remote A/u : /[❯>] Remote C/u);
-	instance.stdin.write('\r');
-	await expect.poll(() => answers).toEqual(['b', sameOptions ? 'a' : 'c']);
-});
+it.each([false, true])(
+	'requires a fresh choice for consecutive select prompts (same options: %s)',
+	async sameOptions => {
+		const answers: string[] = [];
+		const options = [
+			{label: 'Remote A', value: 'a'},
+			{label: 'Remote B', value: 'b'},
+		];
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					answers.push(await ui.select('First project remote', options));
+					answers.push(
+						await ui.select(
+							'Second project remote',
+							sameOptions
+								? options
+								: [
+										{label: 'Remote C', value: 'c'},
+										{label: 'Remote D', value: 'd'},
+									],
+						),
+					);
+					ui.success('Finished choosing');
+				}}
+			/>,
+		);
+		await expect.poll(() => instance.lastFrame()).toContain('First project remote');
+		await new Promise<void>(resolve => setImmediate(resolve));
+		instance.stdin.write('\u001B[B');
+		await expect.poll(() => instance.lastFrame()).toMatch(/[❯>] Remote B/u);
+		instance.stdin.write('\r');
+		await expect.poll(() => instance.lastFrame()).toContain('Second project remote');
+		await new Promise<void>(resolve => setImmediate(resolve));
+		expect(answers).toEqual(['b']);
+		expect(instance.lastFrame()).toMatch(sameOptions ? /[❯>] Remote A/u : /[❯>] Remote C/u);
+		instance.stdin.write('\r');
+		await expect.poll(() => answers).toEqual(['b', sameOptions ? 'a' : 'c']);
+	},
+);
 
 it('initialization collects separate remote choices for projects sharing the same remote options', async () => {
 	const sandbox = await createSandbox();
@@ -43,17 +64,26 @@ it('initialization collects separate remote choices for projects sharing the sam
 		}
 		let remotePrompts = 0;
 		let completed = false;
-		instance = render(<WorkflowApp interactive workflow={async ui => {
-			running = initWorkflow({
-				...ui,
-				text: async message => message === 'Library directory' ? sandbox.library : sandbox.worktree,
-				select: async (message, options) => message === 'How should the library be created?'
-					? 'existing'
-					: ui.select(`Project ${++remotePrompts}: ${message}`, options),
-			}, {configPath: sandbox.configPath, cwd: sandbox.worktree});
-			await running;
-			completed = true;
-		}} />);
+		instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					running = initWorkflow(
+						{
+							...ui,
+							text: async message => (message === 'Library directory' ? sandbox.library : sandbox.worktree),
+							select: async (message, options) =>
+								message === 'How should the library be created?'
+									? 'existing'
+									: ui.select(`Project ${++remotePrompts}: ${message}`, options),
+						},
+						{configPath: sandbox.configPath, cwd: sandbox.worktree},
+					);
+					await running;
+					completed = true;
+				}}
+			/>,
+		);
 		// Repository discovery starts several real Git processes; allow contention
 		// from the full suite while remaining below the repository's 20-second limit.
 		await expect.poll(() => instance?.lastFrame(), {timeout: 10_000}).toContain('Project 1:');

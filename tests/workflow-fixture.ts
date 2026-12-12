@@ -19,12 +19,18 @@ export async function createProjectPair(sandbox: Sandbox, name = 'project', opti
 export const syncCommands = ['add', 'push', 'pull'] as const;
 
 export function runSync(
-	command: typeof syncCommands[number], ui: WorkflowUi, options: WorkflowOptions,
-	paths: readonly string[], includeAll = false,
+	command: (typeof syncCommands)[number],
+	ui: WorkflowUi,
+	options: WorkflowOptions,
+	paths: readonly string[],
+	includeAll = false,
 ) {
 	switch (command) {
-		case 'add': return addWorkflow(ui, paths, options);
-		case 'push': return pushWorkflow(ui, includeAll, options);
-		case 'pull': return pullWorkflow(ui, options);
+		case 'add':
+			return addWorkflow(ui, paths, options);
+		case 'push':
+			return pushWorkflow(ui, includeAll, options);
+		case 'pull':
+			return pullWorkflow(ui, options);
 	}
 }

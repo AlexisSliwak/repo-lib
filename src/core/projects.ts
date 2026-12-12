@@ -1,14 +1,16 @@
 import path from 'node:path';
 import {realpath} from 'node:fs/promises';
-import {
-	canonicalizePath,
-	normalizeProjectRelativePath,
-	type RepoLibConfig,
-} from './config.js';
+import {canonicalizePath, normalizeProjectRelativePath, type RepoLibConfig} from './config.js';
 import {findGitRoot, getGitlinkPaths} from './git.js';
 import {assertSafePath, assertSameNativePathIdentity} from './filesystem.js';
 import {errorMessage} from './errors.js';
-import {decodePathBytes, fromPortablePath, isPathInside, pathCrossesNestedProject, payloadPathIdentity} from './path-policy.js';
+import {
+	decodePathBytes,
+	fromPortablePath,
+	isPathInside,
+	pathCrossesNestedProject,
+	payloadPathIdentity,
+} from './path-policy.js';
 
 export interface ProjectPaths {
 	relativePath: string;
@@ -24,16 +26,9 @@ export interface ProjectContext extends ProjectPaths {
 export type GitRootResolver = (startPath: string, signal?: AbortSignal) => Promise<string>;
 
 export class ProjectError extends Error {
-	readonly code:
-		| 'PROJECT_NOT_REGISTERED'
-		| 'PROJECT_OUTSIDE_WORKTREE'
-		| 'PROJECT_PATH_INVALID';
+	readonly code: 'PROJECT_NOT_REGISTERED' | 'PROJECT_OUTSIDE_WORKTREE' | 'PROJECT_PATH_INVALID';
 
-	constructor(
-		message: string,
-		code: ProjectError['code'],
-		options?: ErrorOptions,
-	) {
+	constructor(message: string, code: ProjectError['code'], options?: ErrorOptions) {
 		super(message, options);
 		this.name = 'ProjectError';
 		this.code = code;
@@ -45,32 +40,20 @@ export function toNativeProjectPath(relativePath: string): string {
 	return normalized === '.' ? '' : normalized.split('/').join(path.sep);
 }
 
-export function projectPaths(
-	config: RepoLibConfig,
-	relativePath: string,
-): ProjectPaths {
+export function projectPaths(config: RepoLibConfig, relativePath: string): ProjectPaths {
 	const normalized = normalizeProjectRelativePath(relativePath);
 	const nativeRelative = fromPortablePath(normalized);
 	const worktreePath = path.resolve(config.worktreeRoot, nativeRelative);
 	const libraryPath = path.resolve(config.libraryRoot, nativeRelative);
 
-	if (
-		!isPathInside(config.worktreeRoot, worktreePath) ||
-		!isPathInside(config.libraryRoot, libraryPath)
-	) {
-		throw new ProjectError(
-			`Project path "${relativePath}" leaves the configured roots.`,
-			'PROJECT_PATH_INVALID',
-		);
+	if (!isPathInside(config.worktreeRoot, worktreePath) || !isPathInside(config.libraryRoot, libraryPath)) {
+		throw new ProjectError(`Project path "${relativePath}" leaves the configured roots.`, 'PROJECT_PATH_INVALID');
 	}
 
 	return {relativePath: normalized, worktreePath, libraryPath};
 }
 
-export function relativeProjectPath(
-	config: RepoLibConfig,
-	absoluteGitRoot: string,
-): string {
+export function relativeProjectPath(config: RepoLibConfig, absoluteGitRoot: string): string {
 	const resolvedRoot = path.resolve(absoluteGitRoot);
 	if (!isPathInside(config.worktreeRoot, resolvedRoot)) {
 		throw new ProjectError(
@@ -80,9 +63,7 @@ export function relativeProjectPath(
 	}
 
 	const relative = path.relative(config.worktreeRoot, resolvedRoot);
-	const normalized = normalizeProjectRelativePath(
-		relative === '' ? '.' : relative.split(path.sep).join('/'),
-	);
+	const normalized = normalizeProjectRelativePath(relative === '' ? '.' : relative.split(path.sep).join('/'));
 	// Portable configuration accepts backslashes as separators, while POSIX
 	// filenames can contain them literally. Never let normalization change identity.
 	if (path.relative(resolvedRoot, path.resolve(config.worktreeRoot, toNativeProjectPath(normalized))) !== '') {
@@ -94,21 +75,13 @@ export function relativeProjectPath(
 	return normalized;
 }
 
-export function isRegisteredProject(
-	config: RepoLibConfig,
-	relativePath: string,
-): boolean {
+export function isRegisteredProject(config: RepoLibConfig, relativePath: string): boolean {
 	const identity = payloadPathIdentity(normalizeProjectRelativePath(relativePath));
-	return config.projects.some(candidate =>
-		payloadPathIdentity(normalizeProjectRelativePath(candidate)) === identity,
-	);
+	return config.projects.some(candidate => payloadPathIdentity(normalizeProjectRelativePath(candidate)) === identity);
 }
 
 /** Registration aliases must preserve native identity in both mapped spaces. */
-export async function assertRegisteredProjectIdentity(
-	config: RepoLibConfig,
-	relativePath: string,
-): Promise<void> {
+export async function assertRegisteredProjectIdentity(config: RepoLibConfig, relativePath: string): Promise<void> {
 	if (process.platform !== 'win32') return;
 	const normalized = normalizeProjectRelativePath(relativePath);
 	const identity = payloadPathIdentity(normalized);
@@ -117,7 +90,10 @@ export async function assertRegisteredProjectIdentity(
 		if (registered !== normalized && payloadPathIdentity(registered) === identity) {
 			// Worktree and library can have different case-sensitivity settings.
 			// A genuine source alias alone does not establish one shared mirror.
-			for (const [space, root] of [['worktree', config.worktreeRoot], ['library', config.libraryRoot]] as const) {
+			for (const [space, root] of [
+				['worktree', config.worktreeRoot],
+				['library', config.libraryRoot],
+			] as const) {
 				try {
 					await assertSameNativePathIdentity(
 						path.join(root, fromPortablePath(registered)),
@@ -135,10 +111,7 @@ export async function assertRegisteredProjectIdentity(
 	}
 }
 
-export function getRegisteredProject(
-	config: RepoLibConfig,
-	relativePath: string,
-): ProjectPaths {
+export function getRegisteredProject(config: RepoLibConfig, relativePath: string): ProjectPaths {
 	const normalized = normalizeProjectRelativePath(relativePath);
 	if (!isRegisteredProject(config, normalized)) {
 		throw new ProjectError(
@@ -149,14 +122,8 @@ export function getRegisteredProject(
 	return projectPaths(config, normalized);
 }
 
-export function getNestedProjects(
-	config: RepoLibConfig,
-	project: string | ProjectPaths,
-): ProjectPaths[] {
-	const relativePath =
-		typeof project === 'string'
-			? normalizeProjectRelativePath(project)
-			: project.relativePath;
+export function getNestedProjects(config: RepoLibConfig, project: string | ProjectPaths): ProjectPaths[] {
+	const relativePath = typeof project === 'string' ? normalizeProjectRelativePath(project) : project.relativePath;
 	const current = projectPaths(config, relativePath);
 	const identity = payloadPathIdentity(current.relativePath);
 	const prefix = `${identity}/`;
@@ -227,10 +194,7 @@ export function assertPathInProject(
 	const resolved = path.resolve(candidate);
 
 	if (!isPathInside(base, resolved)) {
-		throw new ProjectError(
-			`Path "${candidate}" is outside project "${project.relativePath}".`,
-			'PROJECT_PATH_INVALID',
-		);
+		throw new ProjectError(`Path "${candidate}" is outside project "${project.relativePath}".`, 'PROJECT_PATH_INVALID');
 	}
 
 	if (options.nestedProjectRoots) assertOutsideNestedProject(candidate, resolved, options.nestedProjectRoots);
@@ -249,10 +213,7 @@ export async function resolvePathInProject(
 	options: ProjectPathOptions = {},
 ): Promise<string> {
 	const base = options.space === 'library' ? project.libraryPath : project.worktreePath;
-	const [canonicalBase, canonicalCandidate] = await Promise.all([
-		canonicalizePath(base),
-		canonicalizePath(candidate),
-	]);
+	const [canonicalBase, canonicalCandidate] = await Promise.all([canonicalizePath(base), canonicalizePath(candidate)]);
 
 	if (!isPathInside(canonicalBase, canonicalCandidate)) {
 		throw new ProjectError(
@@ -262,9 +223,7 @@ export async function resolvePathInProject(
 	}
 
 	if (options.nestedProjectRoots) {
-		const canonicalNestedRoots = await Promise.all(
-			options.nestedProjectRoots.map(root => canonicalizePath(root)),
-		);
+		const canonicalNestedRoots = await Promise.all(options.nestedProjectRoots.map(root => canonicalizePath(root)));
 		assertOutsideNestedProject(candidate, canonicalCandidate, canonicalNestedRoots);
 	}
 

@@ -21,15 +21,25 @@ function session() {
 
 it('accepts only unique files named in the pending review and rejects stale submissions', async () => {
 	const {operations, question} = session();
-	const plan = {direction: 'store' as const, sourceRoot: '/work', destinationRoot: '/lib',
-		create: ['a'], replace: ['b'], removeFromLibrary: ['c']};
+	const plan = {
+		direction: 'store' as const,
+		sourceRoot: '/work',
+		destinationRoot: '/lib',
+		create: ['a'],
+		replace: ['b'],
+		removeFromLibrary: ['c'],
+	};
 	const result = operations.run(async ui => {
-		const answer = await ui.reviewSync!(plan, async () => {throw new Error('No preview requested');});
+		const answer = await ui.reviewSync!(plan, async () => {
+			throw new Error('No preview requested');
+		});
 		return {files: Array.isArray(answer) ? answer : []};
 	});
 	await Promise.resolve();
 	const id = question().id;
-	for (const invalid of [true, 'a', [], ['a', 'a'], ['../a'], ['B'], [3], new Array(1), {}]) {
+	const sparse: string[] = [];
+	sparse.length = 1;
+	for (const invalid of [true, 'a', [], ['a', 'a'], ['../a'], ['B'], [3], sparse, {}]) {
 		expect(operations.answer(id, invalid)).toBe(false);
 	}
 	expect(operations.answer(id + 1, ['a'])).toBe(false);

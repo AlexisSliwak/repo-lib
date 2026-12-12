@@ -6,7 +6,8 @@ import {initWorkflow} from '../src/core/workflows.js';
 import {linkDirectory, createSandbox, FakeUi, initRepository} from './helpers.js';
 
 it.each(['directory', 'junction', 'ancestor'].flatMap(change => [false, true].map(cancel => ({change, cancel}))))(
-	'preserves redirected/replaced staging ($change, cancel=$cancel)', async ({change, cancel}) => {
+	'preserves redirected/replaced staging ($change, cancel=$cancel)',
+	async ({change, cancel}) => {
 		await using sandbox = await createSandbox();
 		await initRepository(path.join(sandbox.worktree, 'project'), {commit: false});
 		const parent = path.join(sandbox.root, 'parent');
@@ -41,7 +42,12 @@ it.each(['directory', 'junction', 'ancestor'].flatMap(change => [false, true].ma
 		expect(await readdir(staging)).toEqual(['sentinel']);
 		await expect(readFile(sandbox.configPath)).rejects.toMatchObject({code: 'ENOENT'});
 		await expect(readdir(library)).rejects.toMatchObject({code: 'ENOENT'});
-		expect(ui.messages.some(message => message.kind === 'warning' && message.message.includes('staging') && message.message.includes('preserved'))).toBe(true);
+		expect(
+			ui.messages.some(
+				message =>
+					message.kind === 'warning' && message.message.includes('staging') && message.message.includes('preserved'),
+			),
+		).toBe(true);
 		expect(ui.messagesOf('success')).toEqual([]);
 	},
 );

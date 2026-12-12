@@ -29,16 +29,31 @@ export function connectionAddress(input: string): string {
 	}
 	if (/^(https?|ssh|git|file):\/\//iu.test(value)) {
 		let url: URL;
-		try { url = new URL(value); } catch { throw new RepoLibError('Enter a valid repository URL.'); }
+		try {
+			url = new URL(value);
+		} catch {
+			throw new RepoLibError('Enter a valid repository URL.');
+		}
 		if (url.password || (url.protocol !== 'ssh:' && url.username) || /[?#]/u.test(value)) {
-			throw new RepoLibError('Use a repository URL without embedded credentials, query parameters or fragments. Configure authentication with Git.');
+			throw new RepoLibError(
+				'Use a repository URL without embedded credentials, query parameters or fragments. Configure authentication with Git.',
+			);
 		}
 		if (url.protocol === 'file:') {
-			try { fileURLToPath(url); } catch { throw new RepoLibError('Enter an absolute local file URL supported on this system.'); }
+			try {
+				fileURLToPath(url);
+			} catch {
+				throw new RepoLibError('Enter an absolute local file URL supported on this system.');
+			}
 		} else if (!url.hostname || /[\\\s]/u.test(value)) throw new RepoLibError('Enter a valid repository URL.');
 		return value;
 	}
-	if (!value.includes('://') && /^(?:[\w.-]+@)?(?:[\w.-]+|\[[\da-f:]+\]):(?!:)[^\s?#]+$/iu.test(value) && !/^[A-Za-z]:/u.test(value)) return value;
+	if (
+		!value.includes('://') &&
+		/^(?:[\w.-]+@)?(?:[\w.-]+|\[[\da-f:]+\]):(?!:)[^\s?#]+$/iu.test(value) &&
+		!/^[A-Za-z]:/u.test(value)
+	)
+		return value;
 	throw new RepoLibError('Enter a Git, HTTPS or SSH repository address, or an absolute local repository path.');
 }
 
@@ -51,10 +66,17 @@ export function displayRemoteAddress(value: string): string {
 			const url = new URL(value);
 			if ((!url.username || url.protocol === 'ssh:') && !url.password && !/[?#]/u.test(value)) return value;
 			if (url.protocol !== 'ssh:' || url.password) url.username = '';
-			url.password = ''; url.search = ''; url.hash = '';
+			url.password = '';
+			url.search = '';
+			url.hash = '';
 			return url.toString();
-		} catch { return '(address hidden)'; }
+		} catch {
+			return '(address hidden)';
+		}
 	}
-	return value.includes('://') || value.includes('::') || /[?#@]/u.test(value) && !/^[\w.-]+@[\w.-]+:[^?#@]+$/u.test(value)
-		? '(address hidden)' : value;
+	return value.includes('://') ||
+		value.includes('::') ||
+		(/[?#@]/u.test(value) && !/^[\w.-]+@[\w.-]+:[^?#@]+$/u.test(value))
+		? '(address hidden)'
+		: value;
 }

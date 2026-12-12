@@ -1,8 +1,12 @@
 import {afterEach, expect, it, vi} from 'vitest';
 
 // Informational/usage paths must work without initializing the terminal stack.
-vi.mock('ink', () => {throw new Error('Terminal dependencies were loaded');});
-vi.mock('../src/core/workflows.js', () => {throw new Error('Workflows were loaded');});
+vi.mock('ink', () => {
+	throw new Error('Terminal dependencies were loaded');
+});
+vi.mock('../src/core/workflows.js', () => {
+	throw new Error('Workflows were loaded');
+});
 
 const originalArguments = process.argv;
 const originalExitCode = process.exitCode;
@@ -24,8 +28,14 @@ it.each([
 ])('handles $args without loading interactive dependencies', async ({args, code, pattern}) => {
 	process.argv = ['node', 'repo-lib', ...args];
 	const output: string[] = [];
-	vi.spyOn(process.stdout, 'write').mockImplementation(value => {output.push(String(value)); return true;});
-	vi.spyOn(process.stderr, 'write').mockImplementation(value => {output.push(String(value)); return true;});
+	vi.spyOn(process.stdout, 'write').mockImplementation(value => {
+		output.push(String(value));
+		return true;
+	});
+	vi.spyOn(process.stderr, 'write').mockImplementation(value => {
+		output.push(String(value));
+		return true;
+	});
 	await import('../src/cli.js');
 	expect(process.exitCode).toBe(code);
 	expect(output.join('')).toMatch(pattern);

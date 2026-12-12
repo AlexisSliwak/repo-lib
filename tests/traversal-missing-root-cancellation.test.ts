@@ -7,12 +7,22 @@ import {createSandbox} from './helpers.js';
 const inspection = vi.hoisted(() => ({target: '', controller: undefined as AbortController | undefined}));
 vi.mock('node:fs/promises', async importOriginal => {
 	const actual = await importOriginal<typeof import('node:fs/promises')>();
-	return {...actual, lstat: async (...args: Parameters<typeof actual.lstat>) => {
-		try {return await actual.lstat(...args);}
-		finally {if (String(args[0]) === inspection.target) inspection.controller?.abort(new CancelledError('Stopped during root inspection.'));}
-	}};
+	return {
+		...actual,
+		lstat: async (...args: Parameters<typeof actual.lstat>) => {
+			try {
+				return await actual.lstat(...args);
+			} finally {
+				if (String(args[0]) === inspection.target)
+					inspection.controller?.abort(new CancelledError('Stopped during root inspection.'));
+			}
+		},
+	};
 });
-afterEach(() => {inspection.target = ''; inspection.controller = undefined;});
+afterEach(() => {
+	inspection.target = '';
+	inspection.controller = undefined;
+});
 
 it('does not report an empty successful walk when a missing-root inspection is cancelled', async () => {
 	await using sandbox = await createSandbox();
@@ -25,6 +35,9 @@ it('does not report an empty successful walk when a missing-root inspection is c
 
 it('still returns an empty walk for an absent root without cancellation', async () => {
 	const sandbox = await createSandbox();
-	try {expect(await walkRegularFiles(path.join(sandbox.worktree, 'missing'))).toEqual({files: [], skipped: []});}
-	finally {await sandbox.cleanup();}
+	try {
+		expect(await walkRegularFiles(path.join(sandbox.worktree, 'missing'))).toEqual({files: [], skipped: []});
+	} finally {
+		await sandbox.cleanup();
+	}
 });

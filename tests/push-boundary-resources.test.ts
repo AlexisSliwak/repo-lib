@@ -9,10 +9,13 @@ import {registerProjects} from './workflow-fixture.js';
 const measured = vi.hoisted(() => ({enabled: false, containment: 0}));
 vi.mock('../src/core/path-policy.js', async importOriginal => {
 	const actual = await importOriginal<typeof import('../src/core/path-policy.js')>();
-	return {...actual, isPathInside: (...args: Parameters<typeof actual.isPathInside>) => {
-		if (measured.enabled) measured.containment++;
-		return actual.isPathInside(...args);
-	}};
+	return {
+		...actual,
+		isPathInside: (...args: Parameters<typeof actual.isPathInside>) => {
+			if (measured.enabled) measured.containment++;
+			return actual.isPathInside(...args);
+		},
+	};
 });
 
 it('bulk discovery does not compare each new payload with every registered project', async () => {
@@ -24,7 +27,8 @@ it('bulk discovery does not compare each new payload with every registered proje
 		await git(sandbox.worktree, 'remote', 'add', 'origin', 'https://example.invalid/repo');
 		await mkdir(sandbox.library);
 		const count = 20;
-		for (let index = 0; index < count; index++) await writeFile(path.join(sandbox.worktree, `payload-${index}`), 'synthetic');
+		for (let index = 0; index < count; index++)
+			await writeFile(path.join(sandbox.worktree, `payload-${index}`), 'synthetic');
 		await mkdir(path.join(sandbox.worktree, 'child-0'));
 		await writeFile(path.join(sandbox.worktree, 'child-0', 'protected'), 'nested payload');
 		await mkdir(path.join(sandbox.worktree, 'child-0-other'));
@@ -37,7 +41,9 @@ it('bulk discovery does not compare each new payload with every registered proje
 			measured.enabled = true;
 			try {
 				await expect(pushWorkflow(ui, true, sandbox.options(sandbox.worktree))).rejects.toBeInstanceOf(CancelledError);
-			} finally {measured.enabled = false;}
+			} finally {
+				measured.enabled = false;
+			}
 			counts.push(measured.containment);
 			const preview = ui.messages.find(item => item.message.startsWith('New untracked files'))?.message;
 			expect(preview).toContain('child-0-other/eligible');
@@ -54,5 +60,8 @@ it('bulk discovery does not compare each new payload with every registered proje
 		const preview = ui.messages.find(item => item.message.startsWith('New untracked files'))?.message;
 		expect(preview).not.toContain('child-0-other/eligible');
 		expect(ui.messages.some(item => item.message.startsWith(`Add ${count} new files`))).toBe(true);
-	} finally {measured.enabled = false; await sandbox.cleanup();}
+	} finally {
+		measured.enabled = false;
+		await sandbox.cleanup();
+	}
 });

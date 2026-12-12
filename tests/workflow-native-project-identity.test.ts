@@ -9,8 +9,11 @@ import {registerProjects} from './workflow-fixture.js';
 
 const execFileAsync = promisify(execFile);
 
-it.runIf(process.platform === 'win32').each(['add', 'push', 'pull', 'list'].flatMap(command => [false, true].map(existing => ({command, existing}))))(
-	'$command rejects a source alias mapping to a different case-sensitive mirror (exists: $existing)', async ({command, existing}) => {
+it
+	.runIf(process.platform === 'win32')
+	.each(['add', 'push', 'pull', 'list'].flatMap(command => [false, true].map(existing => ({command, existing}))))(
+	'$command rejects a source alias mapping to a different case-sensitive mirror (exists: $existing)',
+	async ({command, existing}) => {
 		await using sandbox = await createSandbox();
 		const project = path.join(sandbox.worktree, 'A');
 		await initRepository(project);
@@ -30,9 +33,14 @@ it.runIf(process.platform === 'win32').each(['add', 'push', 'pull', 'list'].flat
 		const before = await readFile(sandbox.configPath);
 		const ui = new FakeUi({confirm: [true, true]});
 		const options = sandbox.options(project);
-		const operation = command === 'add' ? addWorkflow(ui, ['private'], options)
-			: command === 'push' ? pushWorkflow(ui, false, options)
-				: command === 'pull' ? pullWorkflow(ui, options) : listWorkflow(ui, options);
+		const operation =
+			command === 'add'
+				? addWorkflow(ui, ['private'], options)
+				: command === 'push'
+					? pushWorkflow(ui, false, options)
+					: command === 'pull'
+						? pullWorkflow(ui, options)
+						: listWorkflow(ui, options);
 		const result: unknown = await operation.catch(error => error);
 		expect(await readFile(stored, 'utf8')).toBe('registered mirror payload');
 		expect(await readText(project, 'private')).toBe('worktree private payload');
@@ -46,9 +54,12 @@ it.runIf(process.platform === 'win32').each(['add', 'push', 'pull', 'list'].flat
 );
 
 it.runIf(process.platform === 'win32').each(['add', 'push', 'pull', 'list'])(
-	'%s keeps distinct native projects apart when the library is case-insensitive', async command => {
+	'%s keeps distinct native projects apart when the library is case-insensitive',
+	async command => {
 		await using sandbox = await createSandbox();
-		await execFileAsync('fsutil.exe', ['file', 'setCaseSensitiveInfo', sandbox.worktree, 'enable'], {windowsHide: true});
+		await execFileAsync('fsutil.exe', ['file', 'setCaseSensitiveInfo', sandbox.worktree, 'enable'], {
+			windowsHide: true,
+		});
 		const registered = path.join(sandbox.worktree, 'a');
 		const distinct = path.join(sandbox.worktree, 'A');
 		await initRepository(registered);
@@ -62,9 +73,14 @@ it.runIf(process.platform === 'win32').each(['add', 'push', 'pull', 'list'])(
 		const before = await readFile(sandbox.configPath);
 		const ui = new FakeUi({confirm: [true, true]});
 		const options = sandbox.options(distinct);
-		const operation = command === 'add' ? addWorkflow(ui, ['private'], options)
-			: command === 'push' ? pushWorkflow(ui, false, options)
-				: command === 'pull' ? pullWorkflow(ui, options) : listWorkflow(ui, options);
+		const operation =
+			command === 'add'
+				? addWorkflow(ui, ['private'], options)
+				: command === 'push'
+					? pushWorkflow(ui, false, options)
+					: command === 'pull'
+						? pullWorkflow(ui, options)
+						: listWorkflow(ui, options);
 		const result: unknown = await operation.catch(error => error);
 		expect(await readFile(stored, 'utf8')).toBe('registered project private payload');
 		expect(await readText(distinct, 'private')).toBe('distinct project private payload');
@@ -75,7 +91,8 @@ it.runIf(process.platform === 'win32').each(['add', 'push', 'pull', 'list'])(
 );
 
 it.runIf(process.platform === 'win32').each(['add', 'push', 'pull', 'list'])(
-	'%s accepts a registration whose different casing is a genuine native alias', async command => {
+	'%s accepts a registration whose different casing is a genuine native alias',
+	async command => {
 		await using sandbox = await createSandbox();
 		const project = path.join(sandbox.worktree, 'Actual');
 		await initRepository(project);
@@ -86,9 +103,14 @@ it.runIf(process.platform === 'win32').each(['add', 'push', 'pull', 'list'])(
 		await registerProjects(sandbox, ['ACTUAL']);
 		const ui = new FakeUi({confirm: [true]});
 		const options = sandbox.options(project);
-		const result = command === 'add' ? await addWorkflow(ui, ['private'], options)
-			: command === 'push' ? await pushWorkflow(ui, false, options)
-				: command === 'pull' ? await pullWorkflow(ui, options) : await listWorkflow(ui, options);
+		const result =
+			command === 'add'
+				? await addWorkflow(ui, ['private'], options)
+				: command === 'push'
+					? await pushWorkflow(ui, false, options)
+					: command === 'pull'
+						? await pullWorkflow(ui, options)
+						: await listWorkflow(ui, options);
 		expect(result).toEqual(command === 'list' ? ['private'] : {copied: [], removed: [], skipped: []});
 		expect(await readFile(stored, 'utf8')).toBe('same project payload');
 		expect(await readText(project, 'private')).toBe('same project payload');

@@ -5,7 +5,9 @@ import {GitCommandError} from '../src/core/git.js';
 describe('command exit codes', () => {
 	it.each([2, 128, 130])('normalizes Git exit %i to an operational failure', exitCode => {
 		const error = new GitCommandError('synthetic-project', ['pull'], {
-			stdout: Buffer.alloc(0), stderr: Buffer.from('synthetic failure'), exitCode,
+			stdout: Buffer.alloc(0),
+			stderr: Buffer.from('synthetic failure'),
+			exitCode,
 		});
 		expect(exitCodeForError(error)).toBe(1);
 	});

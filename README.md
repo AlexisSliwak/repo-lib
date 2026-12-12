@@ -549,12 +549,17 @@ Run `pnpm run check` from the repository root for the same checks as CI.
 
 | Command | What it checks |
 | --- | --- |
+| `pnpm run format:check` | Oxfmt formatting for source, desktop assets, scripts, tests and project configuration |
+| `pnpm run lint` | Oxlint correctness rules, with warnings treated as failures |
 | `pnpm run typecheck` | TypeScript for the CLI, core, tests and desktop |
 | `pnpm test` | Workflows, Git, filesystem boundaries, terminal UI and packaging |
 | `pnpm run coverage` | Core code, with 90% minimum lines, functions and statements and 85% branches |
 | `pnpm run build` | Clean CLI compilation into `dist/` |
 | `pnpm run pack:verify` | Contents and behavior of the installed npm archive |
 | `pnpm run desktop:build` | Desktop compilation and staging into `desktop-out/app/` |
+
+Use `pnpm run format` to apply formatting locally. Run focused tests with
+`pnpm test tests/desktop-package.test.mjs tests/package-allowlist.test.ts`.
 
 Tests use isolated real Git repositories and local bare remotes; they do not
 need network access. Test setup and package smoke checks clear inherited Git
@@ -585,8 +590,9 @@ The Nano ID 3 override keeps the development toolchain on a patched release for
 
 [CI](https://github.com/AlexisSliwak/repo-lib/actions/workflows/ci.yml)
 checks pull requests, pushes to `main` and manual runs on Windows and Ubuntu
-with Node.js 22 and 24. Each job also exercises the Electron window. Once all
-four pass, two native packaging jobs verify the app files against a fresh
+with Node.js 22 and 24. Each job also exercises the Electron window. Ubuntu
+on Node.js 24 runs `pnpm audit --audit-level high` to catch high and critical
+dependency advisories. Once all four pass, two native packaging jobs verify the app files against a fresh
 staging directory and repeat the workflow test using the packaged code.
 
 On `main`, open a successful run and download the artifact for your platform.

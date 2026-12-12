@@ -6,39 +6,43 @@ import {discoverGitRepositories, pullFastForward} from '../src/core/git.js';
 import {createSandbox, FakeUi, git, initRepository, publishToBareRemote, readText} from './helpers.js';
 import {createProjectPair, registerProjects} from './workflow-fixture.js';
 
-it.each(['worktree', 'library'] as const)('protects a bare repository in the %s across parent operations', async side => {
-	await using sandbox = await createSandbox();
-	const {project, library} = await createProjectPair(sandbox);
-	await registerProjects(sandbox, ['project']);
-	const repo = path.join(side === 'worktree' ? project : library, 'archive');
-	const mirror = path.join(side === 'worktree' ? library : project, 'archive');
-	await git(sandbox.root, 'init', '--bare', repo);
-	await mkdir(mirror);
-	await writeFile(path.join(repo, 'private.txt'), 'repository original');
-	await writeFile(path.join(mirror, 'private.txt'), 'mirror original');
-	await writeFile(path.join(project, 'outside.txt'), 'parent original');
-	const options = sandbox.options(project);
-	const reviewSync = vi.fn(async (review: SyncReview) => {
-		expect([...review.create, ...review.replace, ...review.removeFromLibrary]).toEqual(['outside.txt']);
-		return true;
-	});
-	const ui = Object.assign(new FakeUi(), {reviewSync});
-	expect(await listWorkflow(ui, options)).toEqual([]);
-	expect((await addWorkflow(ui, ['archive/private.txt', 'outside.txt'], options)).copied).toEqual(['outside.txt']);
-	expect((await pushWorkflow(ui, true, options)).copied).toEqual([]);
-	expect((await pullWorkflow(ui, options)).copied).toEqual([]);
-	expect(reviewSync).toHaveBeenCalledTimes(1);
-	expect(await readText(repo, 'private.txt')).toBe('repository original');
-	expect(await readText(mirror, 'private.txt')).toBe('mirror original');
-	if (side === 'worktree') {
-		const hidden = path.join(repo, 'scratch');
-		await initRepository(hidden);
-		expect(await discoverGitRepositories(project)).toEqual([project]);
-	}
-});
+it.each(['worktree', 'library'] as const)(
+	'protects a bare repository in the %s across parent operations',
+	async side => {
+		await using sandbox = await createSandbox();
+		const {project, library} = await createProjectPair(sandbox);
+		await registerProjects(sandbox, ['project']);
+		const repo = path.join(side === 'worktree' ? project : library, 'archive');
+		const mirror = path.join(side === 'worktree' ? library : project, 'archive');
+		await git(sandbox.root, 'init', '--bare', repo);
+		await mkdir(mirror);
+		await writeFile(path.join(repo, 'private.txt'), 'repository original');
+		await writeFile(path.join(mirror, 'private.txt'), 'mirror original');
+		await writeFile(path.join(project, 'outside.txt'), 'parent original');
+		const options = sandbox.options(project);
+		const reviewSync = vi.fn(async (review: SyncReview) => {
+			expect([...review.create, ...review.replace, ...review.removeFromLibrary]).toEqual(['outside.txt']);
+			return true;
+		});
+		const ui = Object.assign(new FakeUi(), {reviewSync});
+		expect(await listWorkflow(ui, options)).toEqual([]);
+		expect((await addWorkflow(ui, ['archive/private.txt', 'outside.txt'], options)).copied).toEqual(['outside.txt']);
+		expect((await pushWorkflow(ui, true, options)).copied).toEqual([]);
+		expect((await pullWorkflow(ui, options)).copied).toEqual([]);
+		expect(reviewSync).toHaveBeenCalledTimes(1);
+		expect(await readText(repo, 'private.txt')).toBe('repository original');
+		expect(await readText(mirror, 'private.txt')).toBe('mirror original');
+		if (side === 'worktree') {
+			const hidden = path.join(repo, 'scratch');
+			await initRepository(hidden);
+			expect(await discoverGitRepositories(project)).toEqual([project]);
+		}
+	},
+);
 
 it.each(['checkout', 'linked worktree', 'registration', 'bare repository', 'uninitialized submodule'] as const)(
-	'blocks an incoming parent commit that would write inside a child %s', async kind => {
+	'blocks an incoming parent commit that would write inside a child %s',
+	async kind => {
 		await using sandbox = await createSandbox();
 		const primary = path.join(sandbox.root, 'source');
 		await initRepository(primary);
@@ -74,7 +78,9 @@ it.each(['checkout', 'linked worktree', 'registration', 'bare repository', 'unin
 		await git(primary, 'push');
 		const before = await git(project, 'rev-parse', 'HEAD');
 		const reviewSync = vi.fn(async () => true);
-		await expect(pullWorkflow(Object.assign(new FakeUi({confirm: [true]}), {reviewSync}), sandbox.options(project))).rejects.toThrow(/nested|child project/i);
+		await expect(
+			pullWorkflow(Object.assign(new FakeUi({confirm: [true]}), {reviewSync}), sandbox.options(project)),
+		).rejects.toThrow(/nested|child project/i);
 		expect(await git(project, 'rev-parse', 'HEAD')).toBe(before);
 		await expect(readFile(path.join(child, 'incoming'))).rejects.toMatchObject({code: 'ENOENT'});
 		await expect(readFile(path.join(project, 'restore.txt'))).rejects.toMatchObject({code: 'ENOENT'});
@@ -83,57 +89,71 @@ it.each(['checkout', 'linked worktree', 'registration', 'bare repository', 'unin
 	},
 );
 
-it.each(['add', 'push', 'pull'] as const)('CLI %s rechecks a child registered during overwrite approval', async command => {
-	await using sandbox = await createSandbox();
-	const {project, library} = await createProjectPair(sandbox);
-	await registerProjects(sandbox, ['project']);
-	for (const [root, data] of [[project, 'local'], [library, 'stored']] as const) {
-		await mkdir(path.join(root, 'team'));
-		await writeFile(path.join(root, 'team', 'settings'), data);
-	}
-	const ui = new FakeUi();
-	ui.confirm = async message => {
-		if (message.startsWith('Overwrite')) await registerProjects(sandbox, ['project', 'project/team']);
-		return true;
-	};
-	const options = sandbox.options(project);
-	const result = command === 'add' ? addWorkflow(ui, ['team'], options)
-		: command === 'push' ? pushWorkflow(ui, false, options) : pullWorkflow(ui, options);
-	await expect(result).rejects.toThrow(/nested project/u);
-	expect(await readText(library, 'team', 'settings')).toBe('stored');
-	expect(await readText(project, 'team', 'settings')).toBe('local');
-});
+it.each(['add', 'push', 'pull'] as const)(
+	'CLI %s rechecks a child registered during overwrite approval',
+	async command => {
+		await using sandbox = await createSandbox();
+		const {project, library} = await createProjectPair(sandbox);
+		await registerProjects(sandbox, ['project']);
+		for (const [root, data] of [
+			[project, 'local'],
+			[library, 'stored'],
+		] as const) {
+			await mkdir(path.join(root, 'team'));
+			await writeFile(path.join(root, 'team', 'settings'), data);
+		}
+		const ui = new FakeUi();
+		ui.confirm = async message => {
+			if (message.startsWith('Overwrite')) await registerProjects(sandbox, ['project', 'project/team']);
+			return true;
+		};
+		const options = sandbox.options(project);
+		const result =
+			command === 'add'
+				? addWorkflow(ui, ['team'], options)
+				: command === 'push'
+					? pushWorkflow(ui, false, options)
+					: pullWorkflow(ui, options);
+		await expect(result).rejects.toThrow(/nested project/u);
+		expect(await readText(library, 'team', 'settings')).toBe('stored');
+		expect(await readText(project, 'team', 'settings')).toBe('local');
+	},
+);
 
-it.runIf(process.platform !== 'win32')('avoids reading protected names in either mirror and skips a Git-ignored subtree during discovery', async () => {
-	await using sandbox = await createSandbox();
-	const {project, library} = await createProjectPair(sandbox);
-	await registerProjects(sandbox, ['project']);
-	await writeFile(path.join(project, '.gitignore'), 'ignored/\n');
-	await git(project, 'add', '.gitignore');
-	for (const name of ['ignored', 'worktree-child', 'library-child']) {
-		for (const root of [project, library]) await mkdir(path.join(root, name));
-	}
-	await git(project, 'init', '--bare', 'worktree-child');
-	await initRepository(path.join(library, 'library-child'));
-	const bad = (root: string, dir: string) => Buffer.concat([Buffer.from(path.join(root, dir) + '/'), Buffer.from([0xff])]);
-	for (const name of ['worktree-child', 'library-child']) {
-		for (const root of [project, library]) await writeFile(bad(root, name), 'child only');
-	}
-	await writeFile(bad(project, 'ignored'), 'ignored');
-	await writeFile(path.join(project, 'worktree-childish'), 'parent');
-	const options = sandbox.options(project);
-	const reviewSync = vi.fn(async (review: SyncReview) => {
-		expect(review.create).toEqual(['worktree-childish']);
-		return true;
-	});
-	const ui = Object.assign(new FakeUi(), {reviewSync});
-	expect((await pushWorkflow(ui, true, options)).copied).toEqual(['worktree-childish']);
-	expect(await listWorkflow(ui, options)).toEqual(['worktree-childish']);
-	expect((await pullWorkflow(ui, options)).copied).toEqual([]);
-	// Explicit add includes ignored files. Select only the boundary and its valid sibling.
-	expect((await addWorkflow(ui, ['library-child', 'worktree-childish'], options)).copied).toEqual([]);
-	expect(reviewSync).toHaveBeenCalledTimes(1);
-});
+it.runIf(process.platform !== 'win32')(
+	'avoids reading protected names in either mirror and skips a Git-ignored subtree during discovery',
+	async () => {
+		await using sandbox = await createSandbox();
+		const {project, library} = await createProjectPair(sandbox);
+		await registerProjects(sandbox, ['project']);
+		await writeFile(path.join(project, '.gitignore'), 'ignored/\n');
+		await git(project, 'add', '.gitignore');
+		for (const name of ['ignored', 'worktree-child', 'library-child']) {
+			for (const root of [project, library]) await mkdir(path.join(root, name));
+		}
+		await git(project, 'init', '--bare', 'worktree-child');
+		await initRepository(path.join(library, 'library-child'));
+		const bad = (root: string, dir: string) =>
+			Buffer.concat([Buffer.from(path.join(root, dir) + '/'), Buffer.from([0xff])]);
+		for (const name of ['worktree-child', 'library-child']) {
+			for (const root of [project, library]) await writeFile(bad(root, name), 'child only');
+		}
+		await writeFile(bad(project, 'ignored'), 'ignored');
+		await writeFile(path.join(project, 'worktree-childish'), 'parent');
+		const options = sandbox.options(project);
+		const reviewSync = vi.fn(async (review: SyncReview) => {
+			expect(review.create).toEqual(['worktree-childish']);
+			return true;
+		});
+		const ui = Object.assign(new FakeUi(), {reviewSync});
+		expect((await pushWorkflow(ui, true, options)).copied).toEqual(['worktree-childish']);
+		expect(await listWorkflow(ui, options)).toEqual(['worktree-childish']);
+		expect((await pullWorkflow(ui, options)).copied).toEqual([]);
+		// Explicit add includes ignored files. Select only the boundary and its valid sibling.
+		expect((await addWorkflow(ui, ['library-child', 'worktree-childish'], options)).copied).toEqual([]);
+		expect(reviewSync).toHaveBeenCalledTimes(1);
+	},
+);
 
 it('retains ordinary folders with a .git suffix or a HEAD file, including ignored rules and literal pathspec characters', async () => {
 	await using sandbox = await createSandbox();
@@ -147,7 +167,10 @@ it('retains ordinary folders with a .git suffix or a HEAD file, including ignore
 	await writeFile(path.join(project, '.gitignore'), '*.env\n');
 	await git(project, 'add', '.gitignore');
 	const ui = Object.assign(new FakeUi(), {reviewSync: async () => true});
-	expect((await pushWorkflow(ui, true, sandbox.options(project))).copied).toEqual(['design.git/HEAD', 'draft [v1]/-notes.md']);
+	expect((await pushWorkflow(ui, true, sandbox.options(project))).copied).toEqual([
+		'design.git/HEAD',
+		'draft [v1]/-notes.md',
+	]);
 	await expect(readText(library, 'draft [v1]', 'notes.env')).rejects.toMatchObject({code: 'ENOENT'});
 });
 
@@ -173,24 +196,30 @@ it('opens a real registered child independently while the parent can still refre
 	expect(await readText(library, 'child', '.env')).toBe('child only');
 });
 
-it.each(['worktree', 'library'] as const)('keeps tracked remnants when a bare repository appears in the %s', async side => {
-	await using sandbox = await createSandbox();
-	const {project, library} = await createProjectPair(sandbox);
-	await registerProjects(sandbox, ['project']);
-	for (const root of [project, library]) await mkdir(path.join(root, 'child'));
-	await writeFile(path.join(project, 'child', 'notes'), 'parent once tracked this');
-	await git(project, 'add', 'child/notes');
-	await writeFile(path.join(library, 'child', 'notes'), 'only stored version');
-	await git(sandbox.root, 'init', '--bare', path.join(side === 'worktree' ? project : library, 'child'));
-	const reviewSync = vi.fn(async () => true);
-	const ui = Object.assign(new FakeUi(), {reviewSync});
-	for (const result of [await pushWorkflow(ui, false, sandbox.options(project)), await pullWorkflow(ui, sandbox.options(project))]) {
-		expect(result.removed).toEqual([]);
-		expect(result.copied).toEqual([]);
-	}
-	expect(reviewSync).not.toHaveBeenCalled();
-	expect(await readText(library, 'child', 'notes')).toBe('only stored version');
-});
+it.each(['worktree', 'library'] as const)(
+	'keeps tracked remnants when a bare repository appears in the %s',
+	async side => {
+		await using sandbox = await createSandbox();
+		const {project, library} = await createProjectPair(sandbox);
+		await registerProjects(sandbox, ['project']);
+		for (const root of [project, library]) await mkdir(path.join(root, 'child'));
+		await writeFile(path.join(project, 'child', 'notes'), 'parent once tracked this');
+		await git(project, 'add', 'child/notes');
+		await writeFile(path.join(library, 'child', 'notes'), 'only stored version');
+		await git(sandbox.root, 'init', '--bare', path.join(side === 'worktree' ? project : library, 'child'));
+		const reviewSync = vi.fn(async () => true);
+		const ui = Object.assign(new FakeUi(), {reviewSync});
+		for (const result of [
+			await pushWorkflow(ui, false, sandbox.options(project)),
+			await pullWorkflow(ui, sandbox.options(project)),
+		]) {
+			expect(result.removed).toEqual([]);
+			expect(result.copied).toEqual([]);
+		}
+		expect(reviewSync).not.toHaveBeenCalled();
+		expect(await readText(library, 'child', 'notes')).toBe('only stored version');
+	},
+);
 
 it.each(['.git', 'bare'] as const)('prevents a library rooted beneath %s administration', async kind => {
 	await using sandbox = await createSandbox();
@@ -224,25 +253,28 @@ it('protects the directory above a registered child when the incoming commit rep
 	await writeFile(path.join(project, 'tools', 'child', 'notes'), 'still a directory');
 });
 
-it.runIf(process.platform !== 'win32')('lets Git replace its tracked symlink with a directory without entering the linked repository', async () => {
-	await using sandbox = await createSandbox();
-	const {project} = await createProjectPair(sandbox);
-	const independent = path.join(sandbox.root, 'independent');
-	await initRepository(independent);
-	await writeFile(path.join(independent, 'notes'), 'child notes');
-	await symlink(independent, path.join(project, 'docs'));
-	await git(project, 'add', 'docs');
-	await git(project, 'commit', '-m', 'track a link');
-	const remote = await publishToBareRemote(sandbox, project);
-	const source = path.join(sandbox.root, 'source');
-	await git(sandbox.root, 'clone', '-b', 'main', remote, source);
-	await rm(path.join(source, 'docs'));
-	await mkdir(path.join(source, 'docs'));
-	await writeFile(path.join(source, 'docs', 'notes'), 'parent notes');
-	await git(source, 'add', '-A');
-	await git(source, 'commit', '-m', 'replace link with directory');
-	await git(source, 'push');
-	await pullFastForward(project, remote);
-	expect(await readText(project, 'docs', 'notes')).toBe('parent notes');
-	expect(await readText(independent, 'notes')).toBe('child notes');
-});
+it.runIf(process.platform !== 'win32')(
+	'lets Git replace its tracked symlink with a directory without entering the linked repository',
+	async () => {
+		await using sandbox = await createSandbox();
+		const {project} = await createProjectPair(sandbox);
+		const independent = path.join(sandbox.root, 'independent');
+		await initRepository(independent);
+		await writeFile(path.join(independent, 'notes'), 'child notes');
+		await symlink(independent, path.join(project, 'docs'));
+		await git(project, 'add', 'docs');
+		await git(project, 'commit', '-m', 'track a link');
+		const remote = await publishToBareRemote(sandbox, project);
+		const source = path.join(sandbox.root, 'source');
+		await git(sandbox.root, 'clone', '-b', 'main', remote, source);
+		await rm(path.join(source, 'docs'));
+		await mkdir(path.join(source, 'docs'));
+		await writeFile(path.join(source, 'docs', 'notes'), 'parent notes');
+		await git(source, 'add', '-A');
+		await git(source, 'commit', '-m', 'replace link with directory');
+		await git(source, 'push');
+		await pullFastForward(project, remote);
+		expect(await readText(project, 'docs', 'notes')).toBe('parent notes');
+		expect(await readText(independent, 'notes')).toBe('child notes');
+	},
+);

@@ -1,19 +1,18 @@
 import {constants as fsConstants, realpathSync} from 'node:fs';
-import {
-	access,
-	chmod,
-	mkdir,
-	readFile,
-	realpath,
-	stat,
-	writeFile,
-} from 'node:fs/promises';
+import {access, chmod, mkdir, readFile, realpath, stat, writeFile} from 'node:fs/promises';
 import {homedir, platform as currentPlatform} from 'node:os';
 import path from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
 import {AtomicCleanupError, replaceFileAtomic} from './atomic-file.js';
 import {assertOutsideGitAdministration} from './filesystem.js';
-import {decodePathBytes, isPathInside, isReservedPayloadPath, isWellFormedUnicode, rootsOverlap, sortPayloadPaths} from './path-policy.js';
+import {
+	decodePathBytes,
+	isPathInside,
+	isReservedPayloadPath,
+	isWellFormedUnicode,
+	rootsOverlap,
+	sortPayloadPaths,
+} from './path-policy.js';
 
 export const CONFIG_SCHEMA_VERSION = 1 as const;
 export const CONFIG_PATH_ENV = 'REPO_LIB_CONFIG';
@@ -41,17 +40,9 @@ export interface CreateConfigOptions {
 }
 
 export class ConfigError extends Error {
-	readonly code:
-		| 'CONFIG_INVALID'
-		| 'CONFIG_NOT_FOUND'
-		| 'CONFIG_PATH_INVALID'
-		| 'ROOTS_OVERLAP';
+	readonly code: 'CONFIG_INVALID' | 'CONFIG_NOT_FOUND' | 'CONFIG_PATH_INVALID' | 'ROOTS_OVERLAP';
 
-	constructor(
-		message: string,
-		code: ConfigError['code'] = 'CONFIG_INVALID',
-		options?: ErrorOptions,
-	) {
+	constructor(message: string, code: ConfigError['code'] = 'CONFIG_INVALID', options?: ErrorOptions) {
 		super(message, options);
 		this.name = 'ConfigError';
 		this.code = code;
@@ -76,7 +67,11 @@ function resolveConfigInput(input: string, cwd = '.'): string {
 		try {
 			current = decodePathBytes(realpathSync.native('.', {encoding: 'buffer'}));
 		} catch (error) {
-			throw new ConfigError('Cannot resolve a relative path from the current directory. It must have a valid UTF-8 path.', 'CONFIG_PATH_INVALID', {cause: error});
+			throw new ConfigError(
+				'Cannot resolve a relative path from the current directory. It must have a valid UTF-8 path.',
+				'CONFIG_PATH_INVALID',
+				{cause: error},
+			);
 		}
 	}
 	return path.resolve(current, cwd, input);
@@ -87,10 +82,7 @@ function resolveConfigInput(input: string, cwd = '.'): string {
  * closest existing ancestor is resolved through symlinks and the missing tail
  * is then appended.
  */
-export async function canonicalizePath(
-	input: string,
-	cwd = '.',
-): Promise<string> {
+export async function canonicalizePath(input: string, cwd = '.'): Promise<string> {
 	if (typeof input !== 'string' || input.trim() === '') {
 		throw new ConfigError('A path must be a non-empty string.', 'CONFIG_PATH_INVALID');
 	}
@@ -109,20 +101,15 @@ export async function canonicalizePath(
 		} catch (error) {
 			const nodeError = error as NodeJS.ErrnoException;
 			if (nodeError.code !== 'ENOENT' && nodeError.code !== 'ENOTDIR') {
-				throw new ConfigError(
-					`Cannot resolve path "${input}": ${nodeError.message}`,
-					'CONFIG_PATH_INVALID',
-					{cause: error},
-				);
+				throw new ConfigError(`Cannot resolve path "${input}": ${nodeError.message}`, 'CONFIG_PATH_INVALID', {
+					cause: error,
+				});
 			}
 		}
 
 		const parent = path.dirname(cursor);
 		if (parent === cursor) {
-			throw new ConfigError(
-				`Cannot find an existing ancestor for "${input}".`,
-				'CONFIG_PATH_INVALID',
-			);
+			throw new ConfigError(`Cannot find an existing ancestor for "${input}".`, 'CONFIG_PATH_INVALID');
 		}
 
 		missingParts.push(path.basename(cursor));
@@ -143,11 +130,7 @@ export function normalizeProjectRelativePath(project: string): string {
 		return '.';
 	}
 
-	if (
-		slashPath.startsWith('/') ||
-		/^[a-zA-Z]:/u.test(slashPath) ||
-		slashPath.startsWith('//')
-	) {
+	if (slashPath.startsWith('/') || /^[a-zA-Z]:/u.test(slashPath) || slashPath.startsWith('//')) {
 		throw new ConfigError(`Project path "${project}" must be relative.`);
 	}
 	if (process.platform === 'win32' && slashPath.includes(':')) {
@@ -175,9 +158,7 @@ export function validateConfig(value: unknown): asserts value is RepoLibConfig {
 	}
 
 	if (value.schemaVersion !== CONFIG_SCHEMA_VERSION) {
-		throw new ConfigError(
-			`Unsupported configuration schema version "${String(value.schemaVersion)}".`,
-		);
+		throw new ConfigError(`Unsupported configuration schema version "${String(value.schemaVersion)}".`);
 	}
 
 	for (const key of ['libraryRoot', 'worktreeRoot'] as const) {
@@ -220,9 +201,7 @@ export function validateConfig(value: unknown): asserts value is RepoLibConfig {
 	}
 }
 
-export async function createConfig(
-	options: CreateConfigOptions,
-): Promise<RepoLibConfig> {
+export async function createConfig(options: CreateConfigOptions): Promise<RepoLibConfig> {
 	const [libraryRoot, worktreeRoot] = await Promise.all([
 		canonicalizePath(options.libraryRoot, options.cwd),
 		canonicalizePath(options.worktreeRoot, options.cwd),
@@ -235,9 +214,7 @@ export async function createConfig(
 		);
 	}
 
-	const projects = sortPayloadPaths([
-		...new Set((options.projects ?? []).map(normalizeProjectRelativePath)),
-	]);
+	const projects = sortPayloadPaths([...new Set((options.projects ?? []).map(normalizeProjectRelativePath))]);
 
 	const config: RepoLibConfig = {
 		schemaVersion: CONFIG_SCHEMA_VERSION,
@@ -254,10 +231,7 @@ export function getConfigPath(options: ConfigPathOptions = {}): string {
 	const explicit = options.configPath ?? env[CONFIG_PATH_ENV];
 	if (explicit !== undefined) {
 		if (explicit.trim() === '') {
-			throw new ConfigError(
-				`${CONFIG_PATH_ENV} cannot be empty.`,
-				'CONFIG_PATH_INVALID',
-			);
+			throw new ConfigError(`${CONFIG_PATH_ENV} cannot be empty.`, 'CONFIG_PATH_INVALID');
 		}
 		return checkedConfigPath(resolveConfigInput(explicit));
 	}
@@ -267,15 +241,11 @@ export function getConfigPath(options: ConfigPathOptions = {}): string {
 	let configDirectory: string;
 
 	if (targetPlatform === 'win32') {
-		configDirectory = env.APPDATA
-			? resolveConfigInput(env.APPDATA)
-			: path.join(home, 'AppData', 'Roaming');
+		configDirectory = env.APPDATA ? resolveConfigInput(env.APPDATA) : path.join(home, 'AppData', 'Roaming');
 	} else if (targetPlatform === 'darwin') {
 		configDirectory = path.join(home, 'Library', 'Application Support');
 	} else {
-		configDirectory = env.XDG_CONFIG_HOME
-			? resolveConfigInput(env.XDG_CONFIG_HOME)
-			: path.join(home, '.config');
+		configDirectory = env.XDG_CONFIG_HOME ? resolveConfigInput(env.XDG_CONFIG_HOME) : path.join(home, '.config');
 	}
 
 	return checkedConfigPath(path.join(configDirectory, 'repo-lib', 'config.json'));
@@ -301,10 +271,7 @@ export async function configExists(options: ConfigPathOptions = {}): Promise<boo
 }
 
 /** Configuration must never become payload or overwrite managed source files. */
-export async function assertConfigOutsideRoots(
-	config: RepoLibConfig,
-	options: ConfigPathOptions = {},
-): Promise<void> {
+export async function assertConfigOutsideRoots(config: RepoLibConfig, options: ConfigPathOptions = {}): Promise<void> {
 	const configPath = getConfigPath(options);
 	const canonical = await canonicalizePath(configPath);
 	// Reads follow the final symlink, while a staging rename replaces the entry
@@ -335,9 +302,7 @@ async function assertConfigFile(configPath: string, allowMissing = false): Promi
 	}
 }
 
-export async function loadConfig(
-	options: ConfigPathOptions = {},
-): Promise<RepoLibConfig> {
+export async function loadConfig(options: ConfigPathOptions = {}): Promise<RepoLibConfig> {
 	const configPath = getConfigPath(options);
 	let raw: string;
 	try {
@@ -363,11 +328,7 @@ export async function loadConfig(
 	try {
 		parsed = JSON.parse(raw) as unknown;
 	} catch (error) {
-		throw new ConfigError(
-			`Configuration at "${configPath}" is not valid JSON.`,
-			'CONFIG_INVALID',
-			{cause: error},
-		);
+		throw new ConfigError(`Configuration at "${configPath}" is not valid JSON.`, 'CONFIG_INVALID', {cause: error});
 	}
 
 	validateConfig(parsed);
@@ -380,13 +341,8 @@ export async function loadConfig(
 	});
 	await assertConfigOutsideRoots(canonical, options);
 
-	if (
-		canonical.libraryRoot !== parsed.libraryRoot ||
-		canonical.worktreeRoot !== parsed.worktreeRoot
-	) {
-		throw new ConfigError(
-			`Configuration at "${configPath}" contains non-canonical root paths.`,
-		);
+	if (canonical.libraryRoot !== parsed.libraryRoot || canonical.worktreeRoot !== parsed.worktreeRoot) {
+		throw new ConfigError(`Configuration at "${configPath}" contains non-canonical root paths.`);
 	}
 
 	return parsed;
@@ -408,9 +364,15 @@ export async function saveConfig(
 		try {
 			if (isDeepStrictEqual(await loadConfig(options), previousConfig)) return;
 		} catch (error) {
-			throw new ConfigError('Configuration changed or became unreadable during registration. Its current contents were preserved; retry after other writers have stopped.', 'CONFIG_INVALID', {cause: error});
+			throw new ConfigError(
+				'Configuration changed or became unreadable during registration. Its current contents were preserved; retry after other writers have stopped.',
+				'CONFIG_INVALID',
+				{cause: error},
+			);
 		}
-		throw new ConfigError('Configuration changed during registration. Its current contents were preserved; retry after other writers have stopped.');
+		throw new ConfigError(
+			'Configuration changed during registration. Its current contents were preserved; retry after other writers have stopped.',
+		);
 	};
 
 	try {
@@ -458,11 +420,9 @@ export async function assertConfiguredRootsExist(config: RepoLibConfig): Promise
 			if (error instanceof ConfigError) {
 				throw error;
 			}
-			throw new ConfigError(
-				`The configured ${label} root is unavailable: "${root}".`,
-				'CONFIG_PATH_INVALID',
-				{cause: error},
-			);
+			throw new ConfigError(`The configured ${label} root is unavailable: "${root}".`, 'CONFIG_PATH_INVALID', {
+				cause: error,
+			});
 		}
 	}
 }

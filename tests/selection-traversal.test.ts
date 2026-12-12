@@ -7,15 +7,23 @@ import {linkDirectory, createSandbox, type Sandbox} from './helpers.js';
 const measured = vi.hoisted(() => ({reads: [] as string[]}));
 vi.mock('node:fs/promises', async importOriginal => {
 	const actual = await importOriginal<typeof import('node:fs/promises')>();
-	return {...actual, readdir: async (...args: Parameters<typeof actual.readdir>) => {
-		measured.reads.push(String(args[0]));
-		return actual.readdir(...args);
-	}};
+	return {
+		...actual,
+		readdir: async (...args: Parameters<typeof actual.readdir>) => {
+			measured.reads.push(String(args[0]));
+			return actual.readdir(...args);
+		},
+	};
 });
 
 let sandbox: Sandbox;
-beforeEach(async () => {sandbox = await createSandbox(); measured.reads = [];});
-afterEach(async () => {await sandbox.cleanup();});
+beforeEach(async () => {
+	sandbox = await createSandbox();
+	measured.reads = [];
+});
+afterEach(async () => {
+	await sandbox.cleanup();
+});
 
 it.each(['parent-first', 'child-first'])('walks overlapping selections once (%s)', async order => {
 	const parent = path.join(sandbox.worktree, 'private');
@@ -36,11 +44,15 @@ it('still rejects an explicitly selected link already omitted by its parent walk
 	await writeFile(path.join(outside, 'sentinel'), 'preserve');
 	const link = path.join(sandbox.worktree, 'linked');
 	await linkDirectory(outside, link);
-	await expect(collectSelectedFiles(sandbox.worktree, [sandbox.worktree, link], [])).rejects.toThrow(/links|junctions/u);
+	await expect(collectSelectedFiles(sandbox.worktree, [sandbox.worktree, link], [])).rejects.toThrow(
+		/links|junctions/u,
+	);
 });
 
 it('still rejects a missing explicit path beneath another selected directory', async () => {
-	await expect(collectSelectedFiles(sandbox.worktree, [sandbox.worktree, path.join(sandbox.worktree, 'missing')], [])).rejects.toThrow(/does not exist/u);
+	await expect(
+		collectSelectedFiles(sandbox.worktree, [sandbox.worktree, path.join(sandbox.worktree, 'missing')], []),
+	).rejects.toThrow(/does not exist/u);
 });
 
 it('bounds repeated selection reads to the number of directories', async () => {
@@ -59,7 +71,11 @@ it('retains disjoint directories with a shared textual prefix', async () => {
 		await mkdir(path.join(sandbox.worktree, name));
 		await writeFile(path.join(sandbox.worktree, name, 'payload'), name);
 	}
-	const result = await collectSelectedFiles(sandbox.worktree, ['private', 'private-other'].map(name => path.join(sandbox.worktree, name)), []);
+	const result = await collectSelectedFiles(
+		sandbox.worktree,
+		['private', 'private-other'].map(name => path.join(sandbox.worktree, name)),
+		[],
+	);
 	expect(result.files).toEqual(['private-other/payload', 'private/payload']);
 	expect(measured.reads).toHaveLength(2);
 });
@@ -69,9 +85,16 @@ it.each(['registered', 'git', 'metadata'])('preserves %s exclusions when selecti
 	await mkdir(child);
 	await writeFile(path.join(child, 'payload'), 'synthetic');
 	if (kind === 'git') await writeFile(path.join(child, '.git'), 'gitdir: elsewhere');
-	const result = await collectSelectedFiles(sandbox.worktree, [child, sandbox.worktree], kind === 'registered' ? [child] : []);
+	const result = await collectSelectedFiles(
+		sandbox.worktree,
+		[child, sandbox.worktree],
+		kind === 'registered' ? [child] : [],
+	);
 	expect(result.files).toEqual([]);
-	expect(result.skipped).toContainEqual({relativePath: path.basename(child), reason: kind === 'metadata' ? 'reserved' : 'nested-project'});
+	expect(result.skipped).toContainEqual({
+		relativePath: path.basename(child),
+		reason: kind === 'metadata' ? 'reserved' : 'nested-project',
+	});
 	expect(measured.reads).toEqual([sandbox.worktree]);
 });
 

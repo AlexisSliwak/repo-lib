@@ -3,7 +3,12 @@ import {mkdir, readFile, readdir, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {promisify} from 'node:util';
 import {expect, it} from 'vitest';
-import {assertSafePath, assertSameNativePathIdentity, collectSelectedFiles, copyFileAtomic} from '../src/core/filesystem.js';
+import {
+	assertSafePath,
+	assertSameNativePathIdentity,
+	collectSelectedFiles,
+	copyFileAtomic,
+} from '../src/core/filesystem.js';
 import {readText, createSandbox} from './helpers.js';
 
 const execFileAsync = promisify(execFile);
@@ -12,7 +17,8 @@ async function enableCaseSensitivity(directory: string): Promise<void> {
 }
 
 it.runIf(process.platform === 'win32').each(['existing', 'missing-file', 'missing-root'])(
-	'rejects a case-sensitive sibling outside the declared root (%s)', async kind => {
+	'rejects a case-sensitive sibling outside the declared root (%s)',
+	async kind => {
 		await using sandbox = await createSandbox();
 		await enableCaseSensitivity(sandbox.worktree);
 		const inside = path.join(sandbox.worktree, 'a');
@@ -31,26 +37,36 @@ it.runIf(process.platform === 'win32').each(['existing', 'missing-file', 'missin
 );
 
 it.runIf(process.platform === 'win32').each(['files', 'directories', 'walk'])(
-	'rejects native-distinct ASCII %s before deduplicating their case-folded keys', async kind => {
+	'rejects native-distinct ASCII %s before deduplicating their case-folded keys',
+	async kind => {
 		await using sandbox = await createSandbox();
 		await enableCaseSensitivity(sandbox.worktree);
 		const selected = ['a', 'A'].map(name => path.join(sandbox.worktree, name));
 		for (const target of selected) {
-			if (kind === 'directories') {await mkdir(target); await writeFile(path.join(target, 'payload'), target);}
-			else await writeFile(target, target);
+			if (kind === 'directories') {
+				await mkdir(target);
+				await writeFile(path.join(target, 'payload'), target);
+			} else await writeFile(target, target);
 		}
-		await expect(collectSelectedFiles(sandbox.worktree, kind === 'walk' ? [sandbox.worktree] : selected, [])).rejects.toThrow(/ambiguous/u);
+		await expect(
+			collectSelectedFiles(sandbox.worktree, kind === 'walk' ? [sandbox.worktree] : selected, []),
+		).rejects.toThrow(/ambiguous/u);
 		expect((await readdir(sandbox.worktree)).sort()).toEqual(['A', 'a']);
 	},
 );
 
-it.runIf(process.platform === 'win32')('checks a missing colliding spelling in a case-sensitive directory', async () => {
-	await using sandbox = await createSandbox();
-	await enableCaseSensitivity(sandbox.worktree);
-	await writeFile(path.join(sandbox.worktree, 'A'), 'preserve');
-	await expect(assertSameNativePathIdentity(path.join(sandbox.worktree, 'a'), path.join(sandbox.worktree, 'A'))).rejects.toThrow(/ambiguous/u);
-	expect(await readText(sandbox.worktree, 'A')).toBe('preserve');
-});
+it.runIf(process.platform === 'win32')(
+	'checks a missing colliding spelling in a case-sensitive directory',
+	async () => {
+		await using sandbox = await createSandbox();
+		await enableCaseSensitivity(sandbox.worktree);
+		await writeFile(path.join(sandbox.worktree, 'A'), 'preserve');
+		await expect(
+			assertSameNativePathIdentity(path.join(sandbox.worktree, 'a'), path.join(sandbox.worktree, 'A')),
+		).rejects.toThrow(/ambiguous/u);
+		expect(await readText(sandbox.worktree, 'A')).toBe('preserve');
+	},
+);
 
 it.runIf(process.platform === 'win32')('still accepts ordinary ASCII aliases and lowercase drive letters', async () => {
 	await using sandbox = await createSandbox();

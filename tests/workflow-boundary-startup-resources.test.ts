@@ -8,55 +8,87 @@ import {registerProjects, runSync} from './workflow-fixture.js';
 const observed = vi.hoisted(() => ({events: [] as string[], fail: false}));
 vi.mock('../src/core/git.js', async importOriginal => {
 	const actual = await importOriginal<typeof import('../src/core/git.js')>();
-	return {...actual, getGitlinkPaths: async (...args: Parameters<typeof actual.getGitlinkPaths>) => {
-		observed.events.push('boundaries');
-		if (observed.fail) throw new Error('boundary read failed');
-		return actual.getGitlinkPaths(...args);
-	}};
-});
-afterEach(() => {observed.events = []; observed.fail = false;});
-
-it.each(['add', 'push', 'local pull', 'remote pull'] as const)('%s acquires exactly one useful boundary snapshot', async command => {
-	await using sandbox = await createSandbox();
-	await initRepository(sandbox.worktree);
-	await mkdir(sandbox.library);
-	await registerProjects(sandbox, ['.']);
-	await writeFile(path.join(sandbox.worktree, 'private.env'), 'private payload');
-	await writeFile(path.join(sandbox.library, 'private.env'), 'private payload');
-	if (command === 'remote pull') {
-		await publishToBareRemote(sandbox, sandbox.worktree);
-	}
-	const ui = new FakeUi();
-	ui.confirm = async () => {observed.events.push('approval'); return true;};
-	ui.busy = async (_message, operation) => {
-		observed.events.push('git start');
-		const result = await operation();
-		observed.events.push('git finished');
-		return result;
+	return {
+		...actual,
+		getGitlinkPaths: async (...args: Parameters<typeof actual.getGitlinkPaths>) => {
+			observed.events.push('boundaries');
+			if (observed.fail) throw new Error('boundary read failed');
+			return actual.getGitlinkPaths(...args);
+		},
 	};
-	const options = sandbox.options(sandbox.worktree);
-	const result = await runSync(command === 'add' || command === 'push' ? command : 'pull', ui, options, ['private.env']);
-	expect(result).toEqual({copied: [], removed: [], skipped: command === 'remote pull' ? ['remote-repo.txt (reserved)'] : []});
-	expect(observed.events).toEqual(command === 'push' ? ['approval', 'boundaries']
-		: command === 'remote pull' ? ['git start', 'git finished', 'boundaries'] : ['boundaries']);
+});
+afterEach(() => {
+	observed.events = [];
+	observed.fail = false;
 });
 
-it.each(['declined', 'boundary failure', 'Git failure'])('preserves payload and avoids discarded scans on %s', async failure => {
-	await using sandbox = await createSandbox();
-	await initRepository(sandbox.worktree);
-	await mkdir(sandbox.library);
-	await registerProjects(sandbox, ['.']);
-	await writeFile(path.join(sandbox.library, 'tracked.txt'), 'sole library copy');
-	const ui = new FakeUi();
-	ui.confirm = async () => {observed.events.push('approval'); observed.fail = failure === 'boundary failure'; return failure !== 'declined';};
-	const options = sandbox.options(sandbox.worktree);
-	if (failure === 'Git failure') {
-		await git(sandbox.worktree, 'remote', 'add', 'origin', path.join(sandbox.root, 'absent.git'));
-		await expect(pullWorkflow(ui, options)).rejects.toThrow();
-		expect(observed.events).toEqual([]);
-	} else {
-		await expect(pushWorkflow(ui, false, options)).rejects.toThrow(failure === 'boundary failure' ? 'boundary read failed' : 'Cancelled');
-		expect(observed.events).toEqual(failure === 'boundary failure' ? ['approval', 'boundaries'] : ['approval']);
-	}
-	expect(await readText(sandbox.library, 'tracked.txt')).toBe('sole library copy');
-});
+it.each(['add', 'push', 'local pull', 'remote pull'] as const)(
+	'%s acquires exactly one useful boundary snapshot',
+	async command => {
+		await using sandbox = await createSandbox();
+		await initRepository(sandbox.worktree);
+		await mkdir(sandbox.library);
+		await registerProjects(sandbox, ['.']);
+		await writeFile(path.join(sandbox.worktree, 'private.env'), 'private payload');
+		await writeFile(path.join(sandbox.library, 'private.env'), 'private payload');
+		if (command === 'remote pull') {
+			await publishToBareRemote(sandbox, sandbox.worktree);
+		}
+		const ui = new FakeUi();
+		ui.confirm = async () => {
+			observed.events.push('approval');
+			return true;
+		};
+		ui.busy = async (_message, operation) => {
+			observed.events.push('git start');
+			const result = await operation();
+			observed.events.push('git finished');
+			return result;
+		};
+		const options = sandbox.options(sandbox.worktree);
+		const result = await runSync(command === 'add' || command === 'push' ? command : 'pull', ui, options, [
+			'private.env',
+		]);
+		expect(result).toEqual({
+			copied: [],
+			removed: [],
+			skipped: command === 'remote pull' ? ['remote-repo.txt (reserved)'] : [],
+		});
+		expect(observed.events).toEqual(
+			command === 'push'
+				? ['approval', 'boundaries']
+				: command === 'remote pull'
+					? ['git start', 'git finished', 'boundaries']
+					: ['boundaries'],
+		);
+	},
+);
+
+it.each(['declined', 'boundary failure', 'Git failure'])(
+	'preserves payload and avoids discarded scans on %s',
+	async failure => {
+		await using sandbox = await createSandbox();
+		await initRepository(sandbox.worktree);
+		await mkdir(sandbox.library);
+		await registerProjects(sandbox, ['.']);
+		await writeFile(path.join(sandbox.library, 'tracked.txt'), 'sole library copy');
+		const ui = new FakeUi();
+		ui.confirm = async () => {
+			observed.events.push('approval');
+			observed.fail = failure === 'boundary failure';
+			return failure !== 'declined';
+		};
+		const options = sandbox.options(sandbox.worktree);
+		if (failure === 'Git failure') {
+			await git(sandbox.worktree, 'remote', 'add', 'origin', path.join(sandbox.root, 'absent.git'));
+			await expect(pullWorkflow(ui, options)).rejects.toThrow();
+			expect(observed.events).toEqual([]);
+		} else {
+			await expect(pushWorkflow(ui, false, options)).rejects.toThrow(
+				failure === 'boundary failure' ? 'boundary read failed' : 'Cancelled',
+			);
+			expect(observed.events).toEqual(failure === 'boundary failure' ? ['approval', 'boundaries'] : ['approval']);
+		}
+		expect(await readText(sandbox.library, 'tracked.txt')).toBe('sole library copy');
+	},
+);

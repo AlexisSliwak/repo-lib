@@ -17,17 +17,12 @@ const smokeEnv = {
 	GIT_CONFIG_NOSYSTEM: '1',
 	GIT_TEMPLATE_DIR: '',
 	GIT_TERMINAL_PROMPT: '0',
-	COLUMNS: '1', LINES: '1',
+	COLUMNS: '1',
+	LINES: '1',
 };
-const temporaryRoot = await realpath(
-	await mkdtemp(path.join(tmpdir(), 'repo-lib-pack-'))
-);
+const temporaryRoot = await realpath(await mkdtemp(path.join(tmpdir(), 'repo-lib-pack-')));
 try {
-	const packed = run(
-		pnpmCommand(),
-		['pack', '--json', '--pack-destination', temporaryRoot],
-		root
-	);
+	const packed = run(pnpmCommand(), ['pack', '--json', '--pack-destination', temporaryRoot], root);
 	const report = parseJsonReport(packed.stdout);
 
 	if (!report?.filename || !Array.isArray(report.files)) {
@@ -48,9 +43,7 @@ try {
 	}
 
 	const installRoot = path.join(temporaryRoot, 'install');
-	const tarballPath = path.isAbsolute(report.filename)
-		? report.filename
-		: path.join(temporaryRoot, report.filename);
+	const tarballPath = path.isAbsolute(report.filename) ? report.filename : path.join(temporaryRoot, report.filename);
 	// Corepack must keep the repository's pnpm version outside the checkout too.
 	const {packageManager, name} = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
 	const smokeManifest = `${JSON.stringify({private: true, packageManager})}\n`;
@@ -78,19 +71,17 @@ try {
 				schemaVersion: 1,
 				libraryRoot,
 				worktreeRoot,
-				projects: ['project']
+				projects: ['project'],
 			},
 			null,
-			2
+			2,
 		)}\n`,
-		'utf8'
+		'utf8',
 	);
-	const list = run(
-		pnpmCommand(),
-		['exec', 'repo-lib', 'list'],
-		projectRoot,
-		{...smokeEnv, REPO_LIB_CONFIG: configPath}
-	);
+	const list = run(pnpmCommand(), ['exec', 'repo-lib', 'list'], projectRoot, {
+		...smokeEnv,
+		REPO_LIB_CONFIG: configPath,
+	});
 	if (!list.stdout.split(/\r?\n/u).includes('• .env')) {
 		throw new Error('Packaged CLI could not execute a real list command.');
 	}
@@ -99,19 +90,22 @@ try {
 	}
 	// Listings and redirected commands bypass Ink. Check the installed interactive UI and its
 	// runtime dependencies as well, without requiring a pseudo-terminal in CI.
-	run({executable: process.execPath, prefix: [], label: 'node'}, [
-		'--input-type=module', '--eval',
-		"await import(new URL('./dist/ui/workflow-app.js', import.meta.resolve(process.argv[1])));",
-		`${name}/package.json`,
-	], projectRoot);
+	run(
+		{executable: process.execPath, prefix: [], label: 'node'},
+		[
+			'--input-type=module',
+			'--eval',
+			"await import(new URL('./dist/ui/workflow-app.js', import.meta.resolve(process.argv[1])));",
+			`${name}/package.json`,
+		],
+		projectRoot,
+	);
 	await writeFile(path.join(projectRoot, 'tracked.txt'), 'tracked smoke fixture\n');
 	run({executable: 'git', prefix: [], label: 'git'}, ['add', '--', 'tracked.txt'], projectRoot);
-	const skipped = run(
-		pnpmCommand(),
-		['exec', 'repo-lib', 'add', 'tracked.txt'],
-		projectRoot,
-		{...smokeEnv, REPO_LIB_CONFIG: configPath}
-	);
+	const skipped = run(pnpmCommand(), ['exec', 'repo-lib', 'add', 'tracked.txt'], projectRoot, {
+		...smokeEnv,
+		REPO_LIB_CONFIG: configPath,
+	});
 	if (!skipped.stdout.includes('tracked.txt (tracked)')) {
 		throw new Error('Packaged CLI did not explain the skipped tracked file.');
 	}
@@ -128,15 +122,13 @@ function run(command, args, cwd, env = smokeEnv) {
 		encoding: 'utf8',
 		env,
 		shell: false,
-		windowsHide: true
+		windowsHide: true,
 	});
 	if (result.error) {
 		throw result.error;
 	}
 	if (result.status !== 0) {
-		throw new Error(
-			`${command.label} ${args.join(' ')} failed.\n${result.stdout ?? ''}${result.stderr ?? ''}`
-		);
+		throw new Error(`${command.label} ${args.join(' ')} failed.\n${result.stdout ?? ''}${result.stderr ?? ''}`);
 	}
 	return result;
 }
@@ -156,24 +148,22 @@ function pnpmCommand() {
 		// Invoke it directly: cmd.exe would expand percent sequences in paths even
 		// when spawnSync receives a separate arguments array and shell: false.
 		const activePnpm = process.env.npm_execpath;
-		if (activePnpm && path.isAbsolute(activePnpm) &&
-			/^pnpm\.(?:cjs|mjs|js|exe)$/iu.test(path.basename(activePnpm)) && existsSync(activePnpm)) {
+		if (
+			activePnpm &&
+			path.isAbsolute(activePnpm) &&
+			/^pnpm\.(?:cjs|mjs|js|exe)$/iu.test(path.basename(activePnpm)) &&
+			existsSync(activePnpm)
+		) {
 			return path.extname(activePnpm).toLowerCase() === '.exe'
 				? {executable: activePnpm, prefix: [], label: 'pnpm'}
 				: {executable: process.execPath, prefix: [activePnpm], label: 'pnpm'};
 		}
-		const corepackPnpm = path.join(
-			path.dirname(process.execPath),
-			'node_modules',
-			'corepack',
-			'dist',
-			'pnpm.js'
-		);
+		const corepackPnpm = path.join(path.dirname(process.execPath), 'node_modules', 'corepack', 'dist', 'pnpm.js');
 		if (existsSync(corepackPnpm)) {
 			return {
 				executable: process.execPath,
 				prefix: [corepackPnpm],
-				label: 'pnpm'
+				label: 'pnpm',
 			};
 		}
 		throw new Error('Cannot locate a shell-free pnpm launcher. Run "pnpm run pack:verify" or install Corepack.');

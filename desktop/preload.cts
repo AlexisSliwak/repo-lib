@@ -9,8 +9,7 @@ const api: DesktopApi = {
 	browse: id => ipcRenderer.invoke('repo:browse', id),
 	cancel: () => ipcRenderer.invoke('repo:cancel'),
 	onProgress: listener => {
-		const receive = (_event: Electron.IpcRendererEvent, progress: Parameters<typeof listener>[0]) =>
-			listener(progress);
+		const receive = (_event: Electron.IpcRendererEvent, progress: Parameters<typeof listener>[0]) => listener(progress);
 		ipcRenderer.on('repo:progress', receive);
 		return () => ipcRenderer.removeListener('repo:progress', receive);
 	},

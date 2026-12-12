@@ -14,10 +14,12 @@ it('cleans package-verification staging when packing fails', async () => {
 	const script = path.join(scripts, 'verify-pack.mjs');
 	await copyFile(new URL('../scripts/verify-pack.mjs', import.meta.url), script);
 	// This isolated project has no package.json, so packing must fail.
-	await expect(promisify(execFile)(process.execPath, [script], {
-		cwd: sandbox.root,
-		env: {...process.env, TMPDIR: scratch, TMP: scratch, TEMP: scratch, COREPACK_ENABLE_NETWORK: '0'},
-		windowsHide: true,
-	})).rejects.toThrow(/pnpm pack --json --pack-destination/u);
+	await expect(
+		promisify(execFile)(process.execPath, [script], {
+			cwd: sandbox.root,
+			env: {...process.env, TMPDIR: scratch, TMP: scratch, TEMP: scratch, COREPACK_ENABLE_NETWORK: '0'},
+			windowsHide: true,
+		}),
+	).rejects.toThrow(/pnpm pack --json --pack-destination/u);
 	expect((await readdir(scratch)).filter(name => name.startsWith('repo-lib-pack-'))).toEqual([]);
 });

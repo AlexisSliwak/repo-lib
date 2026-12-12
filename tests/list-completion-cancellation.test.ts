@@ -9,12 +9,22 @@ import {registerProjects} from './workflow-fixture.js';
 const inspection = vi.hoisted(() => ({target: '', controller: undefined as AbortController | undefined}));
 vi.mock('node:fs/promises', async importOriginal => {
 	const actual = await importOriginal<typeof import('node:fs/promises')>();
-	return {...actual, lstat: async (...args: Parameters<typeof actual.lstat>) => {
-		try {return await actual.lstat(...args);}
-		finally {if (String(args[0]) === inspection.target) inspection.controller?.abort(new CancelledError('Stopped during final listing check.'));}
-	}};
+	return {
+		...actual,
+		lstat: async (...args: Parameters<typeof actual.lstat>) => {
+			try {
+				return await actual.lstat(...args);
+			} finally {
+				if (String(args[0]) === inspection.target)
+					inspection.controller?.abort(new CancelledError('Stopped during final listing check.'));
+			}
+		},
+	};
 });
-afterEach(() => {inspection.target = ''; inspection.controller = undefined;});
+afterEach(() => {
+	inspection.target = '';
+	inspection.controller = undefined;
+});
 
 it.each([false, true])('checks cancellation before publishing the final listing (cancel=%s)', async cancel => {
 	await using sandbox = await createSandbox();

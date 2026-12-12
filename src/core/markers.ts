@@ -17,9 +17,7 @@ async function assertMarkerFile(root: string, marker: string): Promise<void> {
 	}
 }
 
-export async function readRemoteMarker(
-	libraryProjectRoot: string,
-): Promise<string | undefined> {
+export async function readRemoteMarker(libraryProjectRoot: string): Promise<string | undefined> {
 	const marker = path.join(libraryProjectRoot, REMOTE_REPO_FILE);
 	try {
 		await assertMarkerFile(libraryProjectRoot, marker);
@@ -28,11 +26,7 @@ export async function readRemoteMarker(
 			throw new RepoLibError('Remote markers must contain valid UTF-8.');
 		}
 		const raw = bytes.toString('utf8');
-		const withoutFinalNewline = raw.endsWith('\r\n')
-			? raw.slice(0, -2)
-			: raw.endsWith('\n')
-				? raw.slice(0, -1)
-				: raw;
+		const withoutFinalNewline = raw.endsWith('\r\n') ? raw.slice(0, -2) : raw.endsWith('\n') ? raw.slice(0, -1) : raw;
 		return validateRemoteUrl(withoutFinalNewline);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === 'ENOENT') {

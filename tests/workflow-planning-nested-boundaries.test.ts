@@ -4,11 +4,15 @@ import {afterEach, expect, it, vi} from 'vitest';
 import {readText, createSandbox, FakeUi, git, initRepository} from './helpers.js';
 import {registerProjects, runSync, syncCommands} from './workflow-fixture.js';
 
-const state = vi.hoisted(() => ({afterSelection: undefined as (() => Promise<void>) | undefined,
-	afterWalk: undefined as (() => Promise<void>) | undefined, comparisons: 0}));
+const state = vi.hoisted(() => ({
+	afterSelection: undefined as (() => Promise<void>) | undefined,
+	afterWalk: undefined as (() => Promise<void>) | undefined,
+	comparisons: 0,
+}));
 vi.mock('../src/core/filesystem.js', async importOriginal => {
 	const actual = await importOriginal<typeof import('../src/core/filesystem.js')>();
-	return {...actual,
+	return {
+		...actual,
 		collectSelectedFiles: async (...args: Parameters<typeof actual.collectSelectedFiles>) => {
 			const result = await actual.collectSelectedFiles(...args);
 			await state.afterSelection?.();
@@ -25,10 +29,19 @@ vi.mock('../src/core/filesystem.js', async importOriginal => {
 		},
 	};
 });
-afterEach(() => {state.afterSelection = undefined; state.afterWalk = undefined; state.comparisons = 0;});
+afterEach(() => {
+	state.afterSelection = undefined;
+	state.afterWalk = undefined;
+	state.comparisons = 0;
+});
 
-it.each(syncCommands.flatMap(command => ['worktree', 'library'].flatMap(side => ['directory', 'file'].map(marker => ({command, side, marker})))))(
-	'$command does not compare identical payload when a $side Git $marker appears after discovery', async ({command, side, marker}) => {
+it.each(
+	syncCommands.flatMap(command =>
+		['worktree', 'library'].flatMap(side => ['directory', 'file'].map(marker => ({command, side, marker}))),
+	),
+)(
+	'$command does not compare identical payload when a $side Git $marker appears after discovery',
+	async ({command, side, marker}) => {
 		const sandbox = await createSandbox();
 		try {
 			await initRepository(sandbox.worktree);
@@ -42,7 +55,13 @@ it.each(syncCommands.flatMap(command => ['worktree', 'library'].flatMap(side => 
 				state.afterSelection = undefined;
 				state.afterWalk = undefined;
 				const nested = path.join(side === 'worktree' ? sandbox.worktree : sandbox.library, 'nested');
-				await git(nested, 'init', '-b', 'main', ...(marker === 'file' ? ['--separate-git-dir', path.join(sandbox.root, 'nested-git')] : []));
+				await git(
+					nested,
+					'init',
+					'-b',
+					'main',
+					...(marker === 'file' ? ['--separate-git-dir', path.join(sandbox.root, 'nested-git')] : []),
+				);
 			};
 			if (command === 'add') state.afterSelection = mutate;
 			else state.afterWalk = mutate;
@@ -52,10 +71,14 @@ it.each(syncCommands.flatMap(command => ['worktree', 'library'].flatMap(side => 
 			if ((command === 'add' && side === 'worktree') || (command === 'push' && side === 'library')) {
 				await expect(operation).rejects.toThrow(/nested Git/u);
 			} else {
-				expect(await operation).toMatchObject({copied: [], skipped: expect.arrayContaining(['nested/payload (nested-project)'])});
+				expect(await operation).toMatchObject({
+					copied: [],
+					skipped: expect.arrayContaining(['nested/payload (nested-project)']),
+				});
 			}
 			expect(state.comparisons).toBe(0);
-			for (const root of [sandbox.library, sandbox.worktree]) expect(await readText(root, 'nested', 'payload')).toBe('unchanged payload');
+			for (const root of [sandbox.library, sandbox.worktree])
+				expect(await readText(root, 'nested', 'payload')).toBe('unchanged payload');
 		} finally {
 			state.afterSelection = undefined;
 			state.afterWalk = undefined;

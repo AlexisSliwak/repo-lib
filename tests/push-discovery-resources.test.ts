@@ -8,12 +8,17 @@ import {registerProjects} from './workflow-fixture.js';
 const measured = vi.hoisted(() => ({enabled: false, inspections: 0}));
 vi.mock('node:fs/promises', async importOriginal => {
 	const actual = await importOriginal<typeof import('node:fs/promises')>();
-	return {...actual, lstat: (...args: Parameters<typeof actual.lstat>) => {
-		if (measured.enabled) measured.inspections++;
-		return actual.lstat(...args);
-	}};
+	return {
+		...actual,
+		lstat: (...args: Parameters<typeof actual.lstat>) => {
+			if (measured.enabled) measured.inspections++;
+			return actual.lstat(...args);
+		},
+	};
 });
-afterEach(() => {measured.enabled = false;});
+afterEach(() => {
+	measured.enabled = false;
+});
 
 it('bulk push does not rescan known payload as prospective additions', async () => {
 	const sandbox = await createSandbox();
@@ -40,11 +45,15 @@ it('bulk push does not rescan known payload as prospective additions', async () 
 		// All candidates are already represented. Bulk discovery may add a little
 		// fixed work, but should not repeat a second per-file eligibility pass.
 		expect(counts[1]!).toBeLessThanOrEqual(counts[0]! * 1.1);
-	} finally {measured.enabled = false; await sandbox.cleanup();}
+	} finally {
+		measured.enabled = false;
+		await sandbox.cleanup();
+	}
 });
 
 it.each(['changed file', 'empty directory', 'junction', 'nested project'])(
-	'bulk discovery still validates known payload with a worktree %s alongside new files', async kind => {
+	'bulk discovery still validates known payload with a worktree %s alongside new files',
+	async kind => {
 		await using sandbox = await createSandbox();
 		await initRepository(sandbox.worktree);
 		await mkdir(sandbox.library);
@@ -75,7 +84,9 @@ it.each(['changed file', 'empty directory', 'junction', 'nested project'])(
 		}
 		const result = await operation;
 		expect(result.copied).toEqual(kind === 'changed file' ? ['known', 'new'] : ['new']);
-		expect(await readText(sandbox.library, 'known')).toBe(kind === 'changed file' ? 'worktree update' : 'library original');
+		expect(await readText(sandbox.library, 'known')).toBe(
+			kind === 'changed file' ? 'worktree update' : 'library original',
+		);
 		expect(await readText(sandbox.library, 'new')).toBe('new payload');
 		expect(ui.messages.some(message => message.message === 'New untracked files to add:\nnew')).toBe(true);
 		expect(ui.messagesOf('prompt:confirm')).toHaveLength(kind === 'changed file' ? 3 : 2);

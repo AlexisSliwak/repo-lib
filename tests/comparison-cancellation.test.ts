@@ -17,29 +17,34 @@ const measured = vi.hoisted(() => ({
 }));
 vi.mock('node:fs/promises', async importOriginal => {
 	const actual = await importOriginal<typeof import('node:fs/promises')>();
-	return {...actual, open: async (...args: Parameters<typeof actual.open>) => {
-		if (measured.controller !== undefined) measured.opens++;
-		const handle = await actual.open(...args);
-		if (measured.controller === undefined) return handle;
-		const read = handle.read.bind(handle);
-		const close = handle.close.bind(handle);
-		handle.read = (async (...readArgs: Parameters<typeof read>) => {
-			const [buffer, offset, length, position] = readArgs as unknown as [Buffer, number, number, number | null];
-			measured.inFlight++;
-			try {
-				const result = await read(buffer, offset, Math.min(length, measured.readLimit), position);
-				measured.bytes += result.bytesRead;
-				measured.controller?.abort(new CancelledError());
-				return result;
-			} finally {measured.inFlight--;}
-		}) as typeof handle.read;
-		handle.close = async () => {
-			if (measured.inFlight > 0) measured.closedDuringRead = true;
-			await close();
-			measured.closes++;
-		};
-		return handle;
-	}};
+	return {
+		...actual,
+		open: async (...args: Parameters<typeof actual.open>) => {
+			if (measured.controller !== undefined) measured.opens++;
+			const handle = await actual.open(...args);
+			if (measured.controller === undefined) return handle;
+			const read = handle.read.bind(handle);
+			const close = handle.close.bind(handle);
+			handle.read = (async (...readArgs: Parameters<typeof read>) => {
+				const [buffer, offset, length, position] = readArgs as unknown as [Buffer, number, number, number | null];
+				measured.inFlight++;
+				try {
+					const result = await read(buffer, offset, Math.min(length, measured.readLimit), position);
+					measured.bytes += result.bytesRead;
+					measured.controller?.abort(new CancelledError());
+					return result;
+				} finally {
+					measured.inFlight--;
+				}
+			}) as typeof handle.read;
+			handle.close = async () => {
+				if (measured.inFlight > 0) measured.closedDuringRead = true;
+				await close();
+				measured.closes++;
+			};
+			return handle;
+		},
+	};
 });
 
 afterEach(() => {
@@ -55,7 +60,9 @@ afterEach(() => {
 it('does not open files for an already cancelled comparison', async () => {
 	measured.controller = new AbortController();
 	measured.controller.abort(new CancelledError());
-	await expect(filesEqual('missing-first', 'missing-second', measured.controller.signal)).rejects.toBeInstanceOf(CancelledError);
+	await expect(filesEqual('missing-first', 'missing-second', measured.controller.signal)).rejects.toBeInstanceOf(
+		CancelledError,
+	);
 	expect(measured.opens).toBe(0);
 });
 
@@ -75,7 +82,10 @@ it.each([1024, 64 * 1024])('stops comparison after in-flight reads complete (rea
 		expect(measured.opens).toBe(2);
 		expect(measured.closes).toBe(2);
 		expect(measured.closedDuringRead).toBe(false);
-	} finally {measured.controller = undefined; await sandbox.cleanup();}
+	} finally {
+		measured.controller = undefined;
+		await sandbox.cleanup();
+	}
 });
 
 it.each(syncCommands)('%s stops comparing a large payload promptly after cancellation', async command => {
@@ -103,5 +113,8 @@ it.each(syncCommands)('%s stops comparing a large payload promptly after cancell
 		// buffer entries and can dominate the cancellation test's deadline.
 		expect((await readFile(source)).equals(payload)).toBe(true);
 		expect((await readFile(destination)).equals(payload)).toBe(true);
-	} finally {measured.controller = undefined; await sandbox.cleanup();}
+	} finally {
+		measured.controller = undefined;
+		await sandbox.cleanup();
+	}
 });

@@ -5,7 +5,8 @@ import {readText, createSandbox, FakeUi, git} from './helpers.js';
 import {createProjectPair, registerProjects, runSync, syncCommands} from './workflow-fixture.js';
 
 it.each(syncCommands.flatMap(command => ['source', 'destination'].map(side => ({command, side}))))(
-	'$command refuses to overwrite when its $side changes during confirmation', async ({command, side}) => {
+	'$command refuses to overwrite when its $side changes during confirmation',
+	async ({command, side}) => {
 		await using sandbox = await createSandbox();
 		const {project, library} = await createProjectPair(sandbox, 'project', {commit: false});
 		if (command !== 'pull') await git(project, 'remote', 'add', 'origin', 'https://example.invalid/repo');
@@ -21,14 +22,19 @@ it.each(syncCommands.flatMap(command => ['source', 'destination'].map(side => ({
 		};
 		const options = sandbox.options(project);
 		await expect(runSync(command, ui, options, ['payload'])).rejects.toThrow(/changed/u);
-		expect(await readFile(destination, 'utf8')).toBe(side === 'destination' ? 'new data written while confirming' : 'original destination');
-		expect(await readFile(source, 'utf8')).toBe(side === 'source' ? 'new data written while confirming' : 'original source');
+		expect(await readFile(destination, 'utf8')).toBe(
+			side === 'destination' ? 'new data written while confirming' : 'original destination',
+		);
+		expect(await readFile(source, 'utf8')).toBe(
+			side === 'source' ? 'new data written while confirming' : 'original source',
+		);
 		expect(ui.messagesOf('success')).toEqual([]);
 	},
 );
 
 it.each(syncCommands)(
-	'%s preserves a newly appeared destination and copies nothing when approval becomes stale', async command => {
+	'%s preserves a newly appeared destination and copies nothing when approval becomes stale',
+	async command => {
 		await using sandbox = await createSandbox();
 		const {project, library} = await createProjectPair(sandbox, 'project', {commit: false});
 		if (command !== 'pull') await git(project, 'remote', 'add', 'origin', 'https://example.invalid/repo');

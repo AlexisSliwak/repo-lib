@@ -33,7 +33,9 @@ it.each(syncCommands)('%s stops when a Git marker appears at the library root du
 		return '0';
 	};
 
-	await expect(runSync(command, ui, sandbox.options(project), ['tracked.txt'])).rejects.toThrow(/library root contains Git metadata/u);
+	await expect(runSync(command, ui, sandbox.options(project), ['tracked.txt'])).rejects.toThrow(
+		/library root contains Git metadata/u,
+	);
 	expect(await readFile(sandbox.configPath, 'utf8')).toBe(originalConfig);
 	expect(await readText(library, 'tracked.txt')).toBe('stored');
 	await expect(readFile(path.join(library, 'remote-repo.txt'))).rejects.toMatchObject({code: 'ENOENT'});

@@ -23,7 +23,10 @@ vi.mock('node:fs/promises', async importOriginal => {
 		},
 	};
 });
-afterEach(() => {inspection.stats = []; inspection.afterRead = undefined;});
+afterEach(() => {
+	inspection.stats = [];
+	inspection.afterRead = undefined;
+});
 
 it('lists ordinary files from their directory entries without a metadata request per file', async () => {
 	await using sandbox = await createSandbox();
@@ -38,8 +41,12 @@ it('delivers cancellation while classifying a wide directory of ordinary files',
 	await using sandbox = await createSandbox();
 	const controller = new AbortController();
 	const reason = new Error('Stopped during a flat directory scan');
-	await Promise.all(Array.from({length: 300}, (_, index) => writeFile(path.join(sandbox.worktree, `payload-${index}`), '')));
-	inspection.afterRead = async () => {setImmediate(() => controller.abort(reason));};
+	await Promise.all(
+		Array.from({length: 300}, (_, index) => writeFile(path.join(sandbox.worktree, `payload-${index}`), '')),
+	);
+	inspection.afterRead = async () => {
+		setImmediate(() => controller.abort(reason));
+	};
 	await expect(walkRegularFiles(sandbox.worktree, {}, controller.signal)).rejects.toBe(reason);
 });
 
@@ -55,7 +62,8 @@ it('rechecks a directory that changed since enumeration before descending', asyn
 		await linkDirectory(sandbox.library, directory);
 	};
 	expect(await walkRegularFiles(sandbox.worktree)).toEqual({
-		files: [], skipped: [{relativePath: 'child', reason: 'link'}],
+		files: [],
+		skipped: [{relativePath: 'child', reason: 'link'}],
 	});
 });
 
@@ -69,16 +77,24 @@ it('validates the ancestors of a missing walk root before inspecting the root', 
 	expect(inspection.stats).not.toContain(target);
 });
 
-it.each(['registered', 'git', 'reserved'])('stops an explicit selection at a %s boundary before inspecting children', async kind => {
-	await using sandbox = await createSandbox();
-	const child = path.join(sandbox.worktree, kind === 'reserved' ? '.git' : 'child');
-	await mkdir(child);
-	if (kind === 'git') await mkdir(path.join(child, '.git'));
-	const target = path.join(child, 'absent', 'payload');
-	const result = await collectSelectedFiles(sandbox.worktree, [target], kind === 'registered' ? [child] : []);
-	expect(result).toEqual({files: [], skipped: [{
-		relativePath: path.relative(sandbox.worktree, target).split(path.sep).join('/'),
-		reason: kind === 'reserved' ? 'reserved' : 'nested-project',
-	}]});
-	expect(inspection.stats).not.toContain(path.dirname(target));
-});
+it.each(['registered', 'git', 'reserved'])(
+	'stops an explicit selection at a %s boundary before inspecting children',
+	async kind => {
+		await using sandbox = await createSandbox();
+		const child = path.join(sandbox.worktree, kind === 'reserved' ? '.git' : 'child');
+		await mkdir(child);
+		if (kind === 'git') await mkdir(path.join(child, '.git'));
+		const target = path.join(child, 'absent', 'payload');
+		const result = await collectSelectedFiles(sandbox.worktree, [target], kind === 'registered' ? [child] : []);
+		expect(result).toEqual({
+			files: [],
+			skipped: [
+				{
+					relativePath: path.relative(sandbox.worktree, target).split(path.sep).join('/'),
+					reason: kind === 'reserved' ? 'reserved' : 'nested-project',
+				},
+			],
+		});
+		expect(inspection.stats).not.toContain(path.dirname(target));
+	},
+);
