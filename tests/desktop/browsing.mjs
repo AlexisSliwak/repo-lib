@@ -79,6 +79,31 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 			'document.querySelector(".profile-select")?.value==="Development" && !!document.querySelector(".file-row") && !document.querySelector("dialog[open]")',
 		);
 	const rows = () => run('Array.from(document.querySelectorAll(".file-row .path"),el=>el.textContent)');
+	// Resolve color-mix() through Chromium so assertions use the rendered sRGB colors.
+	const checkDiffContrast = async () => {
+		const ratios = await run(`(() => {
+			const ctx = document.createElement('canvas').getContext('2d', {willReadFrequently:true});
+			function luminance(color) {
+				ctx.fillStyle = color;
+				ctx.fillRect(0, 0, 1, 1);
+				const [r, g, b] = Array.from(ctx.getImageData(0, 0, 1, 1).data, byte => {
+					const c = byte / 255;
+					return c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4;
+				});
+				return .2126 * r + .7152 * g + .0722 * b;
+			}
+			return ['add', 'remove'].map(kind => {
+				const row = document.querySelector('.comparison .diff-line.' + kind);
+				const bg = luminance(getComputedStyle(row).backgroundColor);
+				const fg = luminance(getComputedStyle(row.querySelector('.line-no')).color);
+				return (Math.max(fg, bg) + .05) / (Math.min(fg, bg) + .05);
+			});
+		})()`);
+		assert.ok(
+			ratios.every(ratio => ratio >= 4.5),
+			'Insufficient contrast for diff line numbers: ' + ratios.join(', '),
+		);
+	};
 	const fit = async () => {
 		await run('document.fonts.ready.then(()=>true)');
 		assert.equal(
@@ -196,6 +221,7 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	await ready();
 	await click('Compare', '[aria-label="Compare .env"]');
 	await until("document.querySelector('.comparison .diff-line.add code')?.textContent==='profile-original'");
+	await checkDiffContrast();
 	assert.equal(
 		await run("document.querySelector('.comparison .diff-line.remove code').textContent"),
 		'new local value',
@@ -294,6 +320,11 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	await loaded;
 	await ready();
 	assert.equal(await run('document.documentElement.dataset.theme'), 'Light');
+	await click('Compare', '[aria-label="Compare .env"]');
+	await until("document.querySelector('.comparison .diff-line.add code')?.textContent==='shared-default'");
+	await checkDiffContrast();
+	await click('Close', '.comparison button');
+	await close();
 	assert.equal(await run("document.querySelector('#project-nav .side-label').textContent"), 'Pinned');
 	await click('Project library');
 	await setInput('.project-filter', 'pinned', 'change');

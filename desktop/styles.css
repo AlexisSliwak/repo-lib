@@ -1010,7 +1010,7 @@ main[tabindex='-1']:focus {
 	font: 12px/1.6 var(--mono);
 }
 .line-no {
-	color: var(--faint);
+	color: var(--muted);
 	text-align: right;
 	user-select: none;
 	font-size: 10px;
