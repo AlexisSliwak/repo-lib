@@ -4,6 +4,16 @@ on:
   schedule:
     - cron: '17,47 * * * *'
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force nightly now for unreleased main changes (skip the six-hour wait)'
+        type: boolean
+        required: false
+        default: false
+
+# Both the initial plan and the two publication checks need the same decision.
+env:
+  FORCE_NIGHTLY: ${{ github.event_name == 'workflow_dispatch' && inputs.force == true }}
 
 permissions:
   contents: read
@@ -35,6 +45,9 @@ jobs:
         run: |
           version=$(bash scripts/check-nightly.sh)
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$FORCE_NIGHTLY" == true ]]; then
+            echo "Manual request to skip the six-hour interval. All verification checks still apply." >> "$GITHUB_STEP_SUMMARY"
+          fi
           echo "${version:-No nightly due.}" >> "$GITHUB_STEP_SUMMARY"
 
   build:

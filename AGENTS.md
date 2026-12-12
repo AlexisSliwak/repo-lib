@@ -130,7 +130,9 @@ macOS builds use ad hoc signing without notarization. The manual
 for the same `main` commit. Review assets before publishing a stable version.
 The [nightly workflow](.github/workflows/nightly.yml) checks every 30 minutes
 and automatically publishes verified GitHub prereleases for changed `main`
-commits at most once per six hours. Keep checks and packaging read-only.
+commits at most once per six hours. Only an explicit forced manual run may
+skip that interval. Honor the pause switch, reject already published commits
+and repeat eligibility checks before publishing. Keep checks and packaging read-only.
 Require a current commit, the complete matrix and verified uploads before
 publishing a nightly. Preserve the stable Latest link and keep
 [the release notes](docs/nightly.md) current. Keep local audits, private payload

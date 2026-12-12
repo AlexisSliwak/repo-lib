@@ -505,9 +505,11 @@ and `tests/release.test.mjs`. Only the stable draft and nightly publish jobs
 need write access. Require the full matrix for the same commit, an unused tag,
 six native archives and one CLI with verified checksums. Exercise missing,
 extra, linked and corrupt entries in synthetic fixtures. Stable and npm releases
-stay manual. Nightly prereleases require changed main, a 30-minute schedule,
-at least six hours since the last published nightly and verified remote sizes
-and hashes. Check the pause variable, late main changes, draft retries and
+stay manual. Scheduled nightlies check every 30 minutes and wait at least six
+hours after any nightly publication. Only an explicit forced manual dispatch
+may bypass that interval. Check both planning and publication for an unreleased
+current main commit, verified remote sizes and hashes, and a respected pause
+variable. Exercise late main changes, duplicate dispatches, draft retries and
 preservation of the stable Latest link. Do not dispatch releases during an audit.
 
 The single temporary installation used by the help, list and skipped-file smoke checks must retain the root `packageManager` pin; otherwise Corepack can resolve or download an unrelated version outside the checkout. The failed-pack cleanup regression disables Corepack networking and asserts the packing-command error, so an earlier script failure cannot masquerade as successful cleanup coverage.

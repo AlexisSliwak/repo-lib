@@ -917,9 +917,20 @@ reports, private files and local configuration out of Git.
 [Nightly](https://github.com/AlexisSliwak/repo-lib/actions/workflows/nightly.yml)
 checks `main` at minutes 17 and 47 of every hour UTC. GitHub may delay a scheduled
 run. A new commit is eligible when it has no published build and at least six
-hours have passed since the last nightly publication. **Run workflow** uses the
-same checks. Set the repository Actions variable `PAUSE_NIGHTLY` to `true` to
-pause scheduled and manual nightly runs.
+hours have passed since the last nightly publication.
+
+To publish unreleased changes sooner, open **Actions → Nightly → Run workflow**
+on `main` and check **Force nightly now**. The equivalent GitHub CLI command is
+
+```sh
+gh workflow run nightly.yml --ref main -f force=true
+```
+
+The checkbox defaults to off. It skips only the six-hour wait for that run.
+The current commit must still be unreleased and pass the complete build and
+upload checks. The next six-hour interval starts at publication. Set the
+repository Actions variable `PAUSE_NIGHTLY` to `true` to pause all nightly runs,
+including forced runs.
 
 The workflow stamps `<version>-nightly-<UTC date and time>-g<short commit>`
 into disposable build checkouts and reuses the full CI matrix. Only the final

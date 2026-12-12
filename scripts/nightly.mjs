@@ -24,7 +24,7 @@ function timestamp(now) {
 }
 
 /** Only actual publications start the clock. Drafts and failed runs are retryable. */
-export function planNightly(releases, sha, base, now = new Date()) {
+export function planNightly(releases, sha, base, now = new Date(), {event, force} = {}) {
 	if (!Array.isArray(releases) || !commit.test(sha) || !stable.test(base) || !Number.isFinite(now.getTime()))
 		throw new Error('Expected GitHub releases, a full commit SHA, a stable base version and a valid date.');
 	let last = -Infinity;
@@ -40,7 +40,8 @@ export function planNightly(releases, sha, base, now = new Date()) {
 		if (!Number.isFinite(published)) throw new Error('Cannot determine when the last nightly was published.');
 		last = Math.max(last, published);
 	}
-	if (now.getTime() - last < cooldown)
+	const skipInterval = event === 'workflow_dispatch' && force === true;
+	if (!skipInterval && now.getTime() - last < cooldown)
 		return {reason: `Next nightly eligible at ${new Date(last + cooldown).toISOString()}.`};
 	// A single prerelease identifier also fits Electron's native Windows version parser.
 	return {version: `${base}-nightly-${timestamp(now)}-g${sha.slice(0, 10)}`};
@@ -94,7 +95,10 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
 	const {version} = JSON.parse(await readFile(manifest, 'utf8'));
 	switch (operation) {
 		case 'plan': {
-			const result = planNightly(JSON.parse(await readFile(argument, 'utf8')), sha, version);
+			const result = planNightly(JSON.parse(await readFile(argument, 'utf8')), sha, version, new Date(), {
+				event: process.env.GITHUB_EVENT_NAME,
+				force: process.env.FORCE_NIGHTLY === 'true',
+			});
 			if (result.version) console.log(result.version);
 			else console.error(result.reason);
 			break;

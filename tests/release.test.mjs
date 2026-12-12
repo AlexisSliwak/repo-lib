@@ -120,6 +120,37 @@ it('gates new nightlies on actual publication time and changed commits regardles
 	expect(() => planNightly([], 'main', version)).toThrow(/commit/);
 });
 
+it('skips only the nightly interval for an explicitly forced manual run', () => {
+	const recent = {...prior, published_at: now.toISOString()};
+	const manual = {event: 'workflow_dispatch', force: true};
+	const plan = (releases, request = manual) => planNightly(releases, sha, version, now, request);
+	expect(plan([recent])).toEqual({version: nightly});
+	// The publication recheck sees its own draft. A completed release must stop a retry.
+	const current = {...recent, target_commitish: sha, tag_name: 'v' + nightly};
+	expect(plan([recent, {...current, draft: true}])).toEqual({version: nightly});
+	expect(plan([recent, current]).reason).toMatch(/already/);
+	expect(plan([{...current, tag_name: 'v2.3.4', prerelease: false}]).reason).toMatch(/already/);
+	expect(() => plan([{...recent, published_at: null}])).toThrow(/published/);
+	expect(() => planNightly([], 'main', version, now, manual)).toThrow(/commit/);
+	expect(() => planNightly([], sha, nightly, now, manual)).toThrow(/version/);
+	for (const request of [
+		{event: 'workflow_dispatch'},
+		{...manual, force: false},
+		{...manual, force: 'false'},
+		{...manual, force: 'true'},
+		{event: 'schedule', force: true},
+		{event: 'push', force: true},
+		{force: true},
+	])
+		expect(plan([recent], request).reason).toMatch(/eligible/);
+	// A forced publication starts the normal interval again for scheduled builds.
+	const next = 'c'.repeat(40);
+	expect(planNightly([current], next, version, now).reason).toContain('2026-12-12T15:47:15.000Z');
+	expect(planNightly([current], next, version, new Date('2026-12-12T15:47:15Z')).version).toBe(
+		'2.3.4-nightly-202612121547-gcccccccccc',
+	);
+});
+
 it('stamps only a valid matching workspace version without modifying other metadata', async () => {
 	const box = await createSandbox();
 	try {
