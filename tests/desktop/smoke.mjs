@@ -63,6 +63,21 @@ async function smoke() {
 		await run("document.querySelector('.brand .channel')?.title ?? null"),
 		version.includes('-nightly-') ? version : null,
 	);
+	const [width, height] = win.getSize();
+	const originalViewport = await run('window.innerWidth');
+	win.setSize(840, 580);
+	await until('window.innerWidth <= 980');
+	await run('document.fonts.ready.then(()=>true)');
+	assert.equal(
+		await run(`[...document.querySelectorAll('.brand, .brand span')].every(element =>
+			element.scrollWidth <= element.clientWidth &&
+			(!element.matches('span') || element.offsetHeight <= ['lineHeight','paddingTop','paddingBottom'].reduce((total,key)=>total+parseFloat(getComputedStyle(element)[key]),1))
+		)`),
+		true,
+		'The app name and release channel must fit at the smallest window size.',
+	);
+	win.setSize(width, height);
+	await until(`Math.abs(window.innerWidth - ${originalViewport}) < 2`);
 	if (process.env.REPO_LIB_TEST_SCREENSHOT) {
 		win.show();
 		await run('document.fonts.ready.then(()=>true)');
