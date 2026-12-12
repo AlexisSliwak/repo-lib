@@ -5,12 +5,17 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      nightly_version:
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
@@ -36,6 +41,12 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           node-version: ${{ matrix.node }}
+
+      - name: Stamp the nightly version in this checkout only
+        if: inputs.nightly_version != ''
+        env:
+          NIGHTLY_VERSION: ${{ inputs.nightly_version }}
+        run: node scripts/nightly.mjs stamp "$GITHUB_SHA" "$NIGHTLY_VERSION"
 
       - name: Audit dependencies
         if: matrix.os == 'ubuntu-latest' && matrix.node == 24
@@ -84,6 +95,12 @@ jobs:
         with:
           node-version: 24
           architecture: ${{ matrix.arch }}
+
+      - name: Stamp the nightly version in this checkout only
+        if: inputs.nightly_version != ''
+        env:
+          NIGHTLY_VERSION: ${{ inputs.nightly_version }}
+        run: node scripts/nightly.mjs stamp "$GITHUB_SHA" "$NIGHTLY_VERSION"
 
       - name: Package and verify desktop files
         run: pnpm run desktop:package

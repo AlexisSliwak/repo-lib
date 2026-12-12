@@ -30,7 +30,8 @@ async function main(args: readonly string[]): Promise<number> {
 	}
 
 	const workflow = async (ui: WorkflowUi) => {
-		const {addWorkflow, initWorkflow, listWorkflow, pullWorkflow, pushWorkflow} = await import('./core/workflows.js');
+		const {addWorkflow, initWorkflow, listWorkflow, profileWorkflow, pullWorkflow, pushWorkflow} =
+			await import('./core/workflows.js');
 		switch (command.name) {
 			case 'init':
 				return initWorkflow(ui);
@@ -42,11 +43,13 @@ async function main(args: readonly string[]): Promise<number> {
 				return pullWorkflow(ui);
 			case 'list':
 				return listWorkflow(ui);
+			case 'profile':
+				return profileWorkflow(ui, command.request);
 		}
 	};
 
 	const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
-	if (command.name === 'list' || !interactive) {
+	if (command.name === 'list' || (command.name === 'profile' && command.request.action === 'list') || !interactive) {
 		const {runLineWorkflow} = await import('./ui/line-workflow.js');
 		return runLineWorkflow(workflow, interactive);
 	}

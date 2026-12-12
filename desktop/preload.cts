@@ -3,7 +3,7 @@ import type {DesktopApi} from './contracts.js';
 const {contextBridge, ipcRenderer} = require('electron') as typeof import('electron');
 const api: DesktopApi = {
 	workspace: () => ipcRenderer.invoke('repo:workspace'),
-	run: (command, project) => ipcRenderer.invoke('repo:run', command, project),
+	run: (command, project, request) => ipcRenderer.invoke('repo:run', command, project, request),
 	answer: (id, value) => ipcRenderer.invoke('repo:answer', id, value),
 	preview: (id, file) => ipcRenderer.invoke('repo:preview', id, file),
 	browse: id => ipcRenderer.invoke('repo:browse', id),

@@ -68,18 +68,50 @@ export function reviewPanel(
 	preferences: ReviewPreferences,
 ) {
 	const storing = plan.direction === 'store';
+	const fixed = Boolean(plan.profileChange);
+	const labelFor = (file: string) =>
+		visiblePath(plan.labels && Object.hasOwn(plan.labels, file) ? plan.labels[file]! : file);
+	const operation = plan.profileChange?.operation;
 	const roots = group(
 		'review-roots',
-		group('', node('span', '', storing ? 'From worktree' : 'From library'), node('code', '', plan.sourceRoot)),
-		group('', node('span', '', storing ? 'To library' : 'To worktree'), node('code', '', plan.destinationRoot)),
+		group(
+			'',
+			node('span', '', fixed ? 'Worktree' : storing ? 'From worktree' : 'From library'),
+			node('code', '', fixed && !storing ? plan.destinationRoot : plan.sourceRoot),
+		),
+		group(
+			'',
+			node('span', '', fixed ? 'Library' : storing ? 'To library' : 'To worktree'),
+			node('code', '', fixed && !storing ? plan.sourceRoot : plan.destinationRoot),
+		),
 	);
 	const groups = [
-		{action: 'create', paths: plan.create, title: storing ? 'New library copies' : 'New worktree files'},
-		{action: 'replace', paths: plan.replace, title: storing ? 'Overwrite in library' : 'Overwrite in worktree'},
-		{action: 'remove', paths: plan.removeFromLibrary, title: 'Remove from library · now tracked by Git'},
+		{
+			action: 'create',
+			paths: plan.create,
+			title: operation === 'share' ? 'New shared copy' : storing ? 'New library copies' : 'New worktree files',
+		},
+		{
+			action: 'replace',
+			paths: plan.replace,
+			title:
+				operation === 'reset'
+					? 'Remove override · use shared'
+					: operation === 'share'
+						? 'Replace shared copy'
+						: storing
+							? 'Overwrite in library'
+							: 'Overwrite in worktree',
+		},
+		{
+			action: 'remove',
+			paths: plan.removeFromLibrary,
+			title: fixed ? 'Remove profile copy' : 'Remove from library · now tracked by Git',
+		},
+		{action: 'remove', paths: plan.removeFromWorktree ?? [], title: 'Remove from worktree · saved in outgoing profile'},
 	] as const;
 	const all = groups.flatMap(group => group.paths);
-	const included = new Set<string>(preferences.selectAll ? all : []);
+	const included = new Set<string>(preferences.selectAll || fixed ? all : []);
 	const count = all.length;
 	const list = group('change-files');
 	const nav = group(
@@ -118,6 +150,9 @@ export function reviewPanel(
 	body.setAttribute('aria-label', 'File differences');
 	const detail = group('diff-detail', header, sides, body);
 	const panel = group('review-panel', roots, group('diff-workspace', nav, detail));
+	if (plan.profileChange)
+		panel.prepend(group('profile-review', icon('layers'), node('strong', '', plan.profileChange.explanation)));
+	if (plan.notice) panel.prepend(node('p', 'profile-review', plan.notice));
 	const buttons = new Map<Layout, HTMLButtonElement>();
 	let layout: Layout = preferences.layout;
 	let selected: {file: string; action: Action} | undefined;
@@ -138,17 +173,28 @@ export function reviewPanel(
 			body.replaceChildren(group('diff-empty', icon('layers'), node('p', '', 'Select a file to view its changes.')));
 			return;
 		}
-		title.textContent = visiblePath(selected.file);
+		title.textContent = labelFor(selected.file);
 		title.title = title.textContent;
 		stats.replaceChildren();
 		if (diff)
 			stats.append(node('span', 'plus-lines', '+' + diff.added), node('span', 'minus-lines', '−' + diff.removed));
 		sides.replaceChildren();
-		const destination = storing || selected.action === 'remove' ? 'Library' : 'Worktree';
+		const destination =
+			operation === 'reset' || (fixed && storing && selected.action === 'remove')
+				? 'Profile'
+				: operation === 'share'
+					? 'Shared'
+					: storing || (selected.action === 'remove' && !fixed)
+						? 'Library'
+						: 'Worktree';
 		if (preview && preview.kind !== 'unavailable') {
 			sides.append(
 				node('span', '', `${destination} before · ${size(preview.beforeBytes)}`),
-				node('span', '', `After sync · ${size(preview.afterBytes)}`),
+				node(
+					'span',
+					'',
+					`${operation === 'reset' && preview.afterBytes !== null ? 'Shared version' : fixed ? 'After change' : 'After sync'} · ${size(preview.afterBytes)}`,
+				),
 			);
 		}
 		if (diff?.hunks.length) body.replaceChildren(renderLines(diff, layout));
@@ -216,7 +262,7 @@ export function reviewPanel(
 		matchingChecked = 0;
 		bulkText.textContent = query ? 'Select matching files' : 'Select all files';
 		for (const {action, paths, title: heading} of groups) {
-			const filtered = query ? paths.filter(file => visiblePath(file).toLowerCase().includes(query)) : paths;
+			const filtered = query ? paths.filter(file => labelFor(file).toLowerCase().includes(query)) : paths;
 			if (!filtered.length) continue;
 			for (const file of filtered) {
 				matching.push(file);
@@ -234,7 +280,7 @@ export function reviewPanel(
 			const update = () => {
 				rows.replaceChildren();
 				for (const file of filtered.slice(page * pageSize, (page + 1) * pageSize)) {
-					const label = visiblePath(file);
+					const label = labelFor(file);
 					const row = button(label, () => void select(file, action, row), 'diff-file ' + action, 'file');
 					row.setAttribute('aria-label', statuses[action] + ' ' + label);
 					row.title = label;
@@ -251,7 +297,8 @@ export function reviewPanel(
 						updateSelection();
 					};
 					const item = node('li');
-					item.append(box, row);
+					if (fixed) item.append(row);
+					else item.append(box, row);
 					rows.append(item);
 				}
 				pager.replaceChildren();
@@ -292,6 +339,7 @@ export function reviewPanel(
 		nav.append(filter);
 	}
 	renderFiles('');
-	nav.append(bulkLabel, list);
+	if (!fixed) nav.append(bulkLabel);
+	nav.append(list);
 	return {panel, selectedFiles: () => [...included]};
 }

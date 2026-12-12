@@ -1,3 +1,4 @@
+import type {ProfileRequest, ProfileView} from '../src/core/profiles.js';
 import type {RepositoryInfo, ReviewContents, SelectOption, SyncReview, SyncSummary} from '../src/core/workflows.js';
 
 export const commands = [
@@ -14,6 +15,7 @@ export const commands = [
 	'discover',
 	'pull',
 	'list',
+	'profile',
 ] as const;
 export type Command = (typeof commands)[number];
 export interface Workspace {
@@ -37,13 +39,14 @@ export interface Outcome {
 	status: 'completed' | 'cancelled' | 'failed';
 	message?: string;
 	files?: string[];
+	profile?: ProfileView;
 	project?: string;
 	summary?: SyncSummary;
 	repository?: RepositoryInfo;
 }
 export interface DesktopApi {
 	workspace(): Promise<Workspace | null>;
-	run(command: Command, project?: string): Promise<Outcome>;
+	run(command: Command, project?: string, request?: ProfileRequest): Promise<Outcome>;
 	answer(id: number, value: Answer): Promise<boolean>;
 	preview(id: number, file: string): Promise<Preview>;
 	browse(id: number): Promise<string | null>;

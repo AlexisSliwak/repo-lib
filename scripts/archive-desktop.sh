@@ -8,7 +8,12 @@ if [[ "$(node -p 'process.platform + "-" + process.arch')" != "$platform-$arch" 
   exit 1
 fi
 version=$(node -p "require('./package.json').version")
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  node --input-type=module -e '
+    import {isNightly} from "./scripts/nightly.mjs";
+    if (!isNightly(process.argv[1], process.env.GITHUB_SHA)) throw new Error("Invalid nightly version");
+  ' "$version"
+fi
 prefix="delivery/repo-lib-$version"
 folder="Repo Lib-$platform-$arch"
 target="desktop-out/releases/$folder"

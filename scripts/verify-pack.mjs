@@ -45,7 +45,7 @@ try {
 	const installRoot = path.join(temporaryRoot, 'install');
 	const tarballPath = path.isAbsolute(report.filename) ? report.filename : path.join(temporaryRoot, report.filename);
 	// Corepack must keep the repository's pnpm version outside the checkout too.
-	const {packageManager, name} = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
+	const {packageManager, name, version} = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
 	const smokeManifest = `${JSON.stringify({private: true, packageManager})}\n`;
 
 	const worktreeRoot = path.join(installRoot, 'worktree');
@@ -109,6 +109,28 @@ try {
 	if (!skipped.stdout.includes('tracked.txt (tracked)')) {
 		throw new Error('Packaged CLI did not explain the skipped tracked file.');
 	}
+	const cli = (...args) =>
+		run(pnpmCommand(), ['exec', 'repo-lib', ...args], projectRoot, {
+			...smokeEnv,
+			REPO_LIB_CONFIG: configPath,
+		}).stdout.trim();
+	if (cli('--version') !== version) throw new Error('Packaged CLI version does not match this build.');
+	const profile = {
+		id: '1c03d580-f197-40f4-abd0-2ed7f1479522',
+		name: 'Staging',
+		project: 'project',
+		active: true,
+		archived: false,
+	};
+	const folder = path.join(libraryRoot, '.repo-lib-profiles', profile.id, profile.project);
+	await mkdir(folder, {recursive: true});
+	await writeFile(path.join(folder, 'staging-only'), 'PACKAGED_PROFILE=1\n');
+	const config = JSON.parse(await readFile(configPath, 'utf8'));
+	await writeFile(configPath, JSON.stringify({...config, schemaVersion: 2, profiles: [profile]}));
+	if (!cli('profile', 'list').includes('* Staging')) throw new Error('Packaged CLI lost the selected profile.');
+	const active = cli('list');
+	if (!active.includes('• .env') || !active.includes('• staging-only') || active.includes('PACKAGED_PROFILE'))
+		throw new Error('Packaged CLI did not list the expected shared and private file names.');
 	// Deliver exactly the archive installed above. Never replace a previous build.
 	if (destination) await copyFile(tarballPath, destination, constants.COPYFILE_EXCL);
 	process.stdout.write(`Verified ${report.filename} (${report.files.length} files).\n`);

@@ -57,6 +57,12 @@ async function smoke() {
 		"document.querySelector('main h1')?.textContent === 'Project library' && !!document.querySelector('.setup-panel')",
 	);
 	assert.equal(await run('typeof window.require'), 'undefined');
+	const {version} = JSON.parse(await readFile(path.join(process.env.REPO_LIB_TEST_APP, 'package.json'), 'utf8'));
+	assert.equal(await run("document.querySelector('meta[name=repo-lib-version]').content"), version);
+	assert.equal(
+		await run("document.querySelector('.brand .channel')?.title ?? null"),
+		version.includes('-nightly-') ? version : null,
+	);
 	if (process.env.REPO_LIB_TEST_SCREENSHOT) {
 		win.show();
 		await run('document.fonts.ready.then(()=>true)');
@@ -119,16 +125,25 @@ async function smoke() {
 	const trackedCopy = path.join(library, 'field-notes', '.gitignore');
 	await writeFile(trackedCopy, 'previously private');
 	await click('Discover new');
-	await until("document.querySelectorAll('.review-group').length === 3");
+	await until("document.querySelector('.review-paths li')?.textContent === 'draft.md'");
 	assert.equal(await run('document.activeElement?.textContent'), 'Cancel');
 	assert.deepEqual(await run("Array.from(document.querySelectorAll('.review-paths li'), el => el.textContent)"), [
 		newFile,
+	]);
+	await click('Apply 1 change', 'dialog button');
+	await click('Done', 'dialog button');
+	assert.equal(await readFile(stored, 'utf8'), storedSettings);
+	assert.equal(await readFile(trackedCopy, 'utf8'), 'previously private');
+	assert.equal(await readFile(path.join(library, 'field-notes', newFile), 'utf8'), 'new fixture');
+	await click('Refresh stored');
+	await until("document.querySelectorAll('.review-group').length === 2");
+	assert.deepEqual(await run("Array.from(document.querySelectorAll('.review-paths li'), el => el.textContent)"), [
 		'notes.env',
 		'.gitignore',
 	]);
 	assert.equal(await readFile(trackedCopy, 'utf8'), 'previously private');
 	await run('document.querySelector(\'input[aria-label="Include .gitignore"]\').click()');
-	assert.equal(await run("document.querySelector('.selection-count').textContent"), '2 of 3 selected');
+	assert.equal(await run("document.querySelector('.selection-count').textContent"), '1 of 2 selected');
 	assert.equal(await run("document.querySelector('.review-bulk input').indeterminate"), true);
 	await click('.gitignore', '.diff-file');
 	await until("document.querySelector('.diff-line.remove code')?.textContent.includes('previously private')");
@@ -145,7 +160,7 @@ async function smoke() {
 	}
 	await click('Unified', '.diff-layout button');
 	await until("document.querySelectorAll('.diff-code.unified .diff-line').length === 5");
-	await click('Apply 2 changes', 'dialog button');
+	await click('Apply 1 change', 'dialog button');
 	await until("document.querySelector('.summary-counts')?.innerText.includes('1 left out')");
 	await click('Done', 'dialog button');
 	assert.equal(await readFile(stored, 'utf8'), refreshedSettings);
@@ -159,10 +174,11 @@ async function smoke() {
 	await click('Done', 'dialog button');
 	await expectMissing(trackedCopy);
 	await click('Refresh stored');
-	await until("document.querySelector('#operation-state')?.textContent === 'No private-file changes'");
-	await click('Done', 'dialog button');
+	await until(
+		"document.querySelector('.profile-feedback strong')?.textContent === 'No private-file changes' && !document.querySelector('dialog[open]')",
+	);
 	await click('Session activity');
-	await until("document.querySelectorAll('.activity-item').length===8");
+	await until("document.querySelectorAll('.activity-item').length===9");
 	assert.equal(await run("document.querySelector('main').innerText.includes('EXPORT_FORMAT=markdown')"), false);
 	assert.ok(await run("document.querySelector('.activity-item .pill.cancelled') !== null"));
 	const newProject = path.join(worktree, 'second-project');
@@ -329,8 +345,120 @@ async function smoke() {
 		await run('document.fonts.ready.then(()=>true)');
 		await writeFile(process.env.REPO_LIB_TEST_REMOTES_SCREENSHOT, (await win.webContents.capturePage()).toPNG());
 	}
+	await click('Project files');
+	await until(
+		"document.querySelector('main h1')?.textContent==='remote-project' && !!document.querySelector('.sync-tools')",
+	);
+	await click('Restore');
+	await until(
+		"document.querySelector('.profile-feedback')?.innerText.includes('already up to date') && !document.querySelector('dialog[open]')",
+	);
+	assert.equal(
+		fixtureGit(path.join(worktree, 'remote-project'), 'rev-parse', 'HEAD'),
+		fixtureGit(fixture, 'rev-parse', 'HEAD'),
+	);
+
+	await writeFile(path.join(fixture, 'team.md'), 'tracked change');
+	fixtureGit(fixture, 'add', 'team.md');
+	fixtureGit(
+		fixture,
+		'-c',
+		'user.name=Fixture',
+		'-c',
+		'user.email=test@example.invalid',
+		'commit',
+		'-qm',
+		'remote change',
+	);
+	fixtureGit(fixture, 'push', '-q', backup, 'main');
+	const remoteProject = path.join(worktree, 'remote-project');
+	await click('Restore');
+	await until("document.querySelector('.prompt-title')?.innerText.includes('1 incoming commit')");
+	assert.equal(await run("document.querySelector('.prompt-title').innerText.includes('team.md')"), true);
+	await click('No', 'dialog button');
+	await click('Done', 'dialog button');
+	await expectMissing(path.join(remoteProject, 'team.md'));
+	await click('Restore');
+	await click('Update tracked source', 'dialog button');
+	await until(
+		"document.querySelector('.profile-feedback')?.innerText.includes('Updated main') && !document.querySelector('dialog[open]')",
+	);
+	assert.equal(await readFile(path.join(remoteProject, 'team.md'), 'utf8'), 'tracked change');
+	assert.equal(fixtureGit(remoteProject, 'rev-parse', 'HEAD'), fixtureGit(fixture, 'rev-parse', 'HEAD'));
+	await click('Restore');
+	await until(
+		"document.querySelector('.profile-feedback')?.innerText.includes('already up to date') && !document.querySelector('dialog[open]')",
+	);
+
+	await click('field-notes', '#project-nav button');
+	await click('New profile');
+	await input('Staging');
+	await click('Create profile', 'dialog button');
+	await until(
+		"document.querySelector('.profile-select')?.value==='Staging' && !document.querySelector('dialog[open]')",
+	);
+	await writeFile(filename, 'STAGE=staging\n');
+	await run('document.querySelector(\'button[aria-label="Customize notes.env"]\').click()');
+	await until("document.querySelector('.profile-review')?.innerText.includes('Staging')");
+	await click('Save profile copy', 'dialog button');
+	await until(
+		"document.querySelector('.file-row .personal')?.textContent==='Staging' && !document.querySelector('dialog[open]')",
+	);
+	assert.equal(await readFile(stored, 'utf8'), refreshedSettings);
+	assert.equal(await run("document.querySelector('.file-row .scope:not(.personal)')?.textContent"), 'Shared');
+	assert.equal(
+		await run("document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth"),
+		true,
+	);
+	if (process.env.REPO_LIB_TEST_PROFILES_SCREENSHOT) {
+		await run('document.fonts.ready.then(()=>true)');
+		await writeFile(process.env.REPO_LIB_TEST_PROFILES_SCREENSHOT, (await win.webContents.capturePage()).toPNG());
+	}
+	const chooseProfile = async name => {
+		await run(
+			`{const select=document.querySelector('.profile-select'); select.value=${JSON.stringify(name)};select.dispatchEvent(new Event('change'));}`,
+		);
+		await until("!!document.querySelector('.profile-review')");
+	};
+	await chooseProfile('Shared');
+	await click('notes.env', '.diff-file');
+	await until("document.querySelector('.diff-code')?.innerText.includes('STAGE=staging')");
+	assert.equal(await run("document.querySelectorAll('.review-paths input').length"), 0);
+	await click('Cancel', 'dialog button');
+	await click('Done', 'dialog button');
+	assert.equal(await readFile(filename, 'utf8'), 'STAGE=staging\n');
+	await until(
+		"document.querySelector('.profile-select')?.value==='Staging' && !document.querySelector('dialog[open]')",
+	);
+	await chooseProfile('Shared');
+	await click('Switch to Shared', 'dialog button');
+	await until("document.querySelector('.profile-select')?.value==='Shared' && !document.querySelector('dialog[open]')");
+	assert.equal(await readFile(filename, 'utf8'), refreshedSettings);
+	await chooseProfile('Staging');
+	await click('Switch to Staging', 'dialog button');
+	await until(
+		"document.querySelector('.profile-select')?.value==='Staging' && !document.querySelector('dialog[open]')",
+	);
+	assert.equal(await readFile(filename, 'utf8'), 'STAGE=staging\n');
+	await click('Replace shared');
+	await until("document.querySelector('.profile-review')?.innerText.includes('every profile')");
+	await click('notes.env', '.diff-file');
+	await until("document.querySelector('.diff-code')?.innerText.includes('STAGE=staging')");
+	assert.equal(await run("document.querySelector('.diff-sides').innerText.includes('Shared before')"), true);
+	await click('Cancel', 'dialog button');
+	await click('Done', 'dialog button');
+	assert.equal(await readFile(stored, 'utf8'), refreshedSettings);
+	await click('Manage');
+	await click('Rename');
+	await input('Preview');
+	await click('Rename profile', 'dialog button');
+	await until(
+		"document.querySelector('.profile-select')?.value==='Preview' && !document.querySelector('dialog[open]')",
+	);
+	await click('Session activity');
+	assert.equal(await run("document.querySelector('main').innerText.includes('STAGE=staging')"), false);
 	console.log(
-		'Electron window verified: clone, multiple remotes, upstream switching, saved review defaults, registration, nested isolation, unified and split diffs, partial approval, filtered and paginated selections, cancellation, restore, no-op, history, search and sort.',
+		'Electron window verified: profiles, shared and private files, protected switching, current branch, reviewed fast-forward, clone, multiple remotes, upstream switching, saved review defaults, registration, nested isolation, unified and split diffs, partial approval, filtered and paginated selections, cancellation, restore, no-op, history, search and sort.',
 	);
 	app.exit(0);
 }

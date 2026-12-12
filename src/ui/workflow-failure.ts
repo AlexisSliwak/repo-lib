@@ -1,10 +1,11 @@
+import {ProfileRecoveryError} from '../core/profile-files.js';
 import {AtomicCleanupError} from '../core/atomic-file.js';
 import {errorMessage, exitCodeForError} from '../core/errors.js';
 
 function hasCleanupFailure(error: unknown): boolean {
 	const visited = new Set<Error>();
 	while (error instanceof Error && !visited.has(error)) {
-		if (error instanceof AtomicCleanupError) return true;
+		if (error instanceof AtomicCleanupError || error instanceof ProfileRecoveryError) return true;
 		visited.add(error);
 		error = error.cause;
 	}

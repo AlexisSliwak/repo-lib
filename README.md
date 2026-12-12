@@ -6,7 +6,7 @@ Keep local files such as `.env` alongside your Git projects, even after a fresh
 clone. Repo Lib stores the untracked files you select in a separate **library**
 and restores them to the matching project in your **worktree**.
 
-[Download](https://github.com/AlexisSliwak/repo-lib/releases/latest) · [Desktop](#desktop-app) · [CLI quick start](#quick-start) · [Development](#development) · [Builds](#continuous-integration-and-builds)
+[Stable](https://github.com/AlexisSliwak/repo-lib/releases/latest) · [Nightlies](https://github.com/AlexisSliwak/repo-lib/releases) · [Desktop](#desktop-app) · [Profiles](#environment-profiles) · [CLI quick start](#quick-start) · [Development](#development) · [Builds](#continuous-integration-and-builds)
 
 > [!WARNING]
 > The library is plain, unencrypted storage and may contain passwords, API keys,
@@ -20,8 +20,13 @@ Node.js **22.12 or newer**.
 
 ## Desktop app
 
-Open the [latest GitHub release](https://github.com/AlexisSliwak/repo-lib/releases/latest)
-and choose a portable desktop archive under **Assets**. Choose `x64` for Intel
+Open the [latest stable release](https://github.com/AlexisSliwak/repo-lib/releases/latest)
+or choose a **Nightly** prerelease from [all releases](https://github.com/AlexisSliwak/repo-lib/releases).
+Profiles, change-aware Restore and the new discovery behavior require the nightly
+or a build from current source. The **Nightly** badge identifies prereleases.
+**Workspace details** shows the full version.
+
+Choose a portable desktop archive under **Assets**. Choose `x64` for Intel
 or AMD processors and `arm64` for Apple silicon or other 64-bit Arm processors.
 
 | System | Filename ending | After extraction |
@@ -35,7 +40,7 @@ release's `SHA256SUMS`. Use `sha256sum` on Linux or in Git Bash, or `shasum -a 2
 on macOS, followed by the downloaded filename. The `cli.tgz` asset is for
 the command line. GitHub's source archives require a build.
 
-Windows builds are unsigned. The Mac app has an ad hoc signature and lacks
+Windows builds are unsigned. The Mac app requires macOS 13 or later, has an ad hoc signature and lacks
 Apple notarization. Your system may warn or block launch. You can also
 [build from source](#development). See [Linux sandbox guidance](#continuous-integration-and-builds)
 if the app reports a sandbox error.
@@ -52,11 +57,13 @@ existing Git projects, and enter or browse to the library and worktree directori
   Press `/` or `Ctrl/Cmd+F` to focus project or filename search.
 - Under **Store in library**, **Add files** and **Add folder** include explicitly
   selected ignored files. **Refresh stored** updates known copies.
-  **Discover new** also finds untracked, non-ignored files.
+  **Discover new** suggests only untracked, non-ignored files missing from the
+  current profile and Shared. It leaves existing copies and cleanup for **Refresh
+  stored**. Files staged for addition are already tracked.
   **Restore** copies stored files back to the worktree.
-- Before changing private files, the desktop shows both directories and groups
-  the affected filenames under **Create**, **Replace**, and **Remove**. Removal
-  applies only to the library copy of a file Git now tracks. Select a filename
+- For ordinary sync operations, the desktop shows both directories and groups
+  the affected filenames by action. Removals in sync reviews affect only library
+  copies of files Git now tracks. Select a filename
   to see its line changes in **Unified** or **Split** view. The comparison runs
   from the current destination to the proposed result. File contents stay
   hidden until selected. Use **Hide file contents** to close the preview.
@@ -70,9 +77,12 @@ existing Git projects, and enter or browse to the library and worktree directori
   Identical files need no action. Cancellation at
   this review preserves every private file. If a reviewed file changes while the
   window is open, start a new review.
-- Remote restores show the local branch, upstream and fetch URL for approval before updating tracked source with Git.
-  The private-file review uses the resulting checkout. A completed Git update
-  stays in place if you cancel the private-file review.
+- **Restore** checks the live upstream. A current or locally ahead branch needs
+  no Git approval. Only an incoming fast-forward shows the branch, upstream,
+  fetch URL, commit range and changed paths for approval. Divergence or a failed
+  preflight stops the restore. A completed Git update stays in place if you
+  cancel the private-file review.
+- When a check needs no action, the project shows the result inline.
 - **Session activity** keeps the last 30 operation results in memory for this
   window. **Workspace details** shows both roots and saves desktop review defaults.
   Choose a unified or side-by-side diff, and whether to start with all files
@@ -80,6 +90,60 @@ existing Git projects, and enter or browse to the library and worktree directori
 - Cancelling or closing the window during work asks the current operation to
   stop and waits for cleanup. Once application of an approved plan starts,
   completed removals and copies remain. Expand a result count to see its paths.
+
+### Environment profiles
+
+Use profiles when two environments need different bytes at the same path, such
+as `.env` for Development and Staging. Profiles belong to one project. The CLI
+and desktop use the same active selection. Switching affects private files in
+the current checkout and leaves the Git branch alone.
+
+> [!IMPORTANT]
+> Back up the configuration **and** library together before creating a profile.
+> Confirming the first profile upgrades the whole workspace to configuration
+> version 2. Repo Lib 0.2.0 and older clients cannot open it. To try a nightly in
+> isolation, close the desktop app and choose a separate `REPO_LIB_CONFIG`,
+> library and worktree. Profiles are plaintext and provide no access control.
+
+1. Open the project and choose **New profile**. The first profile becomes active.
+   Existing copies stay **Shared**. For example, all environments can use the
+   same `.vscode/settings.json`.
+2. Choose **Customize** beside a shared `.env`. Review the new profile copy.
+   It uses the worktree version if present and the saved shared version otherwise.
+   Files added for the first time while a named profile is active belong to that
+   profile. To add an ignored `.env`, choose **Add files**.
+3. Create another profile to start from shared files, or choose **Manage** and
+   **Duplicate** to copy the active profile's saved overrides. Creating another
+   profile while one is active leaves the current environment in place.
+4. Select the destination under **Active profile**. Review the replacements,
+   creations and removals as a single change. Switches touch only the paths
+   specific to either environment. A file unique to the outgoing profile stays
+   saved there when it leaves the worktree. Switching back brings it back.
+   If no files need to change, the selection takes effect immediately.
+
+**Refresh stored** updates each file in the scope shown beside it. Updating a
+shared copy affects every profile that inherits it. Customize it first to keep
+a local change specific to one environment. Select **Shared** to work directly
+on the common files.
+
+| Profile action | Effect after approval |
+| --- | --- |
+| **Make shared** or **Replace shared** | Promotes the saved profile copy to Shared and removes its redundant override. Other overrides remain independent. |
+| **Use shared** | Permanently discards the override and puts the shared version in the worktree if needed. |
+| **Archive** in **Manage** | Hides an inactive profile from the selector and preserves its files. **Unarchive** restores the choice. |
+
+If switching would discard unsaved work, the app lists the affected paths and
+stops. Save the changes in the correct scope or move them aside. A switch
+rechecks the reviewed files and index, changes the active selection last, and
+tries to undo its own writes on failure. It leaves newer edits alone and reports
+any paths that need inspection. A crash or power failure can interrupt recovery.
+
+The ordinary mirrored project directory holds shared files. Overrides live under
+`.repo-lib-profiles/<id>/<project>/` inside the library. The configuration maps
+IDs to names, so renaming a profile moves no files. Keep this hidden directory
+in private backups and avoid editing the storage layout by hand. A newly tracked
+file is eligible for library cleanup in **every** profile, including archived ones.
+Review each named copy independently. Skipping one leaves it for a later sync.
 
 ### Working with remotes
 
@@ -102,7 +166,7 @@ detached checkout, missing upstream, or stale source association before a restor
    Git configuration shared with other Git tools. If one remote name has
    multiple fetch URLs, give a secondary URL its own name to track it. For a
    custom fetch refspec, configure the upstream with Git. A later **Restore**
-   separately confirms and performs the fast-forward before reviewing private files.
+   asks for approval only if a fast-forward would advance the branch.
 
 Cloning requires a new top-level folder name in the configured worktree and
 an unused matching library path. If registration fails after Git finishes,
@@ -130,8 +194,8 @@ the checkout is preserved. Inspect it and use **Add project** to register it.
   directory, must not select another project's index or library payload.
   If the two roots disagree about case identity, correct the registered spelling
   or directory names before retrying; repo-lib does not merge different mirrors.
-- Project paths cannot contain reserved `.git` or `remote-repo.txt` segments.
-  Project commands stop if the configured library root contains a `.git` entry
+- Project paths cannot contain reserved `.git`, `.repo-lib-profiles` or `remote-repo.txt` segments.
+  Project commands stop if the library is inside a checkout, contains a `.git` entry
   or a mapped library project sits at or beneath a nested Git repository.
 - POSIX project directory names containing literal backslashes are rejected:
   portable project paths must map back to the exact Git root. This check also
@@ -170,7 +234,12 @@ configuration still matches the settings it loaded, and checks again after
 staging the update. Changed, removed, or unreadable configuration stops the
 command before payload synchronization; newer contents are preserved. Retry
 after other writers have stopped. A remote marker already created remains.
-These checks do not lock the configuration against concurrent writers.
+The desktop and CLI share a short write lock beside the configuration during
+registration, Git fast-forwards, sync writes and profile updates. An interrupted operation can
+leave an empty `.sync-lock` directory. Close other instances, inspect the
+worktree, active profile and saved copies, then remove only that empty
+directory if no writer is running. Git clients and external editors do not use
+this lock.
 
 First-use registration creates a missing remote marker exclusively. If a marker
 appears while you select a remote, the command stops and preserves it, including
@@ -178,7 +247,16 @@ an unfinished marker. Inspect that association before retrying.
 
 ## Quick start
 
-Run the published CLI without installing it globally:
+For the nightly CLI, download the matching `-cli.tgz` asset, verify its
+checksum and install that file. Substitute the actual path below.
+
+```sh
+pnpm add --global ./repo-lib-VERSION-cli.tgz
+repo-lib --version
+```
+
+For the published npm CLI, run the following command. Its features may lag
+behind GitHub releases.
 
 ```sh
 npx @alexissliwak/repo-lib init
@@ -237,7 +315,8 @@ npx @alexissliwak/repo-lib init
 ```
 
 Initialization shows the plaintext-storage warning before configuration is
-saved. It does not copy untracked files from an existing worktree.
+saved. It imports no files and refuses to replace an existing configuration.
+Choose a different `REPO_LIB_CONFIG` path for a separate workspace.
 
 An existing empty library directory is retained, including its ownership and
 access permissions. Registration choices are collected before creating entries;
@@ -283,6 +362,31 @@ selecting them together; ordinary aliases of the same file remain supported.
 Completed traversal lookup follows path ancestors, avoiding pairwise comparisons
 when many separate directories are selected.
 
+### `repo-lib profile`
+
+Use the CLI tarball from the same [nightly](https://github.com/AlexisSliwak/repo-lib/releases)
+as the desktop app, or [build from source](#development). Run these commands
+inside a registered project with a shared `.env`. File arguments use the exact
+project-relative path printed by `repo-lib list`, even from a subdirectory.
+
+```sh
+repo-lib profile list
+repo-lib profile create Development
+repo-lib profile customize .env
+repo-lib profile duplicate Staging
+repo-lib profile switch Staging
+repo-lib profile rename Development Local
+repo-lib profile archive Local
+repo-lib profile unarchive Local
+repo-lib profile switch Shared
+```
+
+An asterisk marks the active profile. `repo-lib profile share .env` promotes
+the active override to Shared. `repo-lib profile reset .env` discards the
+override and uses the shared version. Review the stated effects before
+confirming either command. See [Environment profiles](#environment-profiles)
+for recovery and compatibility details.
+
 ### `repo-lib push [--all]`
 
 Updates the library from the current worktree:
@@ -295,7 +399,9 @@ npx @alexissliwak/repo-lib push
 npx @alexissliwak/repo-lib push --all
 ```
 
-Before copying, both forms remove library payload that has become tracked and
+With profiles configured for this project, the CLI asks before pruning tracked
+copies across all profiles. Desktop file reviews allow individual selections.
+Before copying, both forms remove approved library payload that has become tracked and
 prune empty parent directories. `push` reads index membership after remote
 selection and local-only approval, acquiring indexed child-project boundaries
 after these choices too. Only exact indexed file names are removed:
@@ -373,16 +479,24 @@ another remote name or a chained `insteadOf` rewrite, pull stops before fetching
 Use an unambiguous URL (an absolute path for a local repository) and correct
 chained rewrite rules before retrying. Ordinary URL rewrites remain supported.
 
-It fetches the configured upstream source ref and merges it with fast-forward-only
+The desktop first checks the live upstream ref and skips fetching when its
+commit already matches HEAD. The CLI fetches directly. When the upstream is
+behind, local commits stay in place. For an incoming update, Repo Lib pins the
+fetched commit and merges it with fast-forward-only
 and ignored-file overwrite protection, including when a custom fetch mapping
 renames the remote-tracking branch. If incoming tracked source would overwrite
 an ignored local file or directory, the update fails and both worktree and library
 payload are preserved. Move the conflicting local payload to a safe location
 outside the project before retrying. A rejected collision leaves the current
 branch unchanged, though fetched objects and references may remain.
-If Git cannot fast-forward, no library payload is overlaid. After a successful Git update, files that have become
-tracked are removed from the library, then the remaining library files are
-copied to the worktree.
+If Git cannot fast-forward, no library payload is overlaid. After Git succeeds,
+Repo Lib rechecks the index, prunes approved tracked copies, and restores the
+selected untracked files for the current environment.
+
+Before asking to fast-forward, the desktop checks incoming additions for
+untracked files in the way, including ignored files and files inside directories
+that Git would replace. Move the listed file aside, then retry Restore. The
+desktop checks again after approval.
 
 Before fast-forwarding, repo-lib checks the fetched commit for paths that
 would change a nested checkout or cover a registered child directory. A
@@ -483,10 +597,11 @@ UI or project workflows.
   remote and branch names are preserved.
   Configured Git fetch URLs are validated before remote selection; embedded line
   breaks cannot become separate remote choices or silently change the saved URL.
-- New library roots use owner-only permissions on POSIX. Initialization retains
+- New library roots and new private file copies use owner-only permissions on
+  POSIX. Replacements cannot widen the destination mode. Initialization retains
   the permissions of an existing empty library directory. Windows access is
   governed by filesystem ACLs.
-- Exact tracked payload files are removed from the library on `push` and `pull`.
+- Exact tracked payload files are eligible for cleanup on `push` and `pull`.
   Conflicting library directories are preserved and block synchronization.
 - `remote-repo.txt` is metadata only and is never copied into a worktree.
 - New ignored files are copied only when selected with `add`, either directly
@@ -589,7 +704,8 @@ creation failures fail the tests instead of silently bypassing safety assertions
 project, config and user profile. It requires a graphical session, or a virtual
 display on Linux (`xvfb-run -a pnpm run desktop:test`). Native file pickers are supplied with fixture paths during
 this check. It exercises clone and remote switching against local bare repositories,
-review preferences across reload, and partial approval of private-file changes.
+review preferences across reload, partial approval of private-file changes,
+current and incoming Git revisions, and profile switching with shared files.
 
 Package verification installs the tarball once in a temporary project with the
 same pnpm pin, then exercises help, listing and skipped-file output there.
@@ -650,6 +766,8 @@ reports, private files and local configuration out of Git.
 - `src/cli.tsx` dispatches commands. `src/ui/` owns interactive rendering,
   prompts, and line output for listings and redirected commands.
 - `src/core/workflows.ts` owns command decisions through `WorkflowUi`.
+- `src/core/profiles.ts` resolves shared and profile-specific files.
+  `src/core/profile-files.ts` checks snapshots and recovers interrupted switches.
 - `src/core/git.ts` owns Git subprocesses and parsing, including tracked and
   non-ignored untracked file discovery.
 - `src/core/concurrency.ts` bounds asynchronous discovery work, preserves result
@@ -676,7 +794,25 @@ reports, private files and local configuration out of Git.
 
 ## Publishing
 
-### GitHub releases
+### Nightly prereleases
+
+[Nightly](https://github.com/AlexisSliwak/repo-lib/actions/workflows/nightly.yml)
+checks `main` at minutes 17 and 47 of every hour UTC. GitHub may delay a scheduled
+run. A new commit is eligible when it has no published build and at least six
+hours have passed since the last nightly publication. **Run workflow** uses the
+same checks. Set the repository Actions variable `PAUSE_NIGHTLY` to `true` to
+pause scheduled and manual nightly runs.
+
+The workflow stamps `<version>-nightly-<UTC date and time>-g<short commit>`
+into disposable build checkouts and reuses the full CI matrix. Only the final
+publication job can write releases. It checks the current `main` revision,
+verifies the six native builds and CLI, uploads a draft, and compares all eight
+file sizes and SHA-256 digests with GitHub before publishing a prerelease.
+The stable **Latest** link and npm stay unchanged. If publication stops after an
+upload, inspect the draft and run logs before retrying. Keep
+[the nightly notes](docs/nightly.md) current for the next set of downloads.
+
+### Stable GitHub releases
 
 1. Set an unused stable version in `package.json` and let [CI](https://github.com/AlexisSliwak/repo-lib/actions/workflows/ci.yml)
    finish on `main`. Copy the numeric run ID from the end of the run URL.

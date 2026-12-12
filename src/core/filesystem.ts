@@ -1,4 +1,16 @@
-import {copyFile, lstat, mkdir, open, type FileHandle, readdir, realpath, rmdir, rm, stat} from 'node:fs/promises';
+import {
+	chmod,
+	copyFile,
+	lstat,
+	mkdir,
+	open,
+	type FileHandle,
+	readdir,
+	realpath,
+	rmdir,
+	rm,
+	stat,
+} from 'node:fs/promises';
 import path from 'node:path';
 import {constants, type BigIntStats} from 'node:fs';
 import {setImmediate as yieldToEventLoop} from 'node:timers/promises';
@@ -41,7 +53,7 @@ export interface CopyFileState {
 	readonly destination: FileState | null;
 }
 
-async function fileState(target: string, role: 'source' | 'destination'): Promise<FileState | null> {
+export async function fileState(target: string, role: 'source' | 'destination'): Promise<FileState | null> {
 	try {
 		const value = await lstat(target, {bigint: true});
 		if (!value.isFile()) {
@@ -65,7 +77,7 @@ export async function captureCopyState(source: string, destination: string): Pro
 	return {source: sourceState, destination: destinationState};
 }
 
-function sameFileState(previous: FileState | null, current: FileState | null): boolean {
+export function sameFileState(previous: FileState | null, current: FileState | null): boolean {
 	return previous === null || current === null
 		? previous === current
 		: (['dev', 'ino', 'mode', 'size', 'mtimeNs', 'ctimeNs'] as const).every(key => previous[key] === current[key]);
@@ -163,12 +175,24 @@ export async function hasGitProjectBoundary(directory: string): Promise<boolean>
 	);
 }
 
-export async function assertOutsideGitAdministration(root: string): Promise<void> {
+export async function assertOutsideGitAdministration(root: string, library = false): Promise<void> {
 	let cursor = path.parse(root).root;
 	for (const component of path.relative(cursor, root).split(path.sep).filter(Boolean)) {
 		cursor = path.join(cursor, component);
 		const type = await getPathType(cursor);
 		if (type === 'link') throw new RepoLibError(`Symbolic links and junctions are not followed: "${cursor}".`);
+		if (
+			library &&
+			cursor !== root &&
+			type === 'directory' &&
+			(await getPathType(path.join(cursor, '.git'))) !== 'missing'
+		) {
+			if (isGitMetadataName(path.relative(cursor, root).split(path.sep)[0]!))
+				throw new RepoLibError('The library is inside Git administration. Choose another directory.');
+			throw new RepoLibError(
+				'The library is inside a Git checkout. Move it outside every Git checkout before continuing.',
+			);
+		}
 		if (isGitMetadataName(component) || (type === 'directory' && (await isGitAdministrativeDirectory(cursor)))) {
 			throw new RepoLibError(
 				`The directory "${root}" is inside Git administration at "${cursor}". Choose another directory.`,
@@ -542,13 +566,18 @@ export async function copyFileAtomic(
 	const expected = expectedState ?? (await captureCopyState(source, destination));
 	await assertCopyState(source, destination, expected);
 
-	await mkdir(path.dirname(destination), {recursive: true});
+	await mkdir(path.dirname(destination), {recursive: true, mode: 0o700});
 	await assertSafePath(destinationRoot, path.dirname(destination), {
 		allowRoot: true,
 		allowMissing: false,
 	});
 	await replaceFileAtomic(destination, async temporary => {
-		await copyFile(source, temporary);
+		await copyFile(source, temporary, constants.COPYFILE_EXCL);
+		if (process.platform !== 'win32') {
+			// New private copies are owner-only. Replacement cannot widen the previous file's access.
+			const allowed = expected.destination ? Number(expected.destination.mode) & 0o777 : 0o700;
+			await chmod(temporary, Number(expected.source.mode) & allowed);
+		}
 		// Staging can take time. Never publish a copy if either side changed meanwhile.
 		await checkBoundaries();
 		await assertCopyState(source, destination, expected);

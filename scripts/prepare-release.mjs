@@ -4,6 +4,7 @@ import {link, mkdir, readdir, readFile, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {isDeepStrictEqual} from 'node:util';
+import {isNightly} from './nightly.mjs';
 
 const platforms = [
 	['linux', 'linux', 'tar.gz'],
@@ -21,8 +22,8 @@ async function assertEntries(directory, names, type) {
 
 // Only promote known filenames. Never use an artifact's checksum text as a path.
 export async function prepareRelease(builds, destination, sha, version) {
-	if (!/^[0-9a-f]{40}$/u.test(sha) || !/^\d+\.\d+\.\d+$/u.test(version)) {
-		throw new Error('Expected a full commit SHA and a stable release version.');
+	if (!/^[0-9a-f]{40}$/u.test(sha) || (!/^\d+\.\d+\.\d+$/u.test(version) && !isNightly(version, sha))) {
+		throw new Error('Expected a full commit SHA and a stable or matching nightly release version.');
 	}
 	const artifacts = new Map();
 	for (const [platform, label, extension] of platforms) {
@@ -60,7 +61,9 @@ export async function prepareRelease(builds, destination, sha, version) {
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
-	const [builds, destination, sha] = process.argv.slice(2);
+	const [builds, destination, sha, nightly] = process.argv.slice(2);
 	const {version} = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-	await prepareRelease(builds, destination, sha, version);
+	if (nightly !== undefined && (!isNightly(nightly, sha) || !nightly.startsWith(version + '-nightly-')))
+		throw new Error('Unexpected nightly version.');
+	await prepareRelease(builds, destination, sha, nightly ?? version);
 }

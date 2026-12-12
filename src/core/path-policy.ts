@@ -1,6 +1,7 @@
 import path from 'node:path';
 import {isUtf8} from 'node:buffer';
 
+export const PROFILE_DIRECTORY = '.repo-lib-profiles';
 export const REMOTE_REPO_FILE = 'remote-repo.txt';
 
 /** UTF-8 encoding replaces unpaired UTF-16 surrogates, changing path/URL identity. */
@@ -90,5 +91,9 @@ export function fromPortablePath(value: string): string {
 export function isReservedPayloadPath(relativePath: string): boolean {
 	const portable = toPortablePath(relativePath);
 	const parts = (process.platform === 'win32' ? portable.toLowerCase() : portable).split('/');
-	return parts.some(isGitMetadataName) || parts.includes(REMOTE_REPO_FILE);
+	return (
+		parts.some(isGitMetadataName) ||
+		parts.includes(REMOTE_REPO_FILE) ||
+		parts.some(part => part.toLowerCase() === PROFILE_DIRECTORY)
+	);
 }

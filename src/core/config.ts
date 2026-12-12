@@ -1,5 +1,5 @@
 import {constants as fsConstants, realpathSync} from 'node:fs';
-import {access, chmod, mkdir, readFile, realpath, stat, writeFile} from 'node:fs/promises';
+import {access, chmod, lstat, mkdir, readFile, realpath, rmdir, stat, writeFile} from 'node:fs/promises';
 import {homedir, platform as currentPlatform} from 'node:os';
 import path from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
@@ -17,8 +17,18 @@ import {
 export const CONFIG_SCHEMA_VERSION = 1 as const;
 export const CONFIG_PATH_ENV = 'REPO_LIB_CONFIG';
 
+export interface ProjectProfile {
+	id: string;
+	project: string;
+	name: string;
+	active: boolean;
+	archived: boolean;
+}
+
 export interface RepoLibConfig {
-	schemaVersion: typeof CONFIG_SCHEMA_VERSION;
+	/** Version 2 prevents older writers from silently syncing the shared layer over a profile. */
+	schemaVersion: typeof CONFIG_SCHEMA_VERSION | 2;
+	profiles?: ProjectProfile[];
 	libraryRoot: string;
 	worktreeRoot: string;
 	projects: string[];
@@ -36,6 +46,7 @@ export interface CreateConfigOptions {
 	libraryRoot: string;
 	worktreeRoot: string;
 	projects?: readonly string[];
+	profiles?: readonly ProjectProfile[];
 	cwd?: string;
 }
 
@@ -152,12 +163,58 @@ export function normalizeProjectRelativePath(project: string): string {
 	return parts.join('/');
 }
 
+export function normalizeProfileName(value: string) {
+	if (typeof value !== 'string' || !isWellFormedUnicode(value) || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}/\\:]/u.test(value)) {
+		throw new ConfigError('Use a profile name without slashes, colons or control characters.');
+	}
+	const name = value.normalize('NFC').trim();
+	if (!name || [...name].length > 48 || name === '.' || name === '..' || name.toLowerCase() === 'shared') {
+		throw new ConfigError('Choose a profile name of 1–48 characters. “Shared” is reserved.');
+	}
+	return name;
+}
+
+function validateProfiles(value: unknown, projects: ReadonlySet<string>) {
+	if (!Array.isArray(value) || !value.length)
+		throw new ConfigError('A version 2 configuration needs a profile registry.');
+	const ids = new Set<string>();
+	const names = new Set<string>();
+	const active = new Set<string>();
+	for (const profile of value) {
+		if (
+			!isRecord(profile) ||
+			typeof profile.id !== 'string' ||
+			!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u.test(profile.id) ||
+			typeof profile.project !== 'string' ||
+			!projects.has(comparable(profile.project)) ||
+			normalizeProjectRelativePath(profile.project) !== profile.project ||
+			typeof profile.name !== 'string' ||
+			normalizeProfileName(profile.name) !== profile.name ||
+			typeof profile.active !== 'boolean' ||
+			typeof profile.archived !== 'boolean' ||
+			(profile.archived && profile.active)
+		) {
+			throw new ConfigError('Invalid profile entry or project association.');
+		}
+		const project = comparable(profile.project);
+		const key = project + '\0' + profile.name.toLowerCase();
+		if (ids.has(profile.id) || names.has(key) || (profile.active && active.has(project))) {
+			throw new ConfigError(
+				'Profiles need unique IDs, unique project names and at most one active profile per project.',
+			);
+		}
+		ids.add(profile.id);
+		names.add(key);
+		if (profile.active) active.add(project);
+	}
+}
+
 export function validateConfig(value: unknown): asserts value is RepoLibConfig {
 	if (!isRecord(value)) {
 		throw new ConfigError('Configuration must be a JSON object.');
 	}
 
-	if (value.schemaVersion !== CONFIG_SCHEMA_VERSION) {
+	if (value.schemaVersion !== CONFIG_SCHEMA_VERSION && value.schemaVersion !== 2) {
 		throw new ConfigError(`Unsupported configuration schema version "${String(value.schemaVersion)}".`);
 	}
 
@@ -199,6 +256,8 @@ export function validateConfig(value: unknown): asserts value is RepoLibConfig {
 		}
 		seen.add(identity);
 	}
+	if (value.schemaVersion === 2) validateProfiles(value.profiles, seen);
+	else if (value.profiles !== undefined) throw new ConfigError('A profile registry requires configuration version 2.');
 }
 
 export async function createConfig(options: CreateConfigOptions): Promise<RepoLibConfig> {
@@ -217,7 +276,8 @@ export async function createConfig(options: CreateConfigOptions): Promise<RepoLi
 	const projects = sortPayloadPaths([...new Set((options.projects ?? []).map(normalizeProjectRelativePath))]);
 
 	const config: RepoLibConfig = {
-		schemaVersion: CONFIG_SCHEMA_VERSION,
+		schemaVersion: options.profiles ? 2 : CONFIG_SCHEMA_VERSION,
+		...(options.profiles && {profiles: [...options.profiles]}),
 		libraryRoot,
 		worktreeRoot,
 		projects,
@@ -256,6 +316,29 @@ function checkedConfigPath(configPath: string): string {
 		throw new ConfigError('Configuration paths must contain well-formed Unicode.', 'CONFIG_PATH_INVALID');
 	}
 	return configPath;
+}
+
+/** Serialize the short write phase across the CLI and desktop. Never hold the
+ * lock while waiting for input. A crash leaves a visible stop for inspection. */
+export async function lockWorkspace(options: ConfigPathOptions = {}) {
+	const directory = getConfigPath(options) + '.sync-lock';
+	try {
+		await mkdir(directory, {mode: 0o700});
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+		throw new ConfigError(
+			`Another Repo Lib operation may still be writing. Wait for it to finish. After a crash, check your worktree, library and active profile before removing the empty lock directory “${directory}”.`,
+		);
+	}
+	const original = await lstat(directory, {bigint: true});
+	return {
+		async [Symbol.asyncDispose]() {
+			const current = await lstat(directory, {bigint: true});
+			if (!current.isDirectory() || original.dev !== current.dev || original.ino !== current.ino)
+				throw new ConfigError('The workspace lock changed. Check your files before syncing again.');
+			await rmdir(directory);
+		},
+	};
 }
 
 export async function configExists(options: ConfigPathOptions = {}): Promise<boolean> {
@@ -351,7 +434,7 @@ export async function loadConfig(options: ConfigPathOptions = {}): Promise<RepoL
 export async function saveConfig(
 	config: RepoLibConfig | CreateConfigOptions,
 	options: ConfigPathOptions = {},
-	previousConfig?: RepoLibConfig,
+	previousConfig?: RepoLibConfig | null,
 ): Promise<RepoLibConfig> {
 	const normalized = await createConfig(config);
 	await assertConfigOutsideRoots(normalized, options);
@@ -361,6 +444,14 @@ export async function saveConfig(
 	// with the configuration loaded before an interactive prompt.
 	const assertUnchanged = async (): Promise<void> => {
 		if (previousConfig === undefined) return;
+		if (previousConfig === null) {
+			await assertConfigFile(configPath, true);
+			if (await configExists(options))
+				throw new ConfigError(
+					'Initialization cannot replace an existing configuration. Choose another REPO_LIB_CONFIG path or back up and move the existing file first.',
+				);
+			return;
+		}
 		try {
 			if (isDeepStrictEqual(await loadConfig(options), previousConfig)) return;
 		} catch (error) {
@@ -410,7 +501,7 @@ export async function assertConfiguredRootsExist(config: RepoLibConfig): Promise
 		['library', config.libraryRoot],
 		['worktree', config.worktreeRoot],
 	] as const) {
-		await assertOutsideGitAdministration(root);
+		await assertOutsideGitAdministration(root, label === 'library');
 		try {
 			const rootStat = await stat(root);
 			if (!rootStat.isDirectory()) {

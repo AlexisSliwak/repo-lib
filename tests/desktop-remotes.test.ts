@@ -238,6 +238,11 @@ it.each(['source', 'upstream'])('rejects a desktop restore when the approved %s 
 	const {project, library, options} = await setup(sandbox);
 	const remote = await publishToBareRemote(sandbox, project);
 	await git(project, 'push', 'origin', 'main:other');
+	// An actual incoming commit is required for the approval window.
+	const peer = path.join(sandbox.root, 'peer');
+	await git(sandbox.root, 'clone', '-b', 'main', remote, peer);
+	await git(peer, 'commit', '--allow-empty', '-m', 'advance upstream');
+	await git(peer, 'push');
 	await writeRemoteMarker(library, remote);
 	const head = await git(project, 'rev-parse', 'HEAD');
 	const ui = Object.assign(new FakeUi(), {reviewSync: vi.fn(async () => true)});

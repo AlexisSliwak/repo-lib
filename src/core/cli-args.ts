@@ -1,4 +1,5 @@
 import {parseArgs} from 'node:util';
+import {profileActions, type ProfileAction, type ProfileRequest} from './profiles.js';
 import {UsageError} from './errors.js';
 
 export type CliCommand =
@@ -8,7 +9,8 @@ export type CliCommand =
 	| {name: 'push'; all: boolean}
 	| {name: 'pull'}
 	| {name: 'add'; paths: string[]}
-	| {name: 'list'};
+	| {name: 'list'}
+	| {name: 'profile'; request: ProfileRequest};
 
 export function parseCliArguments(args: readonly string[]): CliCommand {
 	let parsed;
@@ -52,6 +54,21 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 			}
 			return {name};
 		}
+		case 'profile': {
+			const [operation = 'list', first, second] = positionals;
+			const action = operation as ProfileAction;
+			const expected = action === 'rename' ? 3 : action === 'list' ? 1 : 2;
+			if (
+				!profileActions.includes(action) ||
+				(positionals.length || 1) !== expected ||
+				positionals.some(arg => !arg.trim())
+			) {
+				throw new UsageError('Choose a valid profile command and provide the required name or project-relative file.');
+			}
+			if (action === 'list') return {name, request: {action}};
+			if (action === 'create' || action === 'duplicate') return {name, request: {action, name: first!}};
+			return {name, request: {action, target: first!, ...(second !== undefined && {name: second})}};
+		}
 		case 'push': {
 			if (positionals.length > 0) {
 				throw new UsageError('"repo-lib push" does not accept positional arguments.');
@@ -78,6 +95,13 @@ Usage:
   repo-lib push [--all]
   repo-lib pull
   repo-lib list
+  repo-lib profile [list]
+  repo-lib profile create <name>
+  repo-lib profile duplicate <name>
+  repo-lib profile switch <name|Shared>
+  repo-lib profile rename <name> <new-name>
+  repo-lib profile archive|unarchive <name>
+  repo-lib profile customize|share|reset <project-relative-file>
   repo-lib --help
   repo-lib --version
 
@@ -88,4 +112,8 @@ Commands:
   push --all    Also add new, non-ignored untracked files
   pull          Fast-forward Git, then restore library payload
   list          List current-project payload files
+  profile       Manage project environments and shared files
+  customize     Save an independent copy for the active profile
+  share         Promote this profile's saved file to the shared version
+  reset         Discard this override and use the shared version
 `;

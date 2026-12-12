@@ -5,13 +5,16 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
 import {canonicalizePath, ConfigError, loadConfig} from '../src/core/config.js';
 import {CancelledError} from '../src/core/errors.js';
 import {assertSafePath} from '../src/core/filesystem.js';
+import {isProfileRequest} from '../src/core/profiles.js';
 import {projectPaths} from '../src/core/projects.js';
 import {
 	addWorkflow,
 	initWorkflow,
-	listWorkflow,
+	projectFilesWorkflow,
+	profileWorkflow,
 	pullWorkflow,
 	pushWorkflow,
+	discoverWorkflow,
 	registerWorkflow,
 	cloneRepositoryWorkflow,
 	configureRemoteWorkflow,
@@ -40,7 +43,8 @@ async function readWorkspace(): Promise<Workspace | null> {
 	}
 }
 
-async function run(command: Command, project: unknown) {
+const displayedProfiles = new Map<string, string>();
+async function run(command: Command, project: unknown, request: unknown) {
 	const owner = window!;
 	return operations.run(
 		async ui => {
@@ -82,7 +86,12 @@ async function run(command: Command, project: unknown) {
 			const root = await canonicalizePath(cwd);
 			const options = {
 				cwd,
-				selectedProject: {root, worktreeRoot: current.worktreeRoot, libraryRoot: current.libraryRoot},
+				selectedProject: {
+					root,
+					worktreeRoot: current.worktreeRoot,
+					libraryRoot: current.libraryRoot,
+					...(command !== 'list' && displayedProfiles.has(cwd) && {activeProfile: displayedProfiles.get(cwd)!}),
+				},
 			};
 			ui.signal?.throwIfAborted();
 			switch (command) {
@@ -95,13 +104,21 @@ async function run(command: Command, project: unknown) {
 				case 'setUpstream':
 					await configureRemoteWorkflow(ui, command, options);
 					return {};
-				case 'list':
-					return {files: await listWorkflow(ui, options)};
+				case 'list': {
+					const result = await projectFilesWorkflow(ui, options);
+					displayedProfiles.set(cwd, result.profile.profiles.find(profile => profile.active)?.id ?? '');
+					return result;
+				}
+				case 'profile':
+					if (!isProfileRequest(request)) throw new Error('Invalid profile request.');
+					await profileWorkflow(ui, request, options);
+					return {};
 				case 'pull':
 					return {summary: await pullWorkflow(ui, options)};
 				case 'push':
+					return {summary: await pushWorkflow(ui, false, options)};
 				case 'discover':
-					return {summary: await pushWorkflow(ui, command === 'discover', options)};
+					return {summary: await discoverWorkflow(ui, options)};
 				case 'addFiles':
 				case 'addFolder': {
 					const folder = command === 'addFolder';
@@ -202,10 +219,10 @@ if (!app.requestSingleInstanceLock()) {
 			displayed = await readWorkspace();
 			return displayed;
 		});
-		ipcMain.handle('repo:run', (event, command, project) => {
+		ipcMain.handle('repo:run', (event, command, project, request) => {
 			trusted(event);
 			if (!commands.includes(command)) throw new Error('Unknown desktop command.');
-			return run(command, project);
+			return run(command, project, request);
 		});
 		ipcMain.handle('repo:answer', (event, id, value) => {
 			trusted(event);

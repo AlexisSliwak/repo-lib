@@ -11,7 +11,13 @@ import {
 	payloadPathIdentity,
 	sortPayloadPaths,
 } from './path-policy.js';
-import {assertSafePath, crossesNestedGitWorktree, isGitAdministrativeDirectory} from './filesystem.js';
+import {
+	assertSafePath,
+	crossesNestedGitWorktree,
+	getPathType,
+	hasGitProjectBoundary,
+	isGitAdministrativeDirectory,
+} from './filesystem.js';
 import {validateRemoteUrl} from './remote-url.js';
 import {drainAll, mapConcurrent} from './concurrency.js';
 
@@ -85,7 +91,16 @@ export interface PullPreflight {
 	readonly mergeRef: string;
 }
 
+export interface FastForwardPreview extends PullPreflight {
+	readonly head: string;
+	readonly incoming: string;
+	readonly commits: number;
+	readonly changes: string[];
+}
+
 export interface PullResult extends PullPreflight {
+	readonly head: string;
+	readonly status: 'current' | 'ahead' | 'updated';
 	readonly stdout: string;
 	readonly stderr: string;
 }
@@ -672,12 +687,53 @@ export async function fetchTrackingBranch(
 }
 
 /** Inspect tree records only. Git's own fast-forward can write files before the payload review. */
+/** Before asking to merge, identify private files in the way of a new tracked
+ * path. Git's read-tree dry run can overlook ignored files. A tracked path
+ * being removed in this same update may legitimately change type. */
+async function assertIncomingPathFree(
+	root: string,
+	relative: string,
+	removed: ReadonlySet<string>,
+	signal?: AbortSignal,
+) {
+	const target = path.join(root, fromPortablePath(relative));
+	const collision = (file: string) => {
+		throw new Error(
+			`Git would replace an untracked file or directory at ${JSON.stringify(path.relative(root, file))}. Move it to a safe location and retry Restore. The branch is unchanged.`,
+		);
+	};
+	let cursor = root;
+	for (const part of relative.split('/')) {
+		signal?.throwIfAborted();
+		cursor = path.join(cursor, part);
+		if (removed.has(payloadPathIdentity(cursor))) return;
+		const type = await getPathType(cursor);
+		if (type === 'missing') return;
+		if (type !== 'directory') collision(cursor);
+	}
+	// Incoming file over a directory. Only paths removed by the reviewed commit
+	// may be discarded. Never follow a link or inspect a child checkout.
+	const directories = [target];
+	for (const directory of directories) {
+		signal?.throwIfAborted();
+		if ((await getPathType(directory)) !== 'directory' || (await hasGitProjectBoundary(directory)))
+			collision(directory);
+		for (const entry of await readdir(directory, {withFileTypes: true, encoding: 'buffer'})) {
+			const child = path.join(directory, decodePathBytes(entry.name));
+			if (removed.has(payloadPathIdentity(child))) continue;
+			if (!entry.isDirectory()) collision(child);
+			directories.push(child);
+		}
+	}
+}
+
 async function checkIncomingProjectBoundaries(
 	root: SelectedWorktree,
 	incoming: string,
 	registeredChildren: readonly string[],
 	signal?: AbortSignal,
-): Promise<void> {
+	checkUntracked = false,
+): Promise<string[]> {
 	const diff = await runGit(
 		root,
 		['diff', '--raw', '-z', '--no-renames', '--no-ext-diff', '--ignore-submodules=none', `HEAD...${incoming}`, '--'],
@@ -686,10 +742,13 @@ async function checkIncomingProjectBoundaries(
 	const records = nulDelimited(diff.stdout);
 	const childRoots = [...registeredChildren];
 	const removedTrackedSymlinks = new Set<string>();
+	const removed = new Set<string>();
+	const changes: string[] = [];
 	for (let i = 0; i < records.length; i += 2) {
 		const entry = records[i]!;
 		const target = path.join(root.gitRoot, fromPortablePath(records[i + 1]!));
 		if (entry.startsWith(':160000 ')) childRoots.push(target);
+		if (checkUntracked && entry.split(' ')[1] === '000000') removed.add(payloadPathIdentity(target));
 		if (entry.startsWith(':120000 000000 ')) removedTrackedSymlinks.add(target);
 	}
 	const isNested = createNestedProjectMatcher(childRoots);
@@ -705,6 +764,8 @@ async function checkIncomingProjectBoundaries(
 		signal?.throwIfAborted();
 		const [oldMode, newMode] = records[i]!.slice(1).split(' ');
 		const relative = records[i + 1]!;
+		const action = oldMode === '000000' ? 'Add' : newMode === '000000' ? 'Delete' : 'Modify';
+		changes.push(`${action} ${JSON.stringify(relative)}`);
 		const target = path.join(root.gitRoot, fromPortablePath(relative));
 		// Updating the parent's gitlink changes an index entry. Ordinary files below
 		// that entry still belong to the child, including a deinitialized submodule.
@@ -719,7 +780,28 @@ async function checkIncomingProjectBoundaries(
 				`Git update would change "${relative}" inside a nested project. The parent branch was not updated.`,
 			);
 		}
+		if (checkUntracked && !pointer && oldMode === '000000')
+			await assertIncomingPathFree(root.gitRoot, relative, removed, signal);
 	}
+	return changes;
+}
+
+export async function assertPullSnapshot(snapshot: PullPreflight, head: string, signal?: AbortSignal) {
+	const root = {gitRoot: snapshot.root};
+	const current = await inspectPullPreflight(root, snapshot.remoteUrl, signal);
+	if (
+		current.branch !== snapshot.branch ||
+		current.remoteName !== snapshot.remoteName ||
+		current.upstream !== snapshot.upstream ||
+		current.mergeRef !== snapshot.mergeRef ||
+		(await readHead(root, signal)) !== head
+	) {
+		throw new Error('The branch, commit or upstream changed. Review the Git update again.');
+	}
+}
+
+async function readHead(root: SelectedWorktree, signal?: AbortSignal) {
+	return pathOutput(await runGit(root, ['rev-parse', '--verify', 'HEAD^{commit}'], {signal}));
 }
 
 /**
@@ -732,30 +814,80 @@ export async function pullFastForward(
 	expectedRemoteUrl: string,
 	signal?: AbortSignal,
 	readRegisteredChildren?: () => Promise<readonly string[]>,
-	approved?: PullPreflight,
+	review?: (update: FastForwardPreview) => Promise<void>,
+	reserveUpdate?: () => Promise<AsyncDisposable>,
 ): Promise<PullResult> {
 	const preflight = await inspectPullPreflight(repoRoot, expectedRemoteUrl, signal);
-	if (
-		approved &&
-		(approved.root !== preflight.root ||
-			approved.branch !== preflight.branch ||
-			approved.remoteName !== preflight.remoteName ||
-			approved.mergeRef !== preflight.mergeRef)
-	) {
-		throw new Error('The branch or upstream changed. Review the Git update again.');
-	}
-	signal?.throwIfAborted();
 	const root = {gitRoot: preflight.root};
+	const head = await readHead(root, signal);
+	const unchanged = (status: 'current' | 'ahead'): PullResult => ({
+		...preflight,
+		head,
+		status,
+		stdout: '',
+		stderr: '',
+	});
+
+	// Check the actual remote, never a potentially stale remote-tracking ref.
+	// A current desktop checkout needs no fetch, merge, or approval.
+	let advertised: string | undefined;
+	if (review) {
+		const result = await runGit(
+			root,
+			['ls-remote', '--refs', '--exit-code', '--', expectedRemoteUrl, preflight.mergeRef],
+			{signal},
+		);
+		const ref = pathOutput(result)
+			.split('\n')
+			.map(line => line.split('\t'))
+			.find(([, name]) => name === preflight.mergeRef);
+		advertised = ref?.[0];
+		if (!advertised || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(advertised))
+			throw new Error('Cannot identify the upstream commit.');
+		if (advertised === head) {
+			await readRegisteredChildren?.();
+			await assertPullSnapshot(preflight, head, signal);
+			return unchanged('current');
+		}
+	}
+
 	const fetched = await runGit(
 		root,
-		['fetch', '--no-recurse-submodules', '--', expectedRemoteUrl, preflight.mergeRef],
+		['fetch', '--no-recurse-submodules', '--no-tags', '--refmap=', '--', expectedRemoteUrl, preflight.mergeRef],
 		{signal},
 	);
 	signal?.throwIfAborted();
 	const incoming = pathOutput(await runGit(root, ['rev-parse', '--verify', 'FETCH_HEAD^{commit}'], {signal}));
-	await checkIncomingProjectBoundaries(root, incoming, (await readRegisteredChildren?.()) ?? [], signal);
-	if ((await readCurrentBranch(root, signal)) !== preflight.branch) {
-		throw new Error('The selected branch changed during fetch. Retry the pull from the intended branch.');
+	if (advertised && incoming !== advertised)
+		throw new Error('The upstream commit changed during fetch. Retry Restore.');
+	const range = ['rev-list', '--left-right', '--count', `${head}...${incoming}`, '--'];
+	const counts = await runGit(root, range, {signal});
+	const [local, remote] = pathOutput(counts).split(/\s+/u).map(Number);
+	if (local && remote) {
+		throw new GitCommandError(
+			root.gitRoot,
+			range,
+			{...counts, exitCode: 1},
+			'The local and upstream branches have diverged. Resolve them in Git before restoring private files',
+		);
+	}
+	const children = (await readRegisteredChildren?.()) ?? [];
+	await assertPullSnapshot(preflight, head, signal);
+	if (!remote) return unchanged(local ? 'ahead' : 'current');
+	const changes = await checkIncomingProjectBoundaries(root, incoming, children, signal, Boolean(review));
+	await review?.({...preflight, head, incoming, commits: remote, changes});
+	signal?.throwIfAborted();
+	// Do not hold a workspace lock during network I/O or human review.
+	await using _reservation = await reserveUpdate?.();
+	if (review || reserveUpdate) {
+		await checkIncomingProjectBoundaries(
+			root,
+			incoming,
+			(await readRegisteredChildren?.()) ?? [],
+			signal,
+			Boolean(review),
+		);
+		await assertPullSnapshot(preflight, head, signal);
 	}
 	const result = await runGit(
 		root,
@@ -774,6 +906,8 @@ export async function pullFastForward(
 	);
 	return {
 		...preflight,
+		head: incoming,
+		status: 'updated',
 		stdout: Buffer.concat([fetched.stdout, result.stdout]).toString('utf8'),
 		stderr: Buffer.concat([fetched.stderr, result.stderr]).toString('utf8'),
 	};

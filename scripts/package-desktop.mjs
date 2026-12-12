@@ -14,7 +14,7 @@ if (!['linux', 'darwin', 'win32'].includes(platform) || !['arm64', 'x64'].includ
 const scratch = await mkdtemp(path.join(tmpdir(), 'repo-lib-desktop-package-'));
 const stage = path.join(scratch, 'app');
 const nativeMac = platform === 'darwin' && process.platform === 'darwin';
-const {devDependencies} = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
+const {devDependencies, version} = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
 try {
 	await stageDesktop(stage);
 	let icon;
@@ -28,6 +28,8 @@ try {
 		platform,
 		arch,
 		electronVersion: devDependencies.electron,
+		// Keep native build metadata numeric, retaining the full version in the app.
+		buildVersion: version.split('-')[0],
 		asar: false,
 		prune: false,
 		overwrite: true,

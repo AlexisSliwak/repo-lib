@@ -1,9 +1,18 @@
+import type {ProfileRequest} from '../src/core/profiles.js';
 import {button, group, icon, node, type Icon} from './elements.js';
 import {reviewPanel, type ReviewPreferences} from './review.js';
 import type {Answer, Command, Outcome, Progress, Prompt, Workspace} from './contracts.js';
 
 const api = window.repoLib;
 document.querySelectorAll<HTMLElement>('[data-icon]').forEach(el => el.replaceChildren(icon(el.dataset.icon as Icon)));
+const version = document.querySelector<HTMLMetaElement>('meta[name="repo-lib-version"]')!.content;
+if (version.includes('-nightly-')) {
+	const channel = node('span', 'scope personal channel', 'Nightly');
+	channel.title = version;
+	document.querySelector('.brand')!.append(channel);
+	document.title = 'Repo Lib · ' + version;
+}
+
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const titles: Record<Command, string> = {
 	init: 'Set up library',
@@ -19,6 +28,7 @@ const titles: Record<Command, string> = {
 	discover: 'Discover new files',
 	pull: 'Restore to worktree',
 	list: 'Stored files',
+	profile: 'Environment profiles',
 };
 const content = $('content');
 const modal = $<HTMLDialogElement>('operation');
@@ -29,6 +39,8 @@ let workspace: Workspace | null = null;
 let view: View = 'library';
 let project = '';
 let files: string[] = [];
+let profile: Outcome['profile'];
+let feedback: {project: string; title: string; detail: string} | undefined;
 let repository: Outcome['repository'];
 const preferences: ReviewPreferences = {layout: 'Unified', selectAll: true};
 try {
@@ -105,8 +117,10 @@ async function reload() {
 }
 async function openProject(id: string, page: 'project' | 'remotes' = 'project') {
 	if (listing || syncing) return;
+	if (project !== id || page !== 'project') feedback = undefined;
 	project = id;
 	view = page;
+	profile = undefined;
 	repository = undefined;
 	files = [];
 	loadError = '';
@@ -119,6 +133,7 @@ async function openProject(id: string, page: 'project' | 'remotes' = 'project') 
 		if (ticket === listVersion && view === page && project === id) {
 			if (result.status !== 'completed') throw new Error(result.message ?? 'Listing failed.');
 			files = result.files ?? [];
+			profile = result.profile;
 			repository = result.repository;
 		}
 	} catch (error) {
@@ -274,6 +289,106 @@ function problem(message: string) {
 		button('Reload workspace', () => void reload(), '', 'refresh'),
 	);
 }
+function profileBar(state: NonNullable<Outcome['profile']>) {
+	const manages = state.profiles.length > 0;
+	const current = state.profiles.find(item => item.active);
+	const run = (request: ProfileRequest) => launch('profile', request);
+	const lead = group(
+		'environment-name',
+		icon('layers'),
+		node('strong', '', manages ? 'Active profile' : 'Environment profiles'),
+	);
+	const select = node('select', 'profile-select');
+	select.setAttribute('aria-label', 'Active profile');
+	for (const name of ['Shared', ...state.profiles.filter(item => !item.archived).map(item => item.name)]) {
+		const option = node('option', '', name);
+		option.value = name;
+		select.append(option);
+	}
+	select.value = state.current;
+	select.onchange = () => {
+		const target = select.value;
+		select.value = state.current;
+		if (target !== state.current) run({action: 'switch', target});
+	};
+	const controls = group('profile-controls', lead);
+	if (manages) controls.append(select);
+	const panel = group('profile-manager');
+	panel.hidden = true;
+	const manage = button(
+		'Manage',
+		() => {
+			panel.hidden = !panel.hidden;
+			manage.setAttribute('aria-expanded', String(!panel.hidden));
+		},
+		'small',
+		'settings',
+	);
+	panel.id = 'profile-manager';
+	manage.setAttribute('aria-controls', panel.id);
+	manage.setAttribute('aria-expanded', 'false');
+	const actions = group(
+		'profile-controls',
+		button('New profile', () => run({action: 'create'}), 'small', 'plus'),
+	);
+	if (manages) actions.append(manage);
+	const help = current
+		? `${state.overrides.length} private · ${files.length - state.overrides.length} shared. New files go to ${state.current}. Customize a shared file to give it a separate version.`
+		: manages
+			? 'Changes here affect all profiles without a separate version. Switch profiles to customize individual files.'
+			: 'Keep different versions of files like .env and share the rest across environments.';
+	const bar = group('profile-bar', group('profile-top', controls, actions), node('p', 'muted', help), panel);
+	for (const item of [...state.profiles].sort((a, b) => Number(a.archived) - Number(b.archived))) {
+		const target = item.name;
+		const tools = group('profile-actions');
+		if (item.archived) tools.append(button('Unarchive', () => run({action: 'unarchive', target}), 'small'));
+		else {
+			if (!item.active) tools.append(button('Switch', () => run({action: 'switch', target}), 'small'));
+			tools.append(button('Rename', () => run({action: 'rename', target}), 'small'));
+			if (item.active) tools.append(button('Duplicate', () => run({action: 'duplicate'}), 'small'));
+			else tools.append(button('Archive', () => run({action: 'archive', target}), 'small'));
+		}
+		const title = group('profile-identity', node('strong', '', target));
+		if (item.active || item.archived)
+			title.append(node('span', item.active ? 'scope personal' : 'scope', item.active ? 'Active' : 'Archived'));
+		panel.append(group('profile-entry', title, tools));
+	}
+	return bar;
+}
+
+function storedFileRows(state: NonNullable<Outcome['profile']>) {
+	const privateFiles = new Set(state.overrides);
+	const shared = new Set(state.shared);
+	const active = state.profiles.some(item => item.active);
+	return (file: string) => {
+		const row = group('row file-row', icon('file'), node('span', 'path', file));
+		const local = privateFiles.has(file);
+		if (state.profiles.length)
+			row.append(node('span', local ? 'scope personal' : 'scope', local ? state.current : 'Shared'));
+		if (active) {
+			const action = (label: string, operation: ProfileRequest['action'], hint: string) => {
+				const control = button(label, () => launch('profile', {action: operation, target: file}), 'small scope-action');
+				control.setAttribute('aria-label', label + ' ' + file);
+				control.title = hint;
+				return control;
+			};
+			if (local) {
+				if (shared.has(file))
+					row.append(action('Use shared', 'reset', 'Review removing this override and using the shared file.'));
+				row.append(
+					action(
+						shared.has(file) ? 'Replace shared' : 'Make shared',
+						'share',
+						'Review making this saved version the shared version.',
+					),
+				);
+			} else
+				row.append(action('Customize', 'customize', 'Save an independent copy of this file for the active profile.'));
+		}
+		return row;
+	};
+}
+
 function projectView() {
 	content.append(button('Project library', () => route('library'), 'link back', 'back'));
 	const location = project === '.' ? workspace?.worktreeRoot : project.includes('/') ? project : '';
@@ -298,10 +413,30 @@ function projectView() {
 		problem(workspaceError || loadError);
 		return;
 	}
+	if (feedback?.project === project) {
+		const notice = group(
+			'profile-feedback',
+			icon('check'),
+			group('', node('strong', '', feedback.title), node('span', '', feedback.detail)),
+		);
+		notice.setAttribute('role', 'status');
+		const close = button(
+			'×',
+			() => {
+				feedback = undefined;
+				notice.remove();
+			},
+			'icon-button',
+		);
+		close.setAttribute('aria-label', 'Dismiss status');
+		notice.append(close);
+		content.append(notice);
+	}
+	if (profile) content.append(profileBar(profile));
 	const store = group(
 		'sync-tool',
 		group('tool-heading', icon('store'), node('h2', '', 'Store in library')),
-		node('p', 'muted', 'Choose private files, refresh stored copies, or discover new non-ignored files.'),
+		node('p', 'muted', 'Discover only new untracked, non-ignored files. Use Add files to include ignored files.'),
 		group(
 			'tool-actions',
 			button('Add files', () => launch('addFiles'), 'primary', 'plus'),
@@ -313,7 +448,7 @@ function projectView() {
 	const restore = group(
 		'sync-tool',
 		group('tool-heading', icon('restore'), node('h2', '', 'Restore to worktree')),
-		node('p', 'muted', 'Copy private files from this library back into the project.'),
+		node('p', 'muted', 'Check Git for updates, then review only the private files that would change.'),
 		group(
 			'tool-actions',
 			button('Restore', () => launch('pull'), '', 'restore'),
@@ -327,7 +462,7 @@ function projectView() {
 		);
 		return;
 	}
-	searchable('Stored files', files, file => group('row', icon('file'), node('span', 'path', file)));
+	searchable('Stored files', files, storedFileRows(profile!));
 }
 function repositoryView() {
 	content.append(
@@ -373,7 +508,12 @@ function repositoryView() {
 }
 
 function settingsView() {
-	content.append(heading('Workspace details', 'The library and worktree used by the desktop app and CLI.'));
+	content.append(
+		heading(
+			'Workspace details',
+			'Repo Lib ' + version + ' · The library and worktree used by the desktop app and CLI.',
+		),
+	);
 	const saveStatus = node('p', 'muted preference-status');
 	saveStatus.setAttribute('role', 'status');
 	const preference = (
@@ -558,20 +698,35 @@ function render() {
 	else activityView();
 }
 
-function launch(command: Command) {
+function launch(command: Command, request?: ProfileRequest) {
 	if (listing || syncing || modal.open) return;
+	feedback = undefined;
 	syncing = true;
 	receipt = undefined;
 	question = undefined;
 	active = {command, project: view === 'project' || view === 'remotes' ? project : '', messages: []};
 	$('operation-title').textContent = titles[command];
-	$('operation-project').textContent = active.project || 'Workspace';
+	$('operation-project').textContent =
+		(active.project || 'Workspace') + (profile?.profiles.length && view === 'project' ? ' · ' + profile.current : '');
+	if (request)
+		$('operation-title').textContent = {
+			create: 'Create profile',
+			duplicate: 'Duplicate profile',
+			switch: 'Switch profile',
+			rename: 'Rename profile',
+			archive: 'Archive profile',
+			unarchive: 'Unarchive profile',
+			customize: 'Customize file',
+			share: 'Share saved version',
+			reset: 'Use shared version',
+			list: 'Profiles',
+		}[request.action];
 	$('operation-icon').replaceChildren(icon(command === 'pull' ? 'restore' : 'archive'));
 	$('operation-messages').replaceChildren();
 	$('operation-prompt').replaceChildren();
 	$('operation-state').textContent = 'Preparing…';
 	modal.showModal();
-	void execute(command);
+	void execute(command, request);
 }
 function stopButton() {
 	return button('Cancel operation', async () => {
@@ -581,7 +736,7 @@ function stopButton() {
 		await api.cancel();
 	});
 }
-async function execute(command: Command) {
+async function execute(command: Command, request?: ProfileRequest) {
 	const running = active!;
 	$('operation-state').textContent = ['addFiles', 'addFolder', 'push', 'discover', 'pull'].includes(command)
 		? 'Preparing file review…'
@@ -589,12 +744,12 @@ async function execute(command: Command) {
 	$('operation-actions').replaceChildren(stopButton());
 	let outcome: Outcome;
 	try {
-		outcome = await api.run(command, running.project || undefined);
+		outcome = await api.run(command, running.project || undefined, request);
 	} catch (error) {
 		outcome = {status: 'failed', message: errorText(error)};
 	}
 	receipt = {
-		title: titles[command],
+		title: $('operation-title').textContent ?? titles[command],
 		project: running.project || outcome.project || '',
 		time: new Date(),
 		outcome,
@@ -605,6 +760,23 @@ async function execute(command: Command) {
 	active = undefined;
 	question = undefined;
 	syncing = false;
+	const noChanges =
+		outcome.summary &&
+		!outcome.summary.copied.length &&
+		!outcome.summary.removed.length &&
+		!outcome.summary.skipped.some(file => !file.endsWith(' (reserved)'));
+	if (outcome.status === 'completed' && (command === 'profile' || noChanges)) {
+		const messages = running.messages.filter(
+			event => event.level !== 'success' || command === 'discover' || command === 'profile',
+		);
+		feedback = {
+			project: running.project,
+			title: command === 'profile' ? (messages.pop()?.message ?? 'Profile updated') : 'No private-file changes',
+			detail: messages.map(event => event.message).join(' '),
+		};
+		await dismiss();
+		return;
+	}
 	$('operation-state').replaceChildren(
 		node(
 			'strong',
@@ -664,7 +836,11 @@ function showQuestion(prompt: Prompt) {
 		}
 	};
 	if (prompt.kind === 'review') {
-		const count = prompt.plan.create.length + prompt.plan.replace.length + prompt.plan.removeFromLibrary.length;
+		const count =
+			prompt.plan.create.length +
+			prompt.plan.replace.length +
+			prompt.plan.removeFromLibrary.length +
+			(prompt.plan.removeFromWorktree?.length ?? 0);
 		$('operation-state').textContent = 'Review file changes';
 		const cancel = button('Cancel', () => void respond(false));
 		const selection = node('span', 'selection-count');
@@ -676,6 +852,10 @@ function showQuestion(prompt: Prompt) {
 			selected => {
 				selection.textContent = `${selected} of ${count} selected`;
 				apply.textContent = `Apply ${selected} ${selected === 1 ? 'change' : 'changes'}`;
+				if (prompt.plan.profileChange) {
+					selection.textContent = count === 1 ? '1 file' : count + ' files · review together';
+					apply.textContent = prompt.plan.profileChange.label;
+				}
 				apply.disabled = selected === 0;
 			},
 			preferences,

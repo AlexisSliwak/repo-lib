@@ -1,4 +1,30 @@
 import {randomUUID} from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
+import {
+	applyProfileSwitch,
+	inspectProfileFile,
+	matches,
+	verifyProfileFile,
+	writeProfileFile,
+	type ProfileFile,
+	type ProfileWrite,
+} from './profile-files.js';
+import {
+	isProfileRequest,
+	type ProfileRequest,
+	SHARED,
+	assertLayer,
+	fileLayer,
+	inventory,
+	layerExclusions,
+	libraryLayers,
+	profileRoot,
+	projectProfiles,
+	removalKey,
+	type ProfileView,
+	type Inventory,
+	type LibraryLayer,
+} from './profiles.js';
 import {lstat, mkdir, readdir, realpath, rename, rm, rmdir} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import path from 'node:path';
@@ -6,11 +32,14 @@ import {fileURLToPath} from 'node:url';
 import {
 	type ConfigPathOptions,
 	type RepoLibConfig,
+	type ProjectProfile,
+	normalizeProfileName,
 	assertConfiguredRootsExist,
 	assertConfigOutsideRoots,
 	canonicalizePath,
 	createConfig,
 	loadConfig,
+	lockWorkspace,
 	saveConfig,
 	validateConfig,
 } from './config.js';
@@ -45,6 +74,7 @@ import {
 	fromPortablePath,
 	isPathInside,
 	isReservedPayloadPath,
+	PROFILE_DIRECTORY,
 	payloadPathIdentity,
 	sortPayloadPaths,
 } from './path-policy.js';
@@ -57,6 +87,7 @@ import {
 	fetchTrackingBranch,
 	GitRepositoryNotFoundError,
 	inspectPullPreflight,
+	assertPullSnapshot,
 	PullPreflightError,
 	readBranchTracking,
 	runGit,
@@ -103,16 +134,27 @@ export interface SyncReview {
 	create: string[];
 	replace: string[];
 	removeFromLibrary: string[];
+	/** Profile changes have a single outcome, so a partial switch is invalid. */
+	profileChange?: {
+		label: string;
+		explanation: string;
+		operation: 'switch' | 'customize' | 'duplicate' | 'share' | 'reset';
+	};
+	removeFromWorktree?: string[];
+	labels?: Record<string, string>;
+	notice?: string;
 }
 
 export function isReviewSelection(plan: SyncReview, value: unknown): value is string[] {
+	const paths = [...plan.create, ...plan.replace, ...plan.removeFromLibrary, ...(plan.removeFromWorktree ?? [])];
 	if (
 		!Array.isArray(value) ||
 		!value.length ||
-		value.length > plan.create.length + plan.replace.length + plan.removeFromLibrary.length
+		value.length > paths.length ||
+		(plan.profileChange && value.length !== paths.length)
 	)
 		return false;
-	const available = new Set([...plan.create, ...plan.replace, ...plan.removeFromLibrary]);
+	const available = new Set(paths);
 	for (const file of value) {
 		if (typeof file !== 'string' || !available.delete(file)) return false;
 	}
@@ -128,7 +170,7 @@ export type ReadReviewFile = (relativePath: string, signal: AbortSignal) => Prom
 export interface WorkflowOptions extends ConfigPathOptions {
 	cwd?: string;
 	/** Desktop selections name an exact checkout. CLI callers may start in any subdirectory. */
-	selectedProject?: {root: string; libraryRoot: string; worktreeRoot: string};
+	selectedProject?: {root: string; libraryRoot: string; worktreeRoot: string; activeProfile?: string};
 }
 
 function checkSelectedProject(options: WorkflowOptions, config: RepoLibConfig, gitRoot: string): void {
@@ -157,16 +199,54 @@ interface ActiveProject<Context = ProjectContext> {
 	options: WorkflowOptions;
 	context: Context;
 	remoteUrl?: string;
-	trackedFiles?: ReadonlySet<string>;
+	verifyRestore?: () => Promise<void>;
+	gitUpdated?: boolean;
+	inventory?: Inventory;
+	checkOwner?: () => Promise<void>;
 }
 
 interface PlannedCopy {
 	relativePath: string;
+	layer: LibraryLayer;
 	state: CopyFileState;
 }
 
 // At most eight comparison file handles and eight 1 MiB read buffers at once.
 const COPY_PLAN_CONCURRENCY = 4;
+
+function layerFor(active: ActiveProject, relative: string): LibraryLayer {
+	return active.inventory ? fileLayer(active.inventory, relative) : {root: active.context.libraryPath};
+}
+
+function checkProfileSelection(config: RepoLibConfig, project: string, options: WorkflowOptions) {
+	const expected = options.selectedProject?.activeProfile;
+	if (expected !== undefined && (projectProfiles(config, project).find(entry => entry.active)?.id ?? '') !== expected)
+		throw new RepoLibError('The active profile changed. Reload the project before continuing.');
+}
+
+async function checkoutGuard(root: string, libraryRoot: string) {
+	const library = await readDirectoryIdentity(libraryRoot, 'Library');
+	const checkout = await readDirectoryIdentity(root, 'Checkout');
+	const marker = path.join(root, '.git');
+	const git = await lstat(marker, {bigint: true});
+	return async () => {
+		await assertSafePath(root, root, {allowRoot: true, allowMissing: false});
+		const now = await readDirectoryIdentity(root, 'Checkout');
+		const metadata = await lstat(marker, {bigint: true});
+		const storage = await readDirectoryIdentity(libraryRoot, 'Library');
+		if (storage.dev !== library.dev || storage.ino !== library.ino)
+			throw new RepoLibError('The library directory changed during review. Reload the project and try again.');
+		if (
+			now.dev !== checkout.dev ||
+			now.ino !== checkout.ino ||
+			metadata.dev !== git.dev ||
+			metadata.ino !== git.ino ||
+			(git.isFile() && (git.ctimeNs !== metadata.ctimeNs || git.size !== metadata.size))
+		) {
+			throw new RepoLibError('The selected checkout changed during review. Reload the project and try again.');
+		}
+	};
+}
 
 function expandHome(input: string): string {
 	if (input === '~') {
@@ -290,7 +370,6 @@ async function selectRemote(
 async function activeProject(
 	ui: WorkflowUi,
 	options: WorkflowOptions,
-	includeTrackedFiles = false,
 ): Promise<ActiveProject<Omit<ProjectContext, 'nestedProjects'>>> {
 	ui.signal?.throwIfAborted();
 	let config = await loadConfig(options);
@@ -299,19 +378,20 @@ async function activeProject(
 	const gitRoot = await findGitRoot(cwd, ui.signal);
 	checkSelectedProject(options, config, gitRoot);
 	const relativePath = relativeProjectPath(config, gitRoot);
+	checkProfileSelection(config, relativePath, options);
 	// Validate native containment before a lexical mapping can pair one project's
 	// payload paths with a distinct Unicode-folding sibling's Git index.
 	await assertSafePath(config.worktreeRoot, gitRoot, {allowRoot: true, allowMissing: false});
 	await assertRegisteredProjectIdentity(config, relativePath);
 	const paths = projectPaths(config, relativePath);
+	const checkOwner = await checkoutGuard(gitRoot, config.libraryRoot);
 
 	await assertLibraryProjectPath(config, paths.libraryPath);
 	ui.signal?.throwIfAborted();
 	await mkdir(paths.libraryPath, {recursive: true, mode: 0o700});
-	const [remotes, markerUrl, trackedFiles] = await drainAll([
+	const [remotes, markerUrl] = await drainAll([
 		getRemotes({gitRoot}, ui.signal),
 		readRemoteMarker(paths.libraryPath),
-		includeTrackedFiles ? getTrackedFileSet({gitRoot}, ui.signal) : Promise.resolve(undefined),
 	] as const);
 	ui.signal?.throwIfAborted();
 	let remoteUrl = markerUrl;
@@ -346,6 +426,7 @@ async function activeProject(
 	ui.signal?.throwIfAborted();
 	await assertLibraryProjectPath(config, paths.libraryPath);
 	if (!isRegisteredProject(config, relativePath)) {
+		await using _lock = await lockWorkspace(options);
 		config = await saveConfig({...config, projects: [...config.projects, relativePath]}, options, config);
 	}
 
@@ -356,8 +437,8 @@ async function activeProject(
 			...paths,
 			gitRoot,
 		},
+		checkOwner,
 		...(remoteUrl === undefined ? {} : {remoteUrl}),
-		...(trackedFiles === undefined ? {} : {trackedFiles}),
 	};
 }
 
@@ -703,6 +784,7 @@ export async function cloneRepositoryWorkflow(
 		await verifyCheckout();
 		await assertLibraryProjectPath(fresh, paths.libraryPath);
 		await writeRemoteMarker(paths.libraryPath, origin, {exclusive: true});
+		await using _lock = await lockWorkspace(options);
 		await saveConfig({...fresh, projects: [...fresh.projects, name]}, options, fresh);
 		ui.success(`Cloned and registered "${name}".`);
 		return name;
@@ -721,7 +803,11 @@ export async function cloneRepositoryWorkflow(
 async function currentProjectConfig(
 	active: ActiveProject<Omit<ProjectContext, 'nestedProjects'>>,
 ): Promise<RepoLibConfig> {
+	await active.checkOwner?.();
 	const current = await loadConfig(active.options);
+	const project = active.context.relativePath;
+	if (!isDeepStrictEqual(projectProfiles(current, project), projectProfiles(active.config, project)))
+		throw new RepoLibError('The profiles changed during review. Reload the project and try again.');
 	if (
 		current.libraryRoot !== active.config.libraryRoot ||
 		current.worktreeRoot !== active.config.worktreeRoot ||
@@ -739,14 +825,16 @@ async function withProjectBoundaries(
 	signal?: AbortSignal,
 ): Promise<ActiveProject> {
 	const config = await currentProjectConfig(active);
-	return {
-		...active,
-		config,
-		context: {
-			...active.context,
-			nestedProjects: await getProjectBoundaries(config, active.context.relativePath, signal),
-		},
+	const context = {
+		...active.context,
+		nestedProjects: await getProjectBoundaries(config, active.context.relativePath, signal),
 	};
+	const state: ActiveProject = {...active, config, context};
+	if (projectProfiles(config, context.relativePath).length) {
+		await assertLibraryProjectPath(config, context.libraryPath);
+		state.inventory = await inventory(config, context, signal);
+	}
+	return state;
 }
 
 function nestedRoots(context: ProjectContext, kind: 'worktree' | 'library'): string[] {
@@ -755,6 +843,7 @@ function nestedRoots(context: ProjectContext, kind: 'worktree' | 'library'): str
 
 async function assertLibraryProjectPath(config: RepoLibConfig, libraryPath: string): Promise<void> {
 	await assertSafePath(config.libraryRoot, config.libraryRoot, {allowRoot: true});
+	await assertOutsideGitAdministration(config.libraryRoot, true);
 	// Worktree traversal may start at a Git root. The library has no such exception.
 	if (await hasGitProjectBoundary(config.libraryRoot)) {
 		throw new RepoLibError(
@@ -788,13 +877,14 @@ async function assertCopyPlanBoundaries(
 	if (copies.length === 0) return;
 	const isTracked = createTrackedPathMatcher(await getTrackedFileSet(context, ui.signal));
 	ui.signal?.throwIfAborted();
-	for (const {relativePath} of copies) {
+	for (const {relativePath, layer} of copies) {
 		if (isTracked(relativePath)) {
 			throw new RepoLibError(
 				`Cannot copy "${relativePath}" because it or an ancestor became tracked while preparing synchronization. No payload files were copied; completed registration, Git updates and pruning remain. Retry after other Git operations have stopped.`,
 			);
 		}
-		for (const root of [context.worktreePath, context.libraryPath]) {
+		if (layer.profile) await assertLayer(config, layer);
+		for (const root of new Set([context.worktreePath, context.libraryPath, layer.root])) {
 			ui.signal?.throwIfAborted();
 			const target = path.join(root, fromPortablePath(relativePath));
 			await assertSafePath(root, target);
@@ -807,52 +897,80 @@ async function assertCopyPlanBoundaries(
 	}
 }
 
+function copyLocations(active: ActiveProject, copy: PlannedCopy, restoring: boolean) {
+	const local = fromPortablePath(copy.relativePath);
+	const library = copy.layer.root;
+	const {worktreePath} = active.context;
+	const sourceRoot = restoring ? library : worktreePath;
+	const destinationRoot = restoring ? worktreePath : library;
+	return {
+		sourceRoot,
+		destinationRoot,
+		source: path.join(sourceRoot, local),
+		destination: path.join(destinationRoot, local),
+	};
+}
+
 async function applyCopyPlan(
 	ui: WorkflowUi,
 	active: ActiveProject,
 	plan: readonly PlannedCopy[],
-	sourceRoot: string,
-	destinationRoot: string,
+	restoring: boolean,
 	cleanup?: () => Promise<void>,
 ): Promise<string[]> {
 	ui.signal?.throwIfAborted();
+	await active.checkOwner?.();
 	await assertCopyPlanBoundaries(ui, active.config, active.context, plan);
-	// Check the entire approved plan before publishing its first file. The
-	// atomic copy helper rechecks each individual pair during publication.
-	for (const {relativePath, state} of plan) {
+	for (const copy of plan) {
 		ui.signal?.throwIfAborted();
-		const localPath = fromPortablePath(relativePath);
-		await assertCopyState(path.join(sourceRoot, localPath), path.join(destinationRoot, localPath), state);
-	}
-	if (cleanup) {
-		await cleanup();
-		// Rechecking and applying a large cleanup can outlive the earlier index check.
-		if (plan.length) await assertCopyPlanBoundaries(ui, active.config, active.context, plan);
+		const {source, destination} = copyLocations(active, copy, restoring);
+		await assertCopyState(source, destination, copy.state);
 	}
 	const copied: string[] = [];
-	for (const {relativePath, state} of plan) {
-		ui.signal?.throwIfAborted();
-		await assertLibraryProjectPath(active.config, active.context.libraryPath);
-		const localPath = fromPortablePath(relativePath);
-		await copyFileAtomic(
-			path.join(sourceRoot, localPath),
-			path.join(destinationRoot, localPath),
-			destinationRoot,
-			state,
-			sourceRoot,
-		);
-		copied.push(relativePath);
+	try {
+		if (cleanup) {
+			await cleanup();
+			if (plan.length) await assertCopyPlanBoundaries(ui, active.config, active.context, plan);
+		}
+		for (const copy of plan) {
+			ui.signal?.throwIfAborted();
+			await active.checkOwner?.();
+			await assertLibraryProjectPath(active.config, active.context.libraryPath);
+			if (copy.layer.profile) await assertLayer(active.config, copy.layer);
+			const {source, destination, sourceRoot, destinationRoot} = copyLocations(active, copy, restoring);
+			await copyFileAtomic(source, destination, destinationRoot, copy.state, sourceRoot);
+			copied.push(copy.relativePath);
+		}
+		return copied;
+	} catch (error) {
+		if (copied.length) ui.warn(`Already copied (${copied.length})\n${copied.join('\n')}`);
+		throw error;
 	}
-	return copied;
 }
 
 type CopySelection =
-	| {direction: 'store'; bulkAdditions?: ReadonlySet<string>}
+	| {direction: 'store'; bulkAdditions?: ReadonlySet<string>; discoveryOnly?: boolean}
 	| {direction: 'restore'; isTracked(path: string): boolean; skipped: string[]};
 
 interface PendingCleanup {
-	files: ReadonlyMap<string, FileState>;
+	files: ReadonlyMap<string, {state: FileState; relative: string; layer: LibraryLayer}>;
 	apply(selected?: ReadonlySet<string>): Promise<void>;
+}
+
+async function previewContents(
+	beforePath: string,
+	before: FileState | null | undefined,
+	afterPath: string | undefined,
+	after: FileState | null | undefined,
+	signal: AbortSignal,
+): Promise<ReviewContents> {
+	const sizes = {beforeBytes: before ? Number(before.size) : null, afterBytes: after ? Number(after.size) : null};
+	if ((sizes.beforeBytes ?? 0) > maxReviewBytes || (sizes.afterBytes ?? 0) > maxReviewBytes)
+		return {kind: 'large', ...sizes};
+	const oldText = before ? await readReviewText(beforePath, before, signal) : '';
+	const newText = after && afterPath ? await readReviewText(afterPath, after, signal) : '';
+	if (oldText === null || newText === null) return {kind: 'binary', ...sizes};
+	return {kind: 'text', before: oldText, after: newText, ...sizes};
 }
 
 function reviewFileReader(
@@ -867,10 +985,13 @@ function reviewFileReader(
 		const removal = cleanup?.files.get(relative);
 		if (!copy && !removal) throw new RepoLibError('File is outside the current review.');
 		const {context} = active;
-		const local = fromPortablePath(relative);
-		const source = path.join(plan.sourceRoot, local);
-		const destination = path.join(plan.destinationRoot, local);
-		const stored = path.join(context.libraryPath, local);
+		const file = removal?.relative ?? relative;
+		const layer = (copy ?? removal)!.layer;
+		const local = fromPortablePath(file);
+		const stored = path.join(layer.root, local);
+		const {source, destination} = copy
+			? copyLocations(active, copy, plan.direction === 'restore')
+			: {source: stored, destination: stored};
 		const check = async () => {
 			signal.throwIfAborted();
 			const config = await currentProjectConfig(active);
@@ -881,29 +1002,44 @@ function reviewFileReader(
 			if (createNestedProjectMatcher(children.map(child => child.worktreePath))(worktreeFile)) {
 				throw new RepoLibError('File now belongs to a nested project.');
 			}
-			for (const root of [context.worktreePath, context.libraryPath]) {
+			await assertLayer(config, layer);
+			for (const root of new Set([context.worktreePath, context.libraryPath, layer.root])) {
 				const target = path.join(root, local);
 				if (await crossesNestedGitWorktree(root, target))
 					throw new RepoLibError('File now belongs to a nested project.');
-				if (copy || root === context.libraryPath) await assertSafePath(root, target);
+				if (copy || root !== context.worktreePath) await assertSafePath(root, target);
 			}
 			const tracked = createTrackedPathMatcher(await getTrackedFileSet(context, signal));
-			if (tracked(relative) !== Boolean(removal)) throw new RepoLibError('File tracking changed during review.');
+			if (tracked(file) !== Boolean(removal)) throw new RepoLibError('File tracking changed during review.');
 			if (copy) await assertCopyState(source, destination, copy.state);
 			signal.throwIfAborted();
 		};
 		await check();
-		const before = removal ?? copy?.state.destination;
-		const after = copy?.state.source;
-		const sizes = {beforeBytes: before ? Number(before.size) : null, afterBytes: after ? Number(after.size) : null};
-		if ((sizes.beforeBytes ?? 0) > maxReviewBytes || (sizes.afterBytes ?? 0) > maxReviewBytes)
-			return {kind: 'large', ...sizes};
-		const oldText = before ? await readReviewText(removal ? stored : destination, before, signal) : '';
-		const newText = after ? await readReviewText(source, after, signal) : '';
+		const result = await previewContents(
+			removal ? stored : destination,
+			removal?.state ?? copy?.state.destination,
+			source,
+			copy?.state.source,
+			signal,
+		);
 		await check();
-		if (oldText === null || newText === null) return {kind: 'binary', ...sizes};
-		return {kind: 'text', before: oldText, after: newText, ...sizes};
+		return result;
 	};
+}
+
+/** A profile switch cannot safely replace a directory with a file.
+ * Check the other environments before introducing such a conflict. */
+async function checkProfilePath(active: ActiveProject, file: string, layer: LibraryLayer) {
+	if (!active.inventory) return;
+	for (const other of libraryLayers(active.config, active.context)) {
+		if (layer.root === other.root) continue;
+		await assertLayer(active.config, other);
+		const existing = await inspectProfileFile(other.root, file);
+		if (layer.profile && !other.profile && existing.state)
+			throw new RepoLibError(
+				`A shared version of “${file}” appeared. Review the sync again before adding a private copy.`,
+			);
+	}
 }
 
 /** Drain read-only inspections in input order before prompting or publishing. */
@@ -915,9 +1051,18 @@ async function syncCopies(
 	cleanup?: PendingCleanup,
 ): Promise<Pick<SyncSummary, 'copied' | 'notSelected'>> {
 	const {libraryPath, worktreePath} = active.context;
+	if (active.inventory && !ui.reviewSync && files.length) {
+		const shared = files.filter(file => !layerFor(active, file).profile);
+		ui.info(
+			`Active profile · ${active.inventory.view.current}. ${shared.length} shared, ${files.length - shared.length} profile-specific.`,
+		);
+		if (selection.direction === 'store' && shared.length)
+			ui.warn('Changes to shared copies affect every profile without an override.');
+	}
 	const restoring = selection.direction === 'restore';
-	const sourceRoot = restoring ? libraryPath : worktreePath;
-	const destinationRoot = restoring ? worktreePath : libraryPath;
+	const reviewLibrary = active.inventory ? active.config.libraryRoot : libraryPath;
+	const sourceRoot = restoring ? reviewLibrary : worktreePath;
+	const destinationRoot = restoring ? worktreePath : reviewLibrary;
 	await assertLibraryProjectPath(active.config, libraryPath);
 	const inspected = await mapConcurrent(
 		files,
@@ -925,11 +1070,16 @@ async function syncCopies(
 		async relativePath => {
 			ui.signal?.throwIfAborted();
 			const local = fromPortablePath(relativePath);
-			const source = path.join(sourceRoot, local);
-			const destination = path.join(destinationRoot, local);
-			await assertSafePath(sourceRoot, source, {allowMissing: false});
-			await assertSafePath(destinationRoot, destination);
+			const layer = layerFor(active, relativePath);
+			const from = restoring ? layer.root : worktreePath;
+			const to = restoring ? worktreePath : layer.root;
+			const source = path.join(from, local);
+			const destination = path.join(to, local);
+			if (layer.profile) await assertLayer(active.config, layer);
+			await assertSafePath(from, source, {allowMissing: false});
+			await assertSafePath(to, destination);
 			if (
+				(layer.profile && (await crossesNestedGitWorktree(layer.root, path.join(layer.root, local)))) ||
 				(restoring && selection.isTracked(relativePath)) ||
 				(await crossesNestedGitWorktree(worktreePath, path.join(worktreePath, local))) ||
 				(await crossesNestedGitWorktree(libraryPath, path.join(libraryPath, local)))
@@ -941,8 +1091,12 @@ async function syncCopies(
 			}
 			// Approval and publication must use the same destination snapshot.
 			const state = await captureCopyState(source, destination);
+			if (!restoring && !state.destination) await checkProfilePath(active, relativePath, layer);
+			if (!restoring && selection.discoveryOnly && state.destination) {
+				throw new RepoLibError('A discovered file is already in the library. Run discovery again.');
+			}
 			if (state.destination?.size === state.source.size && (await filesEqual(source, destination, ui.signal))) return;
-			return {relativePath, state};
+			return {relativePath, state, layer};
 		},
 		ui.signal,
 	);
@@ -969,13 +1123,27 @@ async function syncCopies(
 			replace: differing,
 			removeFromLibrary: removals,
 		};
+		if (active.inventory) {
+			const labels = changed.map(item => [
+				item.relativePath,
+				`${item.relativePath} · ${item.layer.profile?.name ?? SHARED}`,
+			]);
+			for (const key of removals) {
+				const removal = cleanup!.files.get(key)!;
+				labels.push([key, `${removal.relative} · ${removal.layer.profile?.name ?? SHARED}`]);
+			}
+			review.labels = Object.fromEntries(labels);
+			review.notice = `Active profile · ${active.inventory.view.current}. Shared copies apply to every profile without its own version. Each removal affects only the named library copy.`;
+		}
 		const approved = await ui.reviewSync(review, reviewFileReader(active, changed, review, cleanup));
 		if (approved === false) throw new CancelledError('Sync cancelled before changing any private files.');
 		if (approved !== true) {
 			if (!isReviewSelection(review, approved)) throw new RepoLibError('Choose files from the current sync review.');
 			if (approved.length < changed.length + removals.length) {
 				const selected = new Set(approved);
-				notSelected = [...review.create, ...review.replace, ...removals].filter(file => !selected.has(file));
+				notSelected = [...review.create, ...review.replace, ...removals]
+					.filter(file => !selected.has(file))
+					.map(file => (review.labels && Object.hasOwn(review.labels, file) ? review.labels[file]! : file));
 				changed = changed.filter(copy => selected.has(copy.relativePath));
 				removals = removals.filter(file => selected.has(file));
 				selectedRemovals = new Set(removals);
@@ -994,21 +1162,26 @@ async function syncCopies(
 			if (!restoring)
 				throw new CancelledError('Cancelled; no payload files were copied. Completed registration and pruning remain.');
 			throw new CancelledError(
-				active.remoteUrl === undefined
+				!active.gitUpdated
 					? 'Cancelled; no payload files were restored.'
 					: 'Cancelled; Git was updated, but no payload files were restored.',
 			);
 		}
 	}
+	if (!changed.length && !removals.length) return {copied: []};
+	await using _lock = await lockWorkspace(active.options);
+	const current = await currentProjectConfig(active);
 	const bulk = selection.direction === 'store' && selection.bulkAdditions?.size;
-	if ((changed.length || removals.length) && (ui.reviewSync || differing.length || bulk)) {
-		const current = await currentProjectConfig(active);
-		const children = ui.reviewSync
-			? await getProjectBoundaries(current, active.context.relativePath, ui.signal)
-			: getNestedProjects(current, active.context.relativePath);
+	if (ui.reviewSync || active.inventory || differing.length || bulk) {
+		await active.verifyRestore?.();
+		const children =
+			ui.reviewSync || active.inventory
+				? await getProjectBoundaries(current, active.context.relativePath, ui.signal)
+				: getNestedProjects(current, active.context.relativePath);
 		const isProtected = createNestedProjectMatcher(children.map(child => child.worktreePath));
 		for (const relative of [...changed.map(file => file.relativePath), ...removals]) {
-			if (isProtected(path.join(worktreePath, fromPortablePath(relative)))) {
+			const file = cleanup?.files.get(relative)?.relative ?? relative;
+			if (isProtected(path.join(worktreePath, fromPortablePath(file)))) {
 				throw new RepoLibError(`"${relative}" now belongs to a nested project. Review the sync again.`);
 			}
 		}
@@ -1032,68 +1205,114 @@ async function syncCopies(
 			}
 		}
 	}
-	const checkCleanup =
-		cleanup && (changed.length || removals.length) && selectedRemovals?.size !== 0
-			? () => cleanup.apply(selectedRemovals)
-			: undefined;
-	const copied = await applyCopyPlan(ui, active, changed, sourceRoot, destinationRoot, checkCleanup);
+	const checkCleanup = cleanup && selectedRemovals?.size !== 0 ? () => cleanup.apply(selectedRemovals) : undefined;
+	if (active.inventory) {
+		const fresh = await inventory(current, active.context, ui.signal);
+		for (const {relativePath, layer, state} of changed) {
+			if (!restoring && !state.destination) await checkProfilePath(active, relativePath, layer);
+			if (fileLayer(fresh, relativePath).root !== layer.root)
+				throw new RepoLibError('A file changed profile ownership during review. Review the sync again.');
+		}
+	}
+	const copied = await applyCopyPlan(ui, active, changed, restoring, checkCleanup);
 	return notSelected.length ? {copied, notSelected} : {copied};
 }
 
-/** CLI prunes before scanning. Desktop stages the exact removals for the file review. */
+/** A tracked path can have multiple independent copies, each with its own review key. */
 async function scanForSync(ui: WorkflowUi, active: ActiveProject) {
 	const {context, config} = active;
+	// The legacy CLI can prune immediately. Reviewed removals take the lock after approval instead.
+	await using _lock = !ui.reviewSync && !active.inventory ? await lockWorkspace(active.options) : undefined;
+	if (_lock) await currentProjectConfig(active);
 	const tracked = await getTrackedFileSet(context, ui.signal);
 	ui.signal?.throwIfAborted();
 	await assertLibraryProjectPath(config, context.libraryPath);
-	const excludedRoots = nestedRoots(context, 'library');
-	const args = [excludedRoots, context.worktreePath, ui.signal] as const;
-	let pending: PendingCleanup | undefined;
-	let cleanup;
-	if (ui.reviewSync) {
-		const preview = await planTrackedLibraryCleanup(context.libraryPath, tracked, ...args);
-		const removed: string[] = [];
-		cleanup = {skipped: preview.skipped, removed};
-		pending = {
-			files: preview.files,
-			async apply(selected) {
-				const freshIndex = await getTrackedFileSet(context, ui.signal);
-				await assertLibraryProjectPath(config, context.libraryPath);
-				// A full review detects new cleanup candidates. A partial review owns only its checked removals.
-				const candidates = selected ? new Set([...selected].filter(file => freshIndex.has(file))) : freshIndex;
-				const approved = selected ? new Map([...preview.files].filter(([file]) => selected.has(file))) : preview.files;
-				const fresh = await planTrackedLibraryCleanup(context.libraryPath, candidates, ...args);
-				assertSameCleanupPlan(approved, fresh.files);
-				if (!approved.size) return;
-				const result = await removeTrackedLibraryPaths(
-					context.libraryPath,
-					new Set(approved.keys()),
-					...args,
-					approved,
-				);
-				for (const file of result.removed) removed.push(file);
-				if (removed.length !== approved.size)
-					throw new RepoLibError(
-						'Library paths changed while applying the approved removals. Review the remaining changes.',
-					);
-			},
-		};
-	} else {
-		cleanup = await removeTrackedLibraryPaths(context.libraryPath, tracked, ...args);
+	const layers = libraryLayers(config, context);
+	const removed: string[] = [];
+	const skipped: string[] = [];
+	const args = (layer: LibraryLayer) =>
+		[layerExclusions(context, layer.root), context.worktreePath, ui.signal] as const;
+	const filesForCleanup = new Map<string, {state: FileState; relative: string; layer: LibraryLayer}>();
+	const describe = (layer: LibraryLayer, file: string) => (layer.profile ? `${file} · ${layer.profile.name}` : file);
+	for (const layer of layers) {
+		if (layer.profile) await assertLayer(config, layer);
+		// Profile cleanups also need an explicit CLI decision before pruning other environments.
+		if (ui.reviewSync || active.inventory) {
+			const preview = await planTrackedLibraryCleanup(layer.root, tracked, ...args(layer));
+			for (const [relative, state] of preview.files)
+				filesForCleanup.set(removalKey(layer, relative), {state, relative, layer});
+			for (const entry of preview.skipped) skipped.push(`${describe(layer, entry.relativePath)} (${entry.reason})`);
+		} else {
+			const cleanup = await removeTrackedLibraryPaths(layer.root, tracked, ...args(layer));
+			removed.push(...cleanup.removed);
+			for (const entry of cleanup.skipped) skipped.push(`${entry.relativePath} (${entry.reason})`);
+		}
 	}
-	const payload = await walkRegularFiles(
-		context.libraryPath,
-		{excludedRoots, mirrorRoot: context.worktreePath},
-		ui.signal,
-	);
-	const skipped = [...cleanup.skipped, ...payload.skipped].map(item => `${item.relativePath} (${item.reason})`);
+	const pending: PendingCleanup | undefined =
+		ui.reviewSync || active.inventory
+			? {
+					files: filesForCleanup,
+					async apply(selected) {
+						const freshIndex = await getTrackedFileSet(context, ui.signal);
+						await assertLibraryProjectPath(config, context.libraryPath);
+						const approvedLayers = [];
+						for (const layer of layers) {
+							if (layer.profile) await assertLayer(config, layer);
+							const approved = new Map<string, FileState>();
+							for (const [key, file] of filesForCleanup)
+								if (file.layer === layer && (!selected || selected.has(key))) approved.set(file.relative, file.state);
+							const candidates = selected
+								? new Set([...approved.keys()].filter(file => freshIndex.has(file)))
+								: freshIndex;
+							const fresh = await planTrackedLibraryCleanup(layer.root, candidates, ...args(layer));
+							assertSameCleanupPlan(approved, fresh.files);
+							if (approved.size) approvedLayers.push({layer, approved});
+						}
+						for (const {layer, approved} of approvedLayers) {
+							await active.checkOwner?.();
+							await assertLayer(config, layer);
+							const result = await removeTrackedLibraryPaths(
+								layer.root,
+								new Set(approved.keys()),
+								...args(layer),
+								approved,
+							);
+							for (const file of result.removed) removed.push(describe(layer, file));
+							if (result.removed.length !== approved.size)
+								throw new RepoLibError(
+									'Library paths changed while applying the approved removals. Review the remaining changes.',
+								);
+						}
+					},
+				}
+			: undefined;
+	if (active.inventory && !ui.reviewSync && filesForCleanup.size) {
+		ui.warn(
+			`Git now tracks these stored copies:\n${[...filesForCleanup.values()].map(file => describe(file.layer, file.relative)).join('\n')}`,
+		);
+		if (!(await ui.confirm('Remove these tracked library copies before syncing?'))) throw new CancelledError();
+	}
+	const payload =
+		active.inventory ??
+		(await walkRegularFiles(
+			context.libraryPath,
+			{excludedRoots: nestedRoots(context, 'library'), mirrorRoot: context.worktreePath},
+			ui.signal,
+		));
+	for (const item of payload.skipped) skipped.push(`${item.relativePath} (${item.reason})`);
 	const isTracked = createTrackedPathMatcher(tracked);
 	const files = pending ? payload.files.filter(file => !isTracked(file)) : payload.files;
-	return {isTracked, files, removed: cleanup.removed, skipped, pending};
+	return {isTracked, files, removed, skipped, pending};
 }
 
 export async function initWorkflow(ui: WorkflowUi, options: WorkflowOptions = {}): Promise<RepoLibConfig> {
 	ui.signal?.throwIfAborted();
+	// A configuration now owns the only mapping between profile names and saved versions.
+	// Even if it cannot be loaded, saveConfig below refuses to replace an existing entry.
+	if (await loadConfig(options).catch(() => undefined))
+		throw new RepoLibError(
+			'A workspace is already configured. To initialize a separate workspace, choose a new REPO_LIB_CONFIG path. Keep the current configuration and library together.',
+		);
 	ui.warn('The repo-lib library is plaintext storage. Keep it private and never commit or publish it.');
 	const mode = await ui.select('How should the library be created?', [
 		{label: 'Create an empty library', value: 'empty'},
@@ -1107,7 +1326,7 @@ export async function initWorkflow(ui: WorkflowUi, options: WorkflowOptions = {}
 
 	const baseConfig = await createConfig({libraryRoot, worktreeRoot, projects: []});
 	await assertConfigOutsideRoots(baseConfig, options);
-	await assertOutsideGitAdministration(baseConfig.libraryRoot);
+	await assertOutsideGitAdministration(baseConfig.libraryRoot, true);
 	await assertOutsideGitAdministration(baseConfig.worktreeRoot);
 	ui.signal?.throwIfAborted();
 	const worktreeIdentity = await ensureDirectory(baseConfig.worktreeRoot, 'Worktree directory');
@@ -1232,7 +1451,7 @@ export async function initWorkflow(ui: WorkflowUi, options: WorkflowOptions = {}
 		let config: RepoLibConfig;
 		try {
 			await assertInitDirectoryIdentity(baseConfig.worktreeRoot, worktreeIdentity, 'Worktree directory');
-			config = await saveConfig({...baseConfig, projects}, options);
+			config = await saveConfig({...baseConfig, projects}, options, null);
 		} catch (error) {
 			// The published path can already contain files from another writer.
 			// A configuration failure must not recursively delete that directory.
@@ -1272,7 +1491,7 @@ export async function addWorkflow(
 	if (pathsToAdd.length === 0) {
 		throw new RepoLibError('repo-lib add requires at least one file or directory.', 2);
 	}
-	const active = await withProjectBoundaries(await activeProject(ui, options, true), ui.signal);
+	const active = await withProjectBoundaries(await activeProject(ui, options), ui.signal);
 	const cwd = await canonicalizePath(await withCwd(options));
 	const selected = pathsToAdd.map(value => path.resolve(cwd, value));
 	const collected = await collectSelectedFiles(
@@ -1282,7 +1501,7 @@ export async function addWorkflow(
 		ui.signal,
 		active.context.libraryPath,
 	);
-	const tracked = active.trackedFiles!;
+	const tracked = await getTrackedFileSet(active.context, ui.signal);
 	const isTracked = createTrackedPathMatcher(tracked);
 	const eligible = collected.files.filter(file => !isTracked(file));
 	const skippedTracked = collected.files.filter(file => isTracked(file));
@@ -1323,6 +1542,15 @@ export async function pushWorkflow(
 	includeAll: boolean,
 	options: WorkflowOptions = {},
 ): Promise<SyncSummary> {
+	return storeWorkflow(ui, options, includeAll ? 'all' : 'refresh');
+}
+
+/** Discovery never refreshes known files or proposes a tracked-file cleanup. */
+export async function discoverWorkflow(ui: WorkflowUi, options: WorkflowOptions = {}): Promise<SyncSummary> {
+	return storeWorkflow(ui, options, 'discover');
+}
+
+async function storeWorkflow(ui: WorkflowUi, options: WorkflowOptions, mode: 'all' | 'refresh' | 'discover') {
 	const registered = await activeProject(ui, options);
 	if (registered.remoteUrl === undefined) {
 		ui.warn('This project has no remote. Tracked source code is not backed up by repo-lib.');
@@ -1334,7 +1562,16 @@ export async function pushWorkflow(
 
 	// Human approval can outlive an index snapshot. Pruning must use membership
 	// read after registration/confirmation, especially when a file was untracked.
-	const {isTracked, files, removed, skipped, pending} = await scanForSync(ui, active);
+	const {isTracked, files, removed, skipped, pending} =
+		mode === 'discover'
+			? {
+					isTracked: createTrackedPathMatcher(await getTrackedFileSet(active.context, ui.signal)),
+					files: [],
+					removed: [],
+					skipped: [] as string[],
+					pending: undefined,
+				}
+			: await scanForSync(ui, active);
 	const candidates = new Map<string, string>();
 	for (const file of files) {
 		ui.signal?.throwIfAborted();
@@ -1351,7 +1588,7 @@ export async function pushWorkflow(
 	const newlyDiscovered: string[] = [];
 	let newlyDiscoveredBytes = 0;
 
-	if (includeAll) {
+	if (mode !== 'refresh') {
 		const {worktreePath, libraryPath} = active.context;
 		const isWithinNestedProject = createNestedProjectMatcher(nestedRoots(active.context, 'worktree'));
 		const discovered = await getUntrackedNonIgnoredFiles(active.context, ui.signal, {
@@ -1363,6 +1600,7 @@ export async function pushWorkflow(
 		for (const relativePath of discovered) {
 			ui.signal?.throwIfAborted();
 			if (isReservedPayloadPath(relativePath)) continue;
+			if (mode === 'discover' && active.inventory?.owners.has(payloadPathIdentity(relativePath))) continue;
 			const identity = payloadPathIdentity(relativePath);
 			// Known payload receives the shared refresh checks below. Only new
 			// candidates need this additional bulk-discovery preview validation.
@@ -1386,6 +1624,12 @@ export async function pushWorkflow(
 			) {
 				skipped.push(`${relativePath} (nested-project)`);
 				continue;
+			}
+			if (mode === 'discover') {
+				const root = layerFor(active, relativePath).root;
+				const destination = path.join(root, local);
+				await assertSafePath(root, destination);
+				if ((await getPathType(destination)) !== 'missing') continue;
 			}
 			const type = await getPathType(source);
 			if (type !== 'file') {
@@ -1433,14 +1677,21 @@ export async function pushWorkflow(
 		ui,
 		active,
 		toCopy,
-		{direction: 'store', bulkAdditions: new Set(newlyDiscovered)},
+		{direction: 'store', bulkAdditions: new Set(newlyDiscovered), discoveryOnly: mode === 'discover'},
 		pending,
 	);
 
 	ui.signal?.throwIfAborted();
-	ui.success(
-		`Push complete: ${result.copied.length} copied, ${removed.length} tracked ${removed.length === 1 ? 'entry' : 'entries'} removed.`,
-	);
+	if (mode === 'discover') {
+		ui.success(
+			result.copied.length
+				? `Added ${result.copied.length} new untracked ${result.copied.length === 1 ? 'file' : 'files'}.`
+				: 'No new untracked, non-ignored files to add.',
+		);
+	} else
+		ui.success(
+			`Push complete: ${result.copied.length} copied, ${removed.length} tracked ${removed.length === 1 ? 'entry' : 'entries'} removed.`,
+		);
 	reportSkipped(ui, skipped);
 	return {...result, removed, skipped};
 }
@@ -1451,36 +1702,51 @@ export async function pullWorkflow(ui: WorkflowUi, options: WorkflowOptions = {}
 		ui.warn('This project has no remote. Git source will not be updated; only library payload can be restored.');
 	} else {
 		const source = registered.remoteUrl;
-		const approved = ui.reviewSync ? await inspectPullPreflight(registered.context, source, ui.signal) : undefined;
 		const verifySource = async () => {
 			const current = await currentProjectConfig(registered);
-			if (approved) {
-				await assertLibraryProjectPath(current, registered.context.libraryPath);
-				if ((await readRemoteMarker(registered.context.libraryPath)) !== source) {
-					throw new RepoLibError('The saved restore source changed. Review the Git update again.');
-				}
+			await assertLibraryProjectPath(current, registered.context.libraryPath);
+			if ((await readRemoteMarker(registered.context.libraryPath)) !== source) {
+				throw new RepoLibError('The saved restore source changed. Review the Git update again.');
 			}
 			return current;
 		};
-		if (approved) {
-			const prompt = `Fast-forward "${approved.branch}" in "${approved.root}" from "${approved.upstream}" at "${displayRemoteAddress(source)}"? A completed Git update stays in place if you cancel the private-file review.`;
-			if (!(await ui.confirm(prompt, 'Update tracked source')))
-				throw new CancelledError('Cancelled before updating Git.');
-			await verifySource();
-		}
-		await ui.busy('Pulling tracked source with Git (fast-forward only)', () =>
+		const result = await ui.busy('Checking the upstream branch', () =>
 			pullFastForward(
 				registered.context,
 				source,
 				ui.signal,
-				async () => {
-					const current = await verifySource();
-					return getNestedProjects(current, registered.context.relativePath).map(child => child.worktreePath);
-				},
-				approved,
+				async () =>
+					getNestedProjects(await verifySource(), registered.context.relativePath).map(child => child.worktreePath),
+				ui.reviewSync
+					? async update => {
+							const {branch, upstream, head, incoming, commits, changes} = update;
+							const prompt = [
+								`Fast-forward "${branch}" in "${update.root}" from "${upstream}" at "${displayRemoteAddress(source)}"?`,
+								`${commits} incoming ${commits === 1 ? 'commit' : 'commits'} · ${head.slice(0, 10)} → ${incoming.slice(0, 10)}`,
+								...changes,
+								'A completed Git update stays in place if you cancel the private-file review.',
+							].join('\n');
+							if (!(await ui.confirm(prompt, 'Update tracked source')))
+								throw new CancelledError('Cancelled before updating Git.');
+						}
+					: undefined,
+				() => lockWorkspace(registered.options),
 			),
 		);
-		if (ui.reviewSync) ui.info('Git fast-forward check completed. Any tracked source updates are in place.');
+		registered.gitUpdated = result.status === 'updated';
+		if (ui.reviewSync) {
+			registered.verifyRestore = async () => {
+				await verifySource();
+				await assertPullSnapshot(result, result.head, ui.signal);
+			};
+			ui.info(
+				result.status === 'updated'
+					? `Updated ${result.branch} to ${result.head.slice(0, 10)}. This Git update stays in place.`
+					: result.status === 'ahead'
+						? `${result.branch} is ahead of ${result.upstream}. Your local commits are unchanged.`
+						: `${result.branch} is already up to date with ${result.upstream}.`,
+			);
+		}
 	}
 
 	ui.signal?.throwIfAborted();
@@ -1497,6 +1763,13 @@ export async function pullWorkflow(ui: WorkflowUi, options: WorkflowOptions = {}
 }
 
 export async function listWorkflow(ui: WorkflowUi, options: WorkflowOptions = {}): Promise<string[]> {
+	return (await projectFilesWorkflow(ui, options)).files;
+}
+
+export async function projectFilesWorkflow(
+	ui: WorkflowUi,
+	options: WorkflowOptions = {},
+): Promise<{files: string[]; profile: ProfileView}> {
 	ui.signal?.throwIfAborted();
 	const config = await loadConfig(options);
 	await assertConfiguredRootsExist(config);
@@ -1504,14 +1777,7 @@ export async function listWorkflow(ui: WorkflowUi, options: WorkflowOptions = {}
 	checkSelectedProject(options, config, context.gitRoot);
 	context.nestedProjects = await getProjectBoundaries(config, context.relativePath, ui.signal, context.nestedProjects);
 	await assertLibraryProjectPath(config, context.libraryPath);
-	const payload = await walkRegularFiles(
-		context.libraryPath,
-		{
-			excludedRoots: nestedRoots(context, 'library'),
-			mirrorRoot: context.worktreePath,
-		},
-		ui.signal,
-	);
+	const payload = await inventory(config, context, ui.signal);
 	const visible: string[] = [];
 	for (const file of payload.files) {
 		ui.signal?.throwIfAborted();
@@ -1528,7 +1794,495 @@ export async function listWorkflow(ui: WorkflowUi, options: WorkflowOptions = {}
 			ui.info(file);
 		}
 	}
-	return visible;
+	const allowed = new Set(visible);
+	return {
+		files: visible,
+		profile: {
+			...payload.view,
+			shared: payload.view.shared.filter(file => allowed.has(file)),
+			overrides: payload.view.overrides.filter(file => allowed.has(file)),
+		},
+	};
+}
+
+/** Profile management is local. It never registers a new checkout, contacts a remote or changes Git. */
+async function profileProject(options: WorkflowOptions, signal?: AbortSignal) {
+	const config = await loadConfig(options);
+	await assertConfiguredRootsExist(config);
+	const context = await resolveCurrentProject(config, await withCwd(options), findGitRoot, signal);
+	checkSelectedProject(options, config, context.gitRoot);
+	checkProfileSelection(config, context.relativePath, options);
+	await assertLibraryProjectPath(config, context.libraryPath);
+	const active = await withProjectBoundaries(
+		{config, context, options, checkOwner: await checkoutGuard(context.gitRoot, config.libraryRoot)},
+		signal,
+	);
+	const state = active.inventory ?? (await inventory(config, active.context, signal));
+	return {active, state};
+}
+
+async function verifyProfileScope(active: ActiveProject, files: readonly string[], signal?: AbortSignal) {
+	signal?.throwIfAborted();
+	const config = await currentProjectConfig(active);
+	const {context} = active;
+	await assertLibraryProjectPath(config, context.libraryPath);
+	if (!files.length) return;
+	const nested = await getProjectBoundaries(config, context.relativePath, signal);
+	const isChild = createNestedProjectMatcher(nested.map(child => child.worktreePath));
+	const tracked = createTrackedPathMatcher(await getTrackedFileSet(context, signal));
+	for (const file of files) {
+		signal?.throwIfAborted();
+		const local = fromPortablePath(file);
+		if (isReservedPayloadPath(file) || tracked(file))
+			throw new RepoLibError(
+				`“${file}” is reserved or tracked by Git. Review tracked library copies with Refresh stored before managing profiles.`,
+			);
+		const worktree = path.join(context.worktreePath, local);
+		if (
+			isChild(worktree) ||
+			(await crossesNestedGitWorktree(context.worktreePath, worktree)) ||
+			(await crossesNestedGitWorktree(context.libraryPath, path.join(context.libraryPath, local)))
+		) {
+			throw new RepoLibError(`“${file}” belongs to a nested project. No profile changes can be applied here.`);
+		}
+		await assertSafePath(context.worktreePath, worktree);
+		await assertSafePath(context.libraryPath, path.join(context.libraryPath, local));
+	}
+}
+
+async function approveProfileChanges(
+	ui: WorkflowUi,
+	active: ActiveProject,
+	changes: readonly ProfileWrite[],
+	operation: NonNullable<SyncReview['profileChange']>['operation'],
+	label: string,
+	explanation: string,
+) {
+	if (!changes.length) return;
+	const {worktreePath} = active.context;
+	const {libraryRoot: libraryPath} = active.config;
+	const restoring = operation === 'switch';
+	const direction = restoring ? 'restore' : 'store';
+	const entries = new Map(changes.map(change => [change.before.file, change]));
+	const plan: SyncReview = {
+		direction,
+		sourceRoot: restoring ? libraryPath : worktreePath,
+		destinationRoot: restoring ? worktreePath : libraryPath,
+		create: [],
+		replace: [],
+		removeFromLibrary: [],
+		removeFromWorktree: [],
+		profileChange: {label, explanation, operation},
+	};
+	for (const {before, after} of changes) {
+		if (!after) (restoring ? plan.removeFromWorktree! : plan.removeFromLibrary).push(before.file);
+		else (before.state ? plan.replace : plan.create).push(before.file);
+	}
+	if (!ui.reviewSync) {
+		ui.warn(explanation);
+		for (const [action, paths] of [
+			['Create', plan.create],
+			['Replace', plan.replace],
+			['Remove from worktree', plan.removeFromWorktree!],
+			['Remove from library', plan.removeFromLibrary],
+		] as const) {
+			if (paths.length) ui.warn(`${action}\n${paths.map(file => JSON.stringify(file)).join('\n')}`);
+		}
+		if (!(await ui.confirm(label + '?'))) throw new CancelledError();
+		return;
+	}
+	const approved = await ui.reviewSync(plan, async (file, signal) => {
+		const change = entries.get(file);
+		if (!change) throw new RepoLibError('File is outside the current review.');
+		const {before, after} = change;
+		const check = async () => {
+			await verifyProfileScope(active, [file], signal);
+			for (const item of [before, after]) {
+				if (!item) continue;
+				if (item.root !== worktreePath) await assertLibraryProjectPath(active.config, item.root);
+				await verifyProfileFile(item);
+			}
+			signal.throwIfAborted();
+		};
+		await check();
+		const result = await previewContents(before.path, before.state, after?.path, after?.state, signal);
+		await check();
+		return result;
+	});
+	if (approved === false) throw new CancelledError('Cancelled before changing the profile or private files.');
+	if (approved !== true && !isReviewSelection(plan, approved))
+		throw new RepoLibError('Review the entire profile change before applying it.');
+}
+
+function assertNoHiddenVersions(state: Inventory) {
+	const unsafe = state.skipped.filter(item => item.reason === 'link' || item.reason === 'special');
+	if (unsafe.length)
+		throw new RepoLibError(
+			`Cannot safely change profiles with links or special files in storage. Check “${unsafe[0]!.relativePath}”.`,
+		);
+}
+
+async function switchProfile(
+	ui: WorkflowUi,
+	active: ActiveProject,
+	state: Inventory,
+	target: ProjectProfile | undefined,
+) {
+	const name = target?.name ?? SHARED;
+	if (state.primary.profile?.id === target?.id) {
+		ui.info(`“${name}” is already active. No files changed.`);
+		return;
+	}
+	const {config, context} = active;
+	const next = await inventory(config, context, ui.signal, target?.id ?? '');
+	assertNoHiddenVersions(state);
+	assertNoHiddenVersions(next);
+	const paths = sortPayloadPaths([...new Set([...state.view.overrides, ...next.view.overrides])]);
+	if (new Set(paths.map(payloadPathIdentity)).size !== paths.length)
+		throw new RepoLibError('Profile filenames differ only by spelling. Resolve ambiguous paths before switching.');
+	await verifyProfileScope(active, paths, ui.signal);
+	const changes: ProfileWrite[] = [];
+	const watched: ProfileFile[] = [];
+	const dirty: string[] = [];
+	const lookup = async (view: Inventory, file: string) => {
+		const layer = view.owners.get(payloadPathIdentity(file));
+		if (!layer) return;
+		const snapshot = await inspectProfileFile(layer.root, file);
+		if (!snapshot.state) throw new RepoLibError(`The stored version of “${file}” disappeared. Reload the project.`);
+		watched.push(snapshot);
+		return snapshot;
+	};
+	for (const file of paths) {
+		ui.signal?.throwIfAborted();
+		const previous = await lookup(state, file);
+		const after = await lookup(next, file);
+		const before = await inspectProfileFile(context.worktreePath, file);
+		watched.push(before);
+		// A user may have already prepared exactly the target environment.
+		if (after && (await matches(before, after, ui.signal))) continue;
+		if (!after && !before.state) continue;
+		if (before.state && (!previous || !(await matches(before, previous, ui.signal)))) {
+			dirty.push(file);
+			continue;
+		}
+		changes.push({before, ...(after && {after}), ...(previous && {previous})});
+	}
+	if (dirty.length)
+		throw new RepoLibError(
+			`Switch stopped to protect unsaved work. Refresh stored, move these files aside or restore the current profile first:\n${dirty.map(file => JSON.stringify(file)).join('\n')}`,
+		);
+	await approveProfileChanges(
+		ui,
+		active,
+		changes,
+		'switch',
+		`Switch to ${name}`,
+		`Switch from “${state.view.current}” to “${name}”. Apply all listed changes together. Files removed from the worktree stay saved in the outgoing profile. Other shared files and Git are unchanged.`,
+	);
+	const verifyLayers = async (recovering = false) => {
+		const current = await currentProjectConfig(active);
+		for (const layer of [state.primary, next.primary]) await assertLayer(current, layer);
+		if (!recovering) ui.signal?.throwIfAborted();
+	};
+	const verifyViews = async () => {
+		await verifyLayers();
+		for (const view of [state, next]) {
+			const now = await inventory(config, context, ui.signal, view.primary.profile?.id ?? '');
+			if (!isDeepStrictEqual(view.view, now.view) || !isDeepStrictEqual(view.skipped, now.skipped))
+				throw new RepoLibError('Profile files changed during review. Reload the project and try again.');
+		}
+	};
+	await using _lock = await lockWorkspace(active.options);
+	await verifyViews();
+	await verifyProfileScope(active, paths, ui.signal);
+	for (const file of watched) await verifyProfileFile(file);
+	const profiles = config.profiles!.map(item =>
+		payloadPathIdentity(item.project) === payloadPathIdentity(context.relativePath)
+			? {...item, active: item.id === target?.id}
+			: item,
+	);
+	const affected = new Set(changes.map(change => change.before.file));
+	await applyProfileSwitch(
+		changes,
+		async (file, recovering) => {
+			await verifyLayers(recovering);
+			await verifyProfileScope(active, [file], recovering ? undefined : ui.signal);
+		},
+		async () => {
+			await verifyViews();
+			await verifyProfileScope(active, paths, ui.signal);
+			for (const file of watched)
+				if (file.root !== context.worktreePath || !affected.has(file.file)) await verifyProfileFile(file);
+			ui.signal?.throwIfAborted();
+			await saveConfig({...config, profiles}, active.options, config);
+		},
+		ui.signal,
+	);
+	ui.success(
+		`“${name}” is active. ${changes.length ? `Applied ${changes.length} worktree changes.` : 'No worktree files needed changes.'}`,
+	);
+}
+
+async function createProfile(
+	ui: WorkflowUi,
+	active: ActiveProject,
+	state: Inventory,
+	name: string,
+	duplicate: boolean,
+) {
+	const {config, context, options} = active;
+	const entry: ProjectProfile = {
+		id: randomUUID(),
+		project: context.relativePath,
+		name,
+		active: !state.primary.profile,
+		archived: false,
+	};
+	const store = path.join(config.libraryRoot, PROFILE_DIRECTORY);
+	const root = profileRoot(config, entry);
+	await assertLibraryProjectPath(config, root);
+	if (!config.profiles && (await getPathType(store)) !== 'missing')
+		throw new RepoLibError(
+			'The reserved profile directory already exists. Preserve it and check the configuration before creating a profile.',
+		);
+	const files = duplicate ? state.view.overrides : [];
+	const changes: ProfileWrite[] = [];
+	if (duplicate) {
+		if (!state.primary.profile) throw new RepoLibError('Choose a named profile to duplicate.');
+		assertNoHiddenVersions(state);
+		await verifyProfileScope(active, files, ui.signal);
+		for (const file of files) {
+			const before = await inspectProfileFile(root, file);
+			const after = await inspectProfileFile(state.primary.root, file);
+			if (before.state || !after.state) throw new RepoLibError('Profile storage changed before duplication.');
+			changes.push({before, after});
+		}
+	}
+	const label = duplicate ? 'Duplicate profile' : 'Create profile';
+	const message = [
+		`Create “${name}” for this project. ${entry.active ? 'It becomes active.' : `“${state.view.current}” stays active.`} No worktree files will change.`,
+		duplicate
+			? `Copy ${files.length} private versions from “${state.view.current}”. Shared files stay shared.`
+			: 'Existing shared files stay shared. New files added in this profile will be private to it.',
+		...(!config.profiles
+			? [
+					'This upgrades the workspace configuration to version 2. Older apps and CLIs cannot open it. Back up the configuration and library together.',
+				]
+			: []),
+	].join('\n');
+	if (changes.length) await approveProfileChanges(ui, active, changes, 'duplicate', label, message);
+	else if (!(await ui.confirm(message, label))) throw new CancelledError();
+	await using _lock = await lockWorkspace(options);
+	await verifyProfileScope(active, files, ui.signal);
+	await assertLibraryProjectPath(config, root);
+	if (duplicate) {
+		const fresh = await inventory(config, context, ui.signal);
+		if (!isDeepStrictEqual(fresh.view.overrides, files))
+			throw new RepoLibError('The source profile changed. Review the copy again.');
+		for (const {after} of changes) await verifyProfileFile(after!);
+	}
+	ui.signal?.throwIfAborted();
+	if (!config.profiles) await mkdir(store, {mode: 0o700});
+	else if ((await getPathType(store)) !== 'directory')
+		throw new RepoLibError('The profile directory is unavailable. Restore it before continuing.');
+	const container = path.join(store, entry.id);
+	await mkdir(container, {mode: 0o700});
+	try {
+		await mkdir(root, {recursive: true, mode: 0o700});
+		for (const {before, after} of changes) {
+			ui.signal?.throwIfAborted();
+			await verifyProfileScope(active, [before.file], ui.signal);
+			await assertLibraryProjectPath(config, root);
+			await writeProfileFile(before, after);
+		}
+		await verifyProfileScope(active, files, ui.signal);
+		ui.signal?.throwIfAborted();
+		await saveConfig({...config, schemaVersion: 2, profiles: [...(config.profiles ?? []), entry]}, options, config);
+	} catch (error) {
+		// Never recursively remove a directory into which a different process may have written.
+		try {
+			await assertLibraryProjectPath(config, root);
+			for (let directory = root; directory !== store; directory = path.dirname(directory)) await rmdir(directory);
+			if (!config.profiles) await rmdir(store);
+		} catch {
+			ui.warn(`The new profile was not registered. Inspect preserved files in “${container}”.`);
+		}
+		throw error;
+	}
+	ui.success(`Created “${name}”. ${entry.active ? 'It is now active.' : 'Switch to it when ready.'}`);
+}
+
+async function changeFileScope(
+	ui: WorkflowUi,
+	active: ActiveProject,
+	state: Inventory,
+	action: 'customize' | 'share' | 'reset',
+	file: string,
+) {
+	const profile = state.primary.profile;
+	if (!profile || !state.files.includes(file))
+		throw new RepoLibError('Choose a stored file in an active named profile.');
+	const {context, config} = active;
+	await verifyProfileScope(active, [file], ui.signal);
+	const shared = await inspectProfileFile(context.libraryPath, file);
+	const own = await inspectProfileFile(state.primary.root, file);
+	const local = await inspectProfileFile(context.worktreePath, file);
+	const verify = async () => {
+		await verifyProfileScope(active, [file], ui.signal);
+		await assertLayer(config, state.primary);
+		for (const copy of [shared, own, local]) await verifyProfileFile(copy);
+		ui.signal?.throwIfAborted();
+	};
+	if (action === 'customize') {
+		if (own.state || !shared.state) throw new RepoLibError('Choose a shared file without an existing override.');
+		const source = local.state ? local : shared;
+		await approveProfileChanges(
+			ui,
+			active,
+			[{before: own, after: source}],
+			'customize',
+			'Save profile copy',
+			`Save the ${local.state ? 'worktree' : 'shared'} version for “${profile.name}” only. Future refreshes of this file update that profile. The shared file stays unchanged.`,
+		);
+		await using _lock = await lockWorkspace(active.options);
+		await verify();
+		await writeProfileFile(own, source);
+		ui.success(`“${file}” now has its own version in “${profile.name}”.`);
+		return;
+	}
+	if (!own.state) throw new RepoLibError('The selected file has no profile-specific version.');
+	const same = await matches(shared, own, ui.signal);
+	if (action === 'share') {
+		if (!shared.state) await checkProfilePath(active, file, {root: context.libraryPath});
+		if (local.state && !(await matches(local, own, ui.signal)))
+			throw new RepoLibError(
+				'The worktree has unsaved changes. Refresh stored or restore this profile before sharing.',
+			);
+		await approveProfileChanges(
+			ui,
+			active,
+			[same ? {before: own} : {before: shared, after: own}],
+			'share',
+			'Share saved version',
+			`Make “${profile.name}”’s saved version shared. ${same ? 'The shared bytes already match.' : 'This updates every profile without its own version.'} Remove only the redundant profile copy. The worktree stays unchanged.`,
+		);
+		await using _lock = await lockWorkspace(active.options);
+		await verify();
+		if (!shared.state) await checkProfilePath(active, file, {root: context.libraryPath});
+		if (!same) await writeProfileFile(shared, own);
+		try {
+			await verifyProfileScope(active, [file], ui.signal);
+			const published = await inspectProfileFile(context.libraryPath, file);
+			if (!(await matches(published, own, ui.signal)))
+				throw new RepoLibError('The shared copy changed during publication.');
+			await verifyProfileFile(published);
+			await assertLayer(config, state.primary);
+			await writeProfileFile(own);
+		} catch (error) {
+			ui.warn('The shared copy was saved. The profile copy may still exist. Inspect both versions.');
+			throw error;
+		}
+		ui.success(`“${file}” is shared. Other profiles with overrides keep their own versions.`);
+		return;
+	}
+	if (!shared.state) throw new RepoLibError('This file has no shared version. Share its saved version first.');
+	if (local.state && !(await matches(local, own, ui.signal)) && !(await matches(local, shared, ui.signal)))
+		throw new RepoLibError('Unsaved worktree changes would be lost. Refresh stored or move the file aside first.');
+	const restore = !(await matches(local, shared, ui.signal));
+	await approveProfileChanges(
+		ui,
+		active,
+		[same ? {before: own} : {before: own, after: shared}],
+		'reset',
+		'Use shared version',
+		`Permanently remove “${profile.name}”’s private version of “${file}” and use the shared file. ${restore ? 'The worktree will also receive the shared version.' : 'The worktree already matches.'} ${same ? 'The two saved copies are identical.' : 'The preview compares your saved version with its replacement.'}`,
+	);
+	await using _lock = await lockWorkspace(active.options);
+	await verify();
+	await applyProfileSwitch(
+		restore ? [{before: local, after: shared, previous: own}] : [],
+		async (_, recovering) => {
+			await verifyProfileScope(active, [file], recovering ? undefined : ui.signal);
+			await assertLayer(config, state.primary);
+		},
+		async () => {
+			await verifyProfileScope(active, [file], ui.signal);
+			await verifyProfileFile(shared);
+			await assertLayer(config, state.primary);
+			await writeProfileFile(own);
+		},
+		ui.signal,
+	);
+	ui.success(`“${file}” now follows the shared version.`);
+}
+
+export async function profileWorkflow(ui: WorkflowUi, request: ProfileRequest, options: WorkflowOptions = {}) {
+	if (!isProfileRequest(request)) throw new RepoLibError('Invalid profile operation.');
+	const {active, state} = await profileProject(options, ui.signal);
+	const {config} = active;
+	const {action, target} = request;
+	const all = state.view.profiles;
+	const selected = all.find(item => item.name === target);
+	if (action === 'list') {
+		ui.info(`${state.primary.profile ? ' ' : '*'} Shared`);
+		for (const profile of all)
+			ui.info(`${profile.active ? '*' : ' '} ${profile.name}${profile.archived ? ' (archived)' : ''}`);
+		return;
+	}
+	if (action === 'switch') {
+		if (target !== SHARED && (!selected || selected.archived))
+			throw new RepoLibError('Choose an available profile in this project.');
+		return switchProfile(ui, active, state, selected);
+	}
+	if (action === 'customize' || action === 'share' || action === 'reset')
+		return changeFileScope(ui, active, state, action, target ?? '');
+	const newName = async () => {
+		const name = normalizeProfileName(
+			request.name ??
+				(await ui.text('Profile name', 'e.g. Staging', {initial: action === 'rename' ? (target ?? '') : ''})),
+		);
+		if (all.some(item => item.name.toLowerCase() === name.toLowerCase() && !(action === 'rename' && item === selected)))
+			throw new RepoLibError('A profile with this name already exists here. Check archived profiles too.');
+		return name;
+	};
+	if (action === 'create' || action === 'duplicate')
+		return createProfile(ui, active, state, await newName(), action === 'duplicate');
+	if (!selected) throw new RepoLibError('Choose a profile from this project.');
+	if (action === 'rename') {
+		const name = await newName();
+		if (name === selected.name) {
+			ui.info('The profile name is unchanged.');
+			return;
+		}
+		if (!(await ui.confirm(`Rename “${selected.name}” to “${name}”? No files will move or change.`, 'Rename profile')))
+			throw new CancelledError();
+		await saveProfile({...selected, name});
+		ui.success(`Renamed the profile to “${name}”.`);
+	} else {
+		const archive = action === 'archive';
+		if (selected.active) throw new RepoLibError('Switch to a different profile before archiving this one.');
+		if (archive === selected.archived) throw new RepoLibError('This profile is already in that state.');
+		const verb = archive ? 'Archive' : 'Unarchive';
+		if (
+			!(await ui.confirm(
+				`${verb} “${selected.name}”? All saved files stay in the library. You can reverse this later. Git tracking cleanup still applies.`,
+				verb + ' profile',
+			))
+		)
+			throw new CancelledError();
+		await saveProfile({...selected, archived: archive});
+		ui.success(`${verb}d “${selected.name}”. No files changed.`);
+	}
+	async function saveProfile(changed: ProjectProfile) {
+		await using _lock = await lockWorkspace(active.options);
+		await verifyProfileScope(active, [], ui.signal);
+		ui.signal?.throwIfAborted();
+		await saveConfig(
+			{...config, profiles: config.profiles!.map(item => (item.id === changed.id ? changed : item))},
+			options,
+			config,
+		);
+	}
 }
 
 export function formatBytes(bytes: number): string {

@@ -19,9 +19,22 @@ publish real library payload. See [README.md](README.md) for command semantics.
   untracked files, including ignored files. Default `push` refreshes existing
   payload and preserves library files missing from the worktree; `push --all`
   discovers only non-ignored additions and requires confirmation before copying
-  them. Do not turn missing source files into library deletions.
+  them. Desktop **Discover new** is additions only. Exclude ignored, tracked and
+  already stored files. Leave refreshes and tracked cleanup to the sync actions.
+  Do not turn missing source files into library deletions.
+- Keep the library outside every Git checkout. Shared files remain in the project
+  mirror. Reserve `.repo-lib-profiles` for profile overrides with validated IDs.
+  Keep workspace configuration at version 1 until explicit approval upgrades it
+  to version 2. Preserve the registry when adding projects. Never reinitialize
+  over a configuration. Archive inactive profiles without deleting their files.
+  Verify hidden, stale, tracked and conflicting paths in every affected scope.
+  A switch is a single reviewed change. Protect unsaved edits, check the index
+  and saved versions again, update the selection last and report failed recovery.
+  Review tracked cleanup by scope, including inactive and archived copies.
 - Remote-backed `pull` requires clean tracked state, an attached branch, and a
-  matching upstream URL; Git must fast-forward successfully before overlay.
+  matching upstream URL. Desktop Restore checks the live branch and requests
+  Git approval only for a genuine incoming fast-forward. Preserve local-ahead
+  commits. Divergence, unavailable remotes and failed Git updates stop overlay.
   Re-read tracked paths after Git updates and remove newly tracked library
   payload. Both `push` and `pull` prune tracked payload before copying. In
   the desktop review, apply only checked copies and removals. An unchecked
@@ -84,17 +97,23 @@ blockers and do not commit or claim success when they cannot run. Never weaken
 valid assertions, skip failures, or bypass checks. Documentation-only authoring
 needs link/content/diff review, not new application tests; commit gates still apply.
 
-Publishing is manual. Keep the npm package restricted to compiled output, README,
+Stable releases and npm publication are manual. Keep the npm package restricted to compiled output, README,
 license, and package metadata. Preserve [package verification](scripts/verify-pack.mjs).
 Keep desktop files on the [staging allowlist](scripts/stage-desktop.mjs) and
 verify packaged resources with [the desktop verifier](scripts/verify-desktop.mjs).
 For packaging changes, run `pnpm run desktop:package` and
 `pnpm run desktop:test:packaged` with a real or virtual display. Keep the Windows,
 macOS and Linux x64/arm64 packaging jobs. Windows builds are unsigned and
-macOS builds use ad hoc signing without notarization. Only the manual
-[draft workflow](.github/workflows/release.yml) promotes checked CI artifacts
-for the same `main` commit. Review assets before publishing. Keep local audits,
-private payload and generated archives out of the index.
+macOS builds use ad hoc signing without notarization. The manual
+[draft workflow](.github/workflows/release.yml) promotes checked stable artifacts
+for the same `main` commit. Review assets before publishing a stable version.
+The [nightly workflow](.github/workflows/nightly.yml) checks every 30 minutes
+and automatically publishes verified GitHub prereleases for changed `main`
+commits at most once per six hours. Keep checks and packaging read-only.
+Require a current commit, the complete matrix and verified uploads before
+publishing a nightly. Preserve the stable Latest link and keep
+[the release notes](docs/nightly.md) current. Keep local audits, private payload
+and generated archives out of the index.
 
 ## PR communication
 

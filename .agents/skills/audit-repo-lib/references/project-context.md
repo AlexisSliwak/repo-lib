@@ -160,6 +160,24 @@ comparing every pair of selected directories. The resource regression in
 `tests/selection-membership-resources.test.ts` checks disjoint selections,
 cross-operation freshness, and case-sensitive directory identities.
 
+## Project profiles and discovery
+
+Trace `profileWorkflow` in `src/core/workflows.ts` through `src/core/profiles.ts`,
+`src/core/profile-files.ts` and the configuration validator. Check explicit
+version 2 adoption, separation by project, the reserved `.repo-lib-profiles`
+directory, invalid IDs, duplicate names, archived profiles and root checkouts.
+Existing payload is shared. Review which version an add, refresh or restore
+can read and where it writes. Exercise stale selections, aliasing, new tracked
+paths, changing ownership, a busy workspace lock, hidden overrides and
+file/directory conflicts. Tracked cleanup includes inactive and archived copies
+and checked approvals must stay independent. Follow cancellation and interrupted
+switch rollback through the CLI and desktop, including a newer worktree edit
+during recovery. Use `tests/profiles.test.ts` and `tests/desktop/smoke.mjs`.
+
+Desktop `discoverWorkflow` includes only new untracked non-ignored files.
+Check staged additions, known versions, stale results and nested boundaries
+in `tests/proactive-sync.test.ts`. CLI `push --all` still refreshes existing files.
+
 ## Pull walkthrough and acceptance route
 
 The copy decision must use the captured destination state to determine whether an overwrite needs approval. Exercise a file appearing during planning in `tests/workflow-copy-snapshot.test.ts`. Files of different sizes require no content reads.
@@ -187,6 +205,14 @@ same-named tags, slash-containing branches, actual fast-forwards, and symbolic
 HEAD outside the branch namespace.
 
 Trace `src/cli.tsx`'s pull dispatch through `WorkflowApp` to `pullWorkflow` and `activeProject`. Resolve config, roots, remote marker selection/validation, and registration side effects before the busy operation. `pullFastForward` runs preflight and awaits shell-free `runGit`; failure rejects through the UI workflow. Only after successful Git does `pullWorkflow` read the index again, remove tracked library entries, walk payload, preview differing destinations, confirm, and copy.
+
+For desktop Restore, compare the live upstream ref with HEAD and verify that
+a current or ahead checkout skips Git approval. A failing remote, preflight or
+divergence stops overlay. Inspect the reviewed commit, paths and URL, the
+pinned merge target and local snapshot checks after approval. Include an
+ignored path in the way of an incoming addition and a valid Git file-to-folder
+transition. Verify the write lock is taken for the merge after confirmation. Use
+`tests/proactive-sync.test.ts` with real local remotes.
 
 The Git update uses separate fetch and merge commands because `git pull` does
 not expose `merge --no-overwrite-ignore`. Verify ignored file and directory
@@ -437,11 +463,20 @@ Commands run from the repository root. Source of truth: package.json scripts, RE
 
 For focused evidence, select relevant existing test files through the test script, for example `pnpm test tests/workflows.test.ts tests/git.test.ts` or `pnpm test tests/filesystem.test.ts tests/config-projects.test.ts`. The script runs Vitest; these selections are identified commands, not prior execution evidence.
 
-`pnpm run check` runs the project gates from AGENTS.md and CI. It runs `pnpm run format:check`, `pnpm run lint`, `pnpm run typecheck`, `pnpm test`, `pnpm run coverage`, `pnpm run build`, `pnpm run pack:verify` and `pnpm run desktop:build`. Use the read-only formatting check during audits. Build recreates dist and prepack also builds. Package verification packs into a temporary directory, installs the tarball, and runs help/list/skipped-file smoke checks with synthetic config. CI also runs `pnpm audit --audit-level high` on Ubuntu with Node 24. Inspect security overrides in pnpm-workspace.yaml and revalidate advisory reachability before calling an affected development package an exploitable application defect. Installation and dependency audits can need registry access even though Git workflow tests use local remotes. Report environmental failures separately from product defects.
+`pnpm run check` runs the project gates from AGENTS.md and CI. It runs `pnpm run format:check`, `pnpm run lint`, `pnpm run typecheck`, `pnpm test`, `pnpm run coverage`, `pnpm run build`, `pnpm run pack:verify` and `pnpm run desktop:build`. Use the read-only formatting check during audits. Build recreates dist and prepack also builds. Package verification packs into a temporary directory, installs the tarball, and runs version, help, listing, profile and skipped-file smoke checks with synthetic config. CI also runs `pnpm audit --audit-level high` on Ubuntu with Node 24. Inspect security overrides in pnpm-workspace.yaml and revalidate advisory reachability before calling an affected development package an exploitable application defect. Installation and dependency audits can need registry access even though Git workflow tests use local remotes. Report environmental failures separately from product defects.
 
 Trace the frozen install through `.github/actions/setup/action.yml` and CI. Verify that Windows, macOS and Linux x64/arm64 packaging waits for the complete test matrix. Check native targets and archive contents in `scripts/archive-desktop.sh`, including ad hoc signature verification and launch of the extracted Mac app. Only main uploads development archives and checksums. Check that `pnpm run pack:verify --output <archive.tgz>` exports only a verified tarball and preserves an existing destination.
 
-Review `.github/workflows/release.yml`, `scripts/prepare-release.mjs` and `tests/release.test.mjs`. Only the manual draft job needs release write access. Require a successful CI run from the same repository and main commit, an unused version, six desktop archives and one CLI archive with verified checksums. Exercise missing, extra, linked and corrupt entries in disposable directories. Keep both GitHub publication and npm publication manual. Do not dispatch a release workflow during an audit.
+Review `.github/workflows/release.yml`, `.github/workflows/nightly.yml`,
+`scripts/{nightly,prepare-release}.mjs`, `scripts/{check,publish}-nightly.sh`
+and `tests/release.test.mjs`. Only the stable draft and nightly publish jobs
+need write access. Require the full matrix for the same commit, an unused tag,
+six native archives and one CLI with verified checksums. Exercise missing,
+extra, linked and corrupt entries in synthetic fixtures. Stable and npm releases
+stay manual. Nightly prereleases require changed main, a 30-minute schedule,
+at least six hours since the last published nightly and verified remote sizes
+and hashes. Check the pause variable, late main changes, draft retries and
+preservation of the stable Latest link. Do not dispatch releases during an audit.
 
 The single temporary installation used by the help, list and skipped-file smoke checks must retain the root `packageManager` pin; otherwise Corepack can resolve or download an unrelated version outside the checkout. The failed-pack cleanup regression disables Corepack networking and asserts the packing-command error, so an earlier script failure cannot masquerade as successful cleanup coverage.
 

@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto';
 import {appendFile, mkdir, readFile, readdir, rename, rm, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {expect, it} from 'vitest';
+import {isNightly, planNightly, stampNightly, verifyUploaded} from '../scripts/nightly.mjs';
 import {prepareRelease} from '../scripts/prepare-release.mjs';
 import {createSandbox, linkDirectory} from './helpers.js';
 
@@ -16,7 +17,7 @@ const targets = {
 	'darwin-arm64': ['macos-arm64.zip'],
 };
 
-async function withBuilds(check) {
+async function withBuilds(check, buildVersion = version) {
 	const {root, worktree: builds, cleanup} = await createSandbox();
 	const destination = path.join(root, 'release');
 	const files = new Map();
@@ -27,7 +28,7 @@ async function withBuilds(check) {
 			await mkdir(directory);
 			const checksums = [];
 			for (const suffix of suffixes) {
-				const name = `repo-lib-${version}-${suffix}`;
+				const name = `repo-lib-${buildVersion}-${suffix}`;
 				const bytes = Buffer.from(`test data\0${name}\r\n`);
 				files.set(name, bytes);
 				await writeFile(path.join(directory, name), bytes);
@@ -38,7 +39,7 @@ async function withBuilds(check) {
 			await writeFile(path.join(directory, 'SHA256SUMS'), checksums.join('\r\n') + '\r\n');
 		}
 		const mac = path.join(builds, `repo-lib-darwin-arm64-${sha}`);
-		const archive = path.join(mac, `repo-lib-${version}-macos-arm64.zip`);
+		const archive = path.join(mac, `repo-lib-${buildVersion}-macos-arm64.zip`);
 		await check({builds, destination, files, lines, mac, archive, root});
 	} finally {
 		await cleanup();
@@ -89,4 +90,94 @@ it('rejects malformed inputs and builds from a different commit', async () => {
 		await expect(prepareRelease(builds, destination, sha, '2.3.4/other')).rejects.toThrow(/version/u);
 		await expect(prepareRelease(builds, destination, 'a'.repeat(40), version)).rejects.toThrow(/release contents/u);
 	});
+});
+
+const now = new Date('2026-12-12T09:47:15Z');
+const nightly = '2.3.4-nightly-202612120947-gbbbbbbbbbb';
+const prior = {
+	tag_name: 'v2.3.4-nightly-202612120200-gaaaaaaaaaa',
+	prerelease: true,
+	draft: false,
+	target_commitish: 'a'.repeat(40),
+	published_at: '2026-12-12T03:47:15Z',
+};
+
+it('gates new nightlies on actual publication time and changed commits regardless of history ordering', () => {
+	const plan = (releases, date = now) => planNightly(releases, sha, version, date);
+	expect(plan([])).toEqual({version: nightly});
+	expect(plan([prior])).toEqual({version: nightly});
+	expect(plan([prior], new Date(now.getTime() - 1)).reason).toMatch(/eligible/);
+	expect(plan([{...prior, target_commitish: sha}]).reason).toMatch(/already/);
+	expect(plan([{...prior, tag_name: 'v2.3.4', prerelease: false, target_commitish: sha}]).reason).toMatch(/already/);
+	const recent = {...prior, published_at: now.toISOString()};
+	expect(plan([prior, recent]).reason).toMatch(/eligible/);
+	expect(plan([recent, prior]).reason).toMatch(/eligible/);
+	expect(
+		plan([prior, {...recent, draft: true, target_commitish: sha}, {...recent, tag_name: 'v2.3.4', prerelease: false}]),
+	).toEqual({version: nightly});
+	expect(() => plan([{...prior, published_at: null}])).toThrow(/published/);
+	expect(() => planNightly([], sha, '2.3.4-rc')).toThrow(/version/);
+	expect(() => planNightly([], 'main', version)).toThrow(/commit/);
+});
+
+it('stamps only a valid matching workspace version without modifying other metadata', async () => {
+	await using box = await createSandbox();
+	const file = path.join(box.root, 'package.json');
+	const pkg = {version, name: 'fixture', private: true};
+	await writeFile(file, JSON.stringify(pkg));
+	for (const invalid of [
+		version,
+		nightly.replace('1212', '0230'),
+		nightly.replace('0947', '2400'),
+		nightly.replace('2.3.4', '2.3.5'),
+		nightly.replace('gb', 'gc'),
+		nightly + '/evil',
+	]) {
+		await expect(stampNightly(file, sha, invalid)).rejects.toThrow(/version/);
+		expect(JSON.parse(await readFile(file, 'utf8'))).toEqual(pkg);
+	}
+	expect(isNightly(nightly, sha)).toBe(true);
+	await stampNightly(file, sha, nightly);
+	expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({...pkg, version: nightly});
+	await expect(stampNightly(file, sha, nightly)).rejects.toThrow(/version/);
+});
+
+it('validates a complete nightly draft and publication with exact remote digests, sizes, identity and asset set', async () => {
+	await withBuilds(async ({builds, destination, files}) => {
+		await expect(prepareRelease(builds, destination, sha, version)).rejects.toThrow(/contents/);
+		await expect(prepareRelease(builds, destination, sha, nightly.replace('gb', 'gc'))).rejects.toThrow(/version/);
+		await prepareRelease(builds, destination, sha, nightly);
+		files.set('SHA256SUMS', await readFile(path.join(destination, 'SHA256SUMS')));
+		const assets = [...files].map(([name, bytes]) => ({
+			name,
+			size: bytes.length,
+			state: 'uploaded',
+			digest: 'sha256:' + createHash('sha256').update(bytes).digest('hex'),
+		}));
+		const draft = {...prior, target_commitish: sha, tag_name: 'v' + nightly, draft: true, assets};
+		const check = (overrides = {}, expectedDraft = true) =>
+			verifyUploaded({...draft, ...overrides}, destination, sha, nightly, expectedDraft);
+		await check();
+		await check({draft: false}, false);
+		for (const changed of [
+			{draft: false},
+			{prerelease: false},
+			{target_commitish: 'main'},
+			{tag_name: 'v2.3.4'},
+			{assets: assets.slice(1)},
+			{assets: [...assets, assets[0]]},
+		])
+			await expect(check(changed)).rejects.toThrow();
+		for (const changed of [
+			{name: 'other'},
+			{state: 'starter'},
+			{digest: undefined},
+			{digest: 'sha256:bad'},
+			{size: 0},
+			{size: 7},
+		])
+			await expect(check({assets: [...assets.slice(1), {...assets[0], ...changed}]})).rejects.toThrow(
+				/verified upload/,
+			);
+	}, nightly);
 });

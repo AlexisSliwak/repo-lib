@@ -27,6 +27,8 @@ export async function stageDesktop(target) {
 			'markers',
 			'path-policy',
 			'projects',
+			'profiles',
+			'profile-files',
 			'remote-url',
 			'workflows',
 		].map(name => `src/core/${name}.js`),
@@ -51,6 +53,9 @@ export async function stageDesktop(target) {
 		}
 	}
 	const {version, license} = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
+	if (!/^[0-9a-z.-]+$/iu.test(version)) throw new Error('Unexpected desktop version.');
+	const page = path.join(target, 'desktop', 'index.html');
+	await writeFile(page, (await readFile(page, 'utf8')).replace('__REPO_LIB_VERSION__', version));
 	await writeFile(
 		path.join(target, 'package.json'),
 		JSON.stringify(
