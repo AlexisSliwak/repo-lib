@@ -81,6 +81,7 @@ export class Settings {
 		private readonly version: string,
 		private readonly launch: (command: Command) => void,
 		private readonly open: () => void,
+		private readonly changed: () => void,
 	) {
 		this.running = version.includes('-nightly-') ? 'Nightly' : 'Stable';
 	}
@@ -105,6 +106,12 @@ export class Settings {
 		} catch {
 			this.state.warning = 'Preferences are unavailable. Reopen Repo Lib to try again.';
 		}
+	}
+	async pin(project: string) {
+		return this.save(next => {
+			if (next.pinned.includes(project)) next.pinned = next.pinned.filter(key => key !== project);
+			else next.pinned.push(project);
+		});
 	}
 	private updateNotice() {
 		const notice = document.getElementById('update-notice')!;
@@ -143,6 +150,7 @@ export class Settings {
 			const state = await api.savePreferences(next);
 			if (revision === this.revision) {
 				this.state = state;
+				this.changed();
 				this.say(state.warning || 'Saved on this device', !!state.warning);
 				this.updateNotice();
 			}
@@ -150,6 +158,7 @@ export class Settings {
 		} catch (error) {
 			if (revision === this.revision) {
 				this.state.preferences = previous;
+				this.changed();
 				this.draw();
 				this.say(formatError(error), true);
 			}
@@ -167,6 +176,9 @@ export class Settings {
 				next[id] = input.checked;
 			});
 		return control(label, help, input);
+	}
+	get backupsOpen() {
+		return this.section === 'backup';
 	}
 	go(section: Section, project = '') {
 		this.section = section;
@@ -189,9 +201,8 @@ export class Settings {
 				sections[id],
 				() => {
 					this.go(id);
-					this.draw();
+					this.open();
 					this.host?.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus({preventScroll: true});
-					document.getElementById('content')!.scrollTop = 0;
 				},
 				'settings-tab',
 			);
@@ -288,6 +299,24 @@ export class Settings {
 			title('Workspace', 'folder'),
 			group(
 				'panel settings-panel',
+				control(
+					'Appearance',
+					'Use a light or dark theme, or follow your device.',
+					select(
+						'appearance',
+						prefs.theme,
+						[
+							['Dark', 'Dark'],
+							['Light', 'Light'],
+							['System', 'System'],
+						],
+						value => {
+							void this.save(next => {
+								next.theme = value === 'System' || value === 'Light' ? value : 'Dark';
+							});
+						},
+					),
+				),
 				this.toggle(
 					'restoreSession',
 					'Resume the last view',
@@ -307,7 +336,7 @@ export class Settings {
 			),
 			control(
 				'Restore default preferences',
-				'Reset global settings, project overrides and shortcuts. Keep all workspace files.',
+				'Reset preferences, shortcuts, pinned projects and overrides. Keep all workspace files.',
 				button(
 					'Restore defaults',
 					async () => {
@@ -316,6 +345,7 @@ export class Settings {
 							if (!state) return;
 							++this.revision;
 							this.state = state;
+							this.changed();
 							this.go('general');
 							this.draw();
 							this.updateNotice();

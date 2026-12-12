@@ -11,7 +11,9 @@ export async function stageDesktop(target) {
 	const sourceFiles = [
 		'desktop/index.html',
 		'desktop/styles.css',
+		'desktop/catalog.css',
 		'desktop/assets/icon.png',
+		'desktop/assets/archive.png',
 		'desktop/assets/dm-sans.woff2',
 		'desktop/assets/FONT-LICENSE.txt',
 		'LICENSE',
@@ -47,6 +49,8 @@ export async function stageDesktop(target) {
 		'desktop/settings.js',
 		'desktop/diff.js',
 		'desktop/elements.js',
+		'desktop/catalog.js',
+		'desktop/switcher.js',
 		'desktop/review.js',
 		'desktop/renderer.js',
 	];

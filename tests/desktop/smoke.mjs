@@ -5,6 +5,7 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {app, BrowserWindow, dialog} from 'electron';
+import {setupBrowsing, checkBrowsing} from './browsing.mjs';
 import {checkDesktopControls} from './controls.mjs';
 
 // The parent owns this temporary synthetic configuration. Never launch the harness against a user workspace.
@@ -20,6 +21,8 @@ const stored = path.join(library, 'field-notes', 'notes.env');
 let selection = [];
 dialog.showOpenDialog = async () => ({canceled: !selection.length, filePaths: selection});
 async function smoke() {
+	const browsing = process.env.REPO_LIB_TEST_MODE === 'browsing';
+	if (browsing) await setupBrowsing(scratch);
 	await import(pathToFileURL(path.join(process.env.REPO_LIB_TEST_APP, 'desktop/main.js')).href);
 	await app.whenReady();
 	assert.equal(app.commandLine.hasSwitch('no-sandbox'), false, 'Desktop checks require the Chromium sandbox.');
@@ -53,6 +56,11 @@ async function smoke() {
 			`{const e=document.querySelector('#question-value'); e.value=${JSON.stringify(value)}; e.dispatchEvent(new Event('input'));}`,
 		);
 		await click('Continue', 'dialog button');
+	}
+	if (browsing) {
+		await checkBrowsing({scratch, win, run, until, click});
+		app.quit();
+		return;
 	}
 	if (process.env.REPO_LIB_TEST_MODE === 'resume') {
 		await until(
@@ -269,6 +277,18 @@ async function smoke() {
 		"document.querySelector('.review-bulk input').disabled && document.querySelectorAll('.diff-file').length === 0",
 	);
 	assert.equal(await run("document.querySelector('.selection-count').textContent"), '2 of 62 selected');
+	assert.equal(await run("document.querySelector('.hidden-selection').textContent"), '2 selected out of view');
+	await click('Show selected', 'dialog button');
+	assert.deepEqual(
+		await run("Array.from(document.querySelectorAll('.review-paths input'),box=>[box.value,box.checked])"),
+		[
+			['note-17.txt', true],
+			[lastPageName, true],
+		],
+	);
+	assert.equal(await run("document.querySelector('.hidden-selection').textContent"), '');
+	await click('Show all', 'dialog button');
+	assert.equal(await run("document.querySelector('.hidden-selection').textContent"), '1 selected out of view');
 	await click('Apply 2 changes', 'dialog button');
 	await click('Done', 'dialog button');
 	assert.equal(await readFile(path.join(newProject, 'note-17.txt'), 'utf8'), 'fixture');
@@ -433,7 +453,8 @@ async function smoke() {
 		"document.querySelector('.profile-select')?.value==='Staging' && !document.querySelector('dialog[open]')",
 	);
 	await writeFile(filename, 'STAGE=staging\n');
-	await run('document.querySelector(\'button[aria-label="Customize notes.env"]\').click()');
+	await click('notes.env', '.file-name');
+	await click('Customize', 'button[aria-label="Customize notes.env"]');
 	await until("document.querySelector('.profile-review')?.innerText.includes('Staging')");
 	await click('Save profile copy', 'dialog button');
 	await until(
@@ -475,6 +496,7 @@ async function smoke() {
 		"document.querySelector('.profile-select')?.value==='Staging' && !document.querySelector('dialog[open]')",
 	);
 	assert.equal(await readFile(filename, 'utf8'), 'STAGE=staging\n');
+	await click('notes.env', '.file-name');
 	await click('Replace shared');
 	await until("document.querySelector('.profile-review')?.innerText.includes('every profile')");
 	await click('notes.env', '.diff-file');

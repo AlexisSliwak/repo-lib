@@ -147,6 +147,8 @@ export interface SyncReview {
 	};
 	removeFromWorktree?: string[];
 	labels?: Record<string, string>;
+	/** Stable owner IDs for profile-specific copies. All other copies are Shared. */
+	copyProfiles?: Record<string, string>;
 	notice?: string;
 }
 
@@ -983,7 +985,7 @@ async function previewContents(
 function reviewFileReader(
 	active: ActiveProject,
 	changes: readonly PlannedCopy[],
-	plan: SyncReview,
+	plan: Pick<SyncReview, 'direction'>,
 	cleanup?: PendingCleanup,
 ): ReadReviewFile {
 	const copies = new Map(changes.map(copy => [copy.relativePath, copy]));
@@ -1010,6 +1012,13 @@ function reviewFileReader(
 				throw new RepoLibError('File now belongs to a nested project.');
 			}
 			await assertLayer(config, layer);
+			// A new override can hide the shared copy even when the shared bytes did not change.
+			const primary = active.inventory?.primary;
+			if (copy && !layer.profile && primary?.profile) {
+				await assertLayer(config, primary);
+				if ((await inspectProfileFile(primary.root, file)).state)
+					throw new RepoLibError('The active profile now has a separate copy. Reload the project.');
+			}
 			for (const root of new Set([context.worktreePath, context.libraryPath, layer.root])) {
 				const target = path.join(root, local);
 				if (await crossesNestedGitWorktree(root, target))
@@ -1184,6 +1193,9 @@ async function syncCopies(
 				labels.push([key, `${removal.relative} · ${removal.layer.profile?.name ?? SHARED}`]);
 			}
 			review.labels = Object.fromEntries(labels);
+			review.copyProfiles = Object.fromEntries(
+				changed.flatMap(({relativePath, layer}) => (layer.profile ? [[relativePath, layer.profile.id]] : [])),
+			);
 			review.notice = `Active profile · ${active.inventory.view.current}. Shared copies apply to every profile without its own version. Each removal affects only the named library copy.`;
 		}
 		const approved = await ui.reviewSync(review, reviewFileReader(active, changed, review, cleanup));
@@ -1812,14 +1824,101 @@ export async function projectFilesWorkflow(
 			ui.info(file);
 		}
 	}
-	const allowed = new Set(visible);
-	return {
-		files: visible,
-		profile: {
-			...payload.view,
-			shared: payload.view.shared.filter(file => allowed.has(file)),
-			overrides: payload.view.overrides.filter(file => allowed.has(file)),
+	return {files: visible, profile: visibleProfile(payload, new Set(visible))};
+}
+
+export type FileCondition = 'same' | 'different' | 'missing' | 'tracked' | 'blocked' | 'unchecked';
+export interface StoredFile {
+	file: string;
+	condition: FileCondition;
+	storedBytes?: number;
+	localBytes?: number;
+}
+
+// Only compare the active view. Never register a checkout, discover additions,
+// read Git-tracked contents, fetch a remote or propose a mutation while browsing.
+export async function inspectProjectWorkflow(ui: WorkflowUi, options: WorkflowOptions, full = false) {
+	const {active, state} = await profileProject(options, ui.signal);
+	const {context} = active;
+	const isTracked = createTrackedPathMatcher(await getTrackedFileSet(context, ui.signal));
+	const unavailable = (file: string, error: unknown): StoredFile => {
+		ui.signal?.throwIfAborted();
+		if (!(error instanceof RepoLibError) && !(error instanceof Error && 'code' in error)) throw error;
+		// A link, type conflict or permission problem is not evidence of a missing file.
+		return {file, condition: 'blocked'};
+	};
+	const inspected = await mapConcurrent(
+		state.files,
+		COPY_PLAN_CONCURRENCY,
+		async (file): Promise<PlannedCopy | StoredFile | undefined> => {
+			const local = path.join(context.worktreePath, fromPortablePath(file));
+			const layer = fileLayer(state, file);
+			try {
+				if (await crossesNestedGitWorktree(context.worktreePath, local)) return;
+				if (isTracked(file)) return {file, condition: 'tracked'};
+				if (layer.profile) await assertLayer(active.config, layer);
+				const saved = await inspectProfileFile(layer.root, file);
+				if (!saved.state) return {file, condition: 'blocked'};
+				const work = await inspectProfileFile(context.worktreePath, file);
+				return {relativePath: file, layer, state: {source: saved.state, destination: work.state}};
+			} catch (error) {
+				return unavailable(file, error);
+			}
 		},
+		ui.signal,
+	);
+
+	// Allocate the automatic read budget in stable inventory order, before
+	// awaiting I/O. Missing files and different sizes consume no byte budget.
+	let remaining = 32n * 1024n * 1024n;
+	const changes: PlannedCopy[] = [];
+	const compared = await mapConcurrent(
+		inspected,
+		COPY_PLAN_CONCURRENCY,
+		async (item): Promise<StoredFile | undefined> => {
+			if (!item || 'condition' in item) return item;
+			const {relativePath: file, state: snapshot} = item;
+			const {source, destination} = copyLocations(active, item, true);
+			const local = snapshot.destination;
+			const size = snapshot.source.size;
+			let condition: FileCondition = 'missing';
+			try {
+				if (local) {
+					if (local.size !== size) condition = 'different';
+					else if (!full && size > remaining) condition = 'unchecked';
+					else {
+						remaining -= size;
+						condition = (await filesEqual(source, destination, ui.signal, snapshot)) ? 'same' : 'different';
+					}
+				}
+				await assertCopyState(source, destination, snapshot);
+				if (condition === 'missing' || condition === 'different') changes.push(item);
+				return {file, condition, storedBytes: Number(size), ...(local && {localBytes: Number(local.size)})};
+			} catch (error) {
+				return unavailable(file, error);
+			}
+		},
+		ui.signal,
+	);
+	const current = await currentProjectConfig(active);
+	await assertLibraryProjectPath(current, context.libraryPath);
+	ui.signal?.throwIfAborted();
+	const rows = compared.filter((row): row is StoredFile => !!row);
+	const allowed = new Set(rows.map(row => row.file));
+	const profile = visibleProfile(state, allowed);
+	return {
+		rows,
+		profile,
+		// Retain the captured states in the main process. Contents are available only on explicit request.
+		read: reviewFileReader(active, changes, {direction: 'restore'}),
+	};
+}
+
+function visibleProfile(state: Inventory, allowed: ReadonlySet<string>): ProfileView {
+	return {
+		...state.view,
+		shared: state.view.shared.filter(file => allowed.has(file)),
+		overrides: state.view.overrides.filter(file => allowed.has(file)),
 	};
 }
 

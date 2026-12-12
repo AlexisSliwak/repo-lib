@@ -30,11 +30,12 @@ it('accepts only unique files named in the pending review and rejects stale subm
 		replace: ['b'],
 		removeFromLibrary: ['c'],
 	};
+	let answer: boolean | string[] | undefined;
 	const result = operations.run(async ui => {
-		const answer = await ui.reviewSync!(plan, async () => {
+		answer = await ui.reviewSync!(plan, async () => {
 			throw new Error('No preview requested');
 		});
-		return {files: Array.isArray(answer) ? answer : []};
+		return {};
 	});
 	await Promise.resolve();
 	const id = question().id;
@@ -46,15 +47,17 @@ it('accepts only unique files named in the pending review and rejects stale subm
 	expect(operations.answer(id + 1, ['a'])).toBe(false);
 	expect(operations.answer(id, ['c', 'a'])).toBe(true);
 	expect(operations.answer(id, ['b'])).toBe(false);
-	expect(await result).toEqual({status: 'completed', files: ['c', 'a']});
+	expect(await result).toEqual({status: 'completed'});
+	expect(answer).toEqual(['c', 'a']);
 });
 
 it('only accepts responses to the current prompt and permits declining an optional action', async () => {
 	const {operations, question} = session();
+	const answers: (string | boolean)[] = [];
 	const completed = operations.run(async ui => {
-		const choice = await ui.select('Project', [{label: 'Project A', value: 'a'}]);
-		const add = await ui.confirm('Register?');
-		return {files: [choice, String(add)]};
+		answers.push(await ui.select('Project', [{label: 'Project A', value: 'a'}]));
+		answers.push(await ui.confirm('Register?'));
+		return {};
 	});
 	await Promise.resolve();
 	const select = question();
@@ -64,7 +67,8 @@ it('only accepts responses to the current prompt and permits declining an option
 	expect(operations.answer(select.id, 'a')).toBe(false);
 	expect(operations.answer(question().id, 'true')).toBe(false);
 	expect(operations.answer(question().id, false)).toBe(true);
-	expect(await completed).toEqual({status: 'completed', files: ['a', 'false']});
+	expect(await completed).toEqual({status: 'completed'});
+	expect(answers).toEqual(['a', false]);
 });
 
 it('drains cancellation before admitting a new operation and preserves cleanup diagnostics', async () => {
@@ -190,4 +194,70 @@ it.each([
 	expect(result.message).toMatch(advice);
 	expect(result.message).not.toContain('private');
 	expect(result.retryRemote).toBeUndefined();
+});
+
+it('separates the displayed comparison from prompts and revokes it on navigation, cancellation and new work', async () => {
+	const {operations, messages} = session();
+	const sample = {kind: 'text' as const, before: 'local', after: 'saved', beforeBytes: 5, afterBytes: 5};
+	const unavailable = {kind: 'unavailable'};
+	let id = 0;
+	const show = () =>
+		operations.run(async () => {
+			id = operations.presentComparison(async file => {
+				if (file !== '.env') throw Error('not listed');
+				return sample;
+			});
+			expect(await operations.compare(id, '.env')).toEqual(unavailable);
+			return {};
+		});
+	await show();
+	expect(await operations.compare(id, '.env')).toEqual(sample);
+	expect(await operations.compare(id, '../x')).toEqual(unavailable);
+	expect(await operations.compare(id, {})).toEqual(unavailable);
+	expect(await operations.preview(id, '.env')).toEqual(unavailable);
+	expect(operations.answer(id, ['.env'])).toBe(false);
+	const old = id;
+	await show();
+	expect(await operations.compare(old, '.env')).toEqual(unavailable);
+	operations.forgetComparison();
+	expect(await operations.compare(id, '.env')).toEqual(unavailable);
+	await show();
+	await operations.cancel();
+	expect(await operations.compare(id, '.env')).toEqual(unavailable);
+	expect(messages).toEqual([]);
+});
+
+it('cancels and drains an in-flight comparison before a sync can change files', async () => {
+	const {operations} = session();
+	let start!: () => void, finish!: () => void;
+	const started = new Promise<void>(resolve => {
+		start = resolve;
+	});
+	const finished = new Promise<void>(resolve => {
+		finish = resolve;
+	});
+	let id = 0;
+	await operations.run(async () => {
+		id = operations.presentComparison(async (_file, signal) => {
+			start();
+			await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), {once: true}));
+			await finished;
+			return {kind: 'binary', beforeBytes: 2, afterBytes: 1};
+		});
+		return {};
+	});
+	const comparing = operations.compare(id, 'local');
+	await started;
+	let wrote = false;
+	const next = operations.run(async () => {
+		wrote = true;
+		return {};
+	});
+	await new Promise<void>(resolve => setImmediate(resolve));
+	expect(wrote).toBe(false);
+	finish();
+	expect(await comparing).toEqual({kind: 'unavailable'});
+	expect((await next).status).toBe('completed');
+	expect(wrote).toBe(true);
+	expect(await operations.compare(id, 'local')).toEqual({kind: 'unavailable'});
 });

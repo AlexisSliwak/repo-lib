@@ -12,6 +12,7 @@ export class Operations {
 		| {question: Prompt; preview?: ReadReviewFile; resolve(value: Answer): void; reject(error: Error): void}
 		| undefined;
 	private serial = 0;
+	private comparison: {id: number; read: ReadReviewFile} | undefined;
 	private previewController: AbortController | undefined;
 	private previewFinished: Promise<void> = Promise.resolve();
 
@@ -29,10 +30,33 @@ export class Operations {
 		);
 	}
 
+	// The file browser grants one short-lived, read-only capability. Unlike a
+	// pending approval it cannot be answered, and the next operation revokes it.
+	presentComparison(read: ReadReviewFile) {
+		const id = ++this.serial;
+		this.comparison = {id, read};
+		return id;
+	}
+
+	forgetComparison() {
+		if (this.comparison) this.previewController?.abort();
+		this.comparison = undefined;
+	}
+
+	compare(id: unknown, file: unknown): Promise<Preview> {
+		if (this.running || !this.comparison || id !== this.comparison.id || typeof file !== 'string')
+			return Promise.resolve({kind: 'unavailable'});
+		return this.readPreview(this.comparison.read, file);
+	}
+
 	preview(id: unknown, file: unknown): Promise<Preview> {
 		const pending = this.prompt;
 		const read = pending?.preview;
 		if (!read || pending?.question.id !== id || typeof file !== 'string') return Promise.resolve({kind: 'unavailable'});
+		return this.readPreview(read, file);
+	}
+
+	private readPreview(read: ReadReviewFile, file: string): Promise<Preview> {
 		this.previewController?.abort();
 		const controller = new AbortController();
 		this.previewController = controller;
@@ -69,6 +93,7 @@ export class Operations {
 
 	cancel(): Promise<Outcome> | undefined {
 		const reason = new CancelledError('Cancelled. Any completed Git updates, pruning or file copies remain.');
+		this.forgetComparison();
 		this.active?.abort(reason);
 		this.previewController?.abort();
 		this.prompt?.reject(reason);
@@ -78,6 +103,7 @@ export class Operations {
 
 	run(work: (ui: WorkflowUi) => Promise<Omit<Outcome, 'status'>>, quiet = false): Promise<Outcome> {
 		if (this.active) throw new Error('Another operation is already running.');
+		this.forgetComparison();
 		const controller = new AbortController();
 		this.active = controller;
 		const {signal} = controller;
@@ -120,10 +146,13 @@ export class Operations {
 		this.completion = Promise.resolve().then(async (): Promise<Outcome> => {
 			try {
 				signal.throwIfAborted();
+				if (this.previewController) await this.previewFinished;
+				signal.throwIfAborted();
 				const data = await work(ui);
 				signal.throwIfAborted();
 				return {status: 'completed', ...data};
 			} catch (error) {
+				this.forgetComparison();
 				if (!signal.aborted && error instanceof GitCommandError) {
 					// stderr can include credential-bearing URLs and untrusted remote output.
 					// Only these commands fail before an approved worktree update.

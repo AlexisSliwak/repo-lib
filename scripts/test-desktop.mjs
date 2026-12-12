@@ -31,13 +31,20 @@ try {
 	execFileSync('git', ['add', '.gitignore'], {cwd: project, env});
 	// The second process verifies shutdown flushing, window recovery and
 	// session restoration from the same isolated profile.
-	for (const mode of ['first', 'resume']) {
+	for (const mode of ['first', 'resume', 'browsing']) {
+		const fixture = mode === 'browsing' ? path.join(scratch, 'browsing') : scratch;
+		if (mode === 'browsing') await mkdir(fixture);
 		const child = spawn(
 			electron,
-			[`--user-data-dir=${path.join(scratch, 'profile')}`, path.join(root, 'tests/desktop/smoke.mjs')],
+			[`--user-data-dir=${path.join(fixture, 'profile')}`, path.join(root, 'tests/desktop/smoke.mjs')],
 			{
 				stdio: 'inherit',
-				env: {...env, REPO_LIB_TEST_MODE: mode},
+				env: {
+					...env,
+					REPO_LIB_TEST_MODE: mode,
+					REPO_LIB_TEST_ROOT: fixture,
+					REPO_LIB_CONFIG: path.join(fixture, 'config.json'),
+				},
 				windowsHide: true,
 			},
 		);

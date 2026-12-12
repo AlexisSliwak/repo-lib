@@ -11,7 +11,7 @@ import {
 	addWorkflow,
 	transferWorkflow,
 	initWorkflow,
-	projectFilesWorkflow,
+	inspectProjectWorkflow,
 	profileWorkflow,
 	pullWorkflow,
 	pushWorkflow,
@@ -21,7 +21,7 @@ import {
 	configureRemoteWorkflow,
 	repositoryInfoWorkflow,
 } from '../src/core/workflows.js';
-import {commands, type Command, type Progress, type Workspace} from './contracts.js';
+import {commands, projectCheck, type Command, type Progress, type Workspace} from './contracts.js';
 import {Operations} from './operations.js';
 import {windowFrame, workspaceWithKeys} from './state.js';
 import {startServices} from './services.js';
@@ -42,7 +42,7 @@ const operations = new Operations(send);
 async function readWorkspace(): Promise<Workspace | null> {
 	try {
 		const config = await loadConfig();
-		return workspaceWithKeys(config, config.schemaVersion === 2);
+		return workspaceWithKeys(config, config.schemaVersion === 2, config.profiles);
 	} catch (error) {
 		if (error instanceof ConfigError && error.code === 'CONFIG_NOT_FOUND') return null;
 		throw error;
@@ -52,6 +52,7 @@ async function readWorkspace(): Promise<Workspace | null> {
 const displayedProfiles = new Map<string, string>();
 async function run(command: Command, project: unknown, request: unknown) {
 	const owner = window!;
+	const browsing = command === 'list' || command === 'compareAll' || command === 'checkProject';
 	return operations.run(
 		async ui => {
 			if (command === 'installUpdate') return services.install(ui);
@@ -102,7 +103,7 @@ async function run(command: Command, project: unknown, request: unknown) {
 					root,
 					worktreeRoot: current.worktreeRoot,
 					libraryRoot: current.libraryRoot,
-					...(command !== 'list' && displayedProfiles.has(cwd) && {activeProfile: displayedProfiles.get(cwd)!}),
+					...(!browsing && displayedProfiles.has(cwd) && {activeProfile: displayedProfiles.get(cwd)!}),
 				},
 			};
 			ui.signal?.throwIfAborted();
@@ -116,10 +117,13 @@ async function run(command: Command, project: unknown, request: unknown) {
 				case 'setUpstream':
 					await configureRemoteWorkflow(ui, command, options);
 					return {};
-				case 'list': {
-					const result = await projectFilesWorkflow(ui, options);
-					displayedProfiles.set(cwd, result.profile.profiles.find(profile => profile.active)?.id ?? '');
-					return result;
+				case 'list':
+				case 'checkProject':
+				case 'compareAll': {
+					const {profile, rows, read} = await inspectProjectWorkflow(ui, options, command === 'compareAll');
+					if (command === 'checkProject') return {check: projectCheck(rows, profile.current)};
+					displayedProfiles.set(cwd, profile.profiles.find(item => item.active)?.id ?? '');
+					return {profile, inspection: {id: operations.presentComparison(read), rows}};
 				}
 				case 'profile':
 					if (!isProfileRequest(request)) throw new Error('Invalid profile request.');
@@ -149,7 +153,7 @@ async function run(command: Command, project: unknown, request: unknown) {
 				}
 			}
 		},
-		command === 'list' || command === 'repository',
+		browsing || command === 'repository',
 	);
 }
 
@@ -173,7 +177,7 @@ function createWindow() {
 	const win = new BrowserWindow({
 		title: 'Repo Lib',
 		...windowFrame(store.frame, areas()),
-		backgroundColor: '#17181c',
+		backgroundColor: '#15181b',
 		show: false,
 		autoHideMenuBar: true,
 		icon: path.join(directory, 'assets', 'icon.png'),
@@ -241,6 +245,7 @@ function createWindow() {
 		window = undefined;
 		displayed = null;
 		displayedProfiles.clear();
+		operations.forgetComparison();
 	});
 	win.once('ready-to-show', () => {
 		if (store.frame?.maximized) win.maximize();
@@ -277,6 +282,7 @@ if (!app.requestSingleInstanceLock()) {
 		);
 		ipcMain.handle('repo:workspace', async event => {
 			trusted(event);
+			operations.forgetComparison();
 			displayed = await readWorkspace();
 			return displayed;
 		});
@@ -284,13 +290,23 @@ if (!app.requestSingleInstanceLock()) {
 			trusted(event);
 			if (!commands.includes(command)) throw new Error('Unknown desktop command.');
 			return run(command, project, request).then(result => {
-				void services.store.note(command, result.status, result.reason);
+				// A library scan can visit hundreds of checkouts. Don't write a preference
+				// file or evict prior diagnostics for each row in that read-only scan.
+				if (command !== 'checkProject') void services.store.note(command, result.status, result.reason);
 				return result;
 			});
 		});
 		ipcMain.handle('repo:answer', (event, id, value) => {
 			trusted(event);
 			return operations.answer(id, value);
+		});
+		ipcMain.handle('repo:compare', (event, id, file) => {
+			trusted(event);
+			return operations.compare(id, file);
+		});
+		ipcMain.handle('repo:forgetComparison', event => {
+			trusted(event);
+			operations.forgetComparison();
 		});
 		ipcMain.handle('repo:preview', (event, id, file) => {
 			trusted(event);

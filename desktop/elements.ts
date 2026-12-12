@@ -1,4 +1,17 @@
 const paths = {
+	pin: 'm12 3 2.78 5.66 6.22.9-4.5 4.39 1.06 6.2L12 17.23 6.44 20.15 7.5 13.95 3 9.56l6.22-.9Z',
+	more: 'M5 12h.4 M12 12h.4 M19 12h.4',
+	compare: 'M9 6h10m-4-4 4 4-4 4M15 18H5m4 4-4-4 4-4',
+	different: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18 M8 10h8m-8 4h8m-2-7-4 10',
+	alert: 'm12 3 10 17H2L12 3z M12 9v4m0 3h.1',
+	clock: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3 2',
+	git: 'M7 3v12m0 0a3 3 0 1 0 0 6 3 3 0 1 0 0-6zm10-6a3 3 0 1 0 0-6 3 3 0 1 0 0 6zm0 0c0 6-10 3-10 6',
+	close: 'm6 6 12 12M18 6 6 18',
+	scan: 'M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5M3 12h18',
+	env: 'M8 4H6v5l-3 3 3 3v5h2m8-16h2v5l3 3-3 3v5h-2M12 11v2',
+	text: 'M5 3h10l4 4v14H5z M9 11h6m-6 4h5',
+	terminal: 'M3 4h18v16H3z M7 9l3 3-3 3m6 0h4',
+	checkCircle: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0 M8 12l3 3 5-6',
 	keys: 'M3 5h18v14H3z M6 9h.1 M10 9h.1 M14 9h.1 M18 9h.1 M6 12h.1 M10 12h.1 M14 12h.1 M18 12h.1 M8 15h8',
 	help: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M9 9a3 3 0 1 1 4 2.8c-1 .4-1 1-1 2 M12 17h.1',
 	external: 'M14 4h6v6 M20 4l-9 9 M10 5H4v15h15v-6',
@@ -49,4 +62,30 @@ export function button(label: string, click: () => void, cls = '', glyph?: Icon)
 	el.type = 'button';
 	el.onclick = click;
 	return el;
+}
+
+export const escapeControl = (char: string) => '\\u{' + char.codePointAt(0)!.toString(16) + '}';
+export const visiblePath = (file: string) => file.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, escapeControl);
+
+export function iconButton(label: string, glyph: Icon, action: () => void, extra = '') {
+	const el = button('', action, 'icon-button ' + extra, glyph);
+	el.setAttribute('aria-label', label);
+	el.title = label;
+	return el;
+}
+
+// A native close event is queued. Clear private previews and reused DOM ids
+// synchronously so immediate reopening always targets the new dialog.
+export function transientDialog(className: string, label: string) {
+	const dialog = node('dialog', className);
+	dialog.setAttribute('aria-label', label);
+	const dismiss = () => {
+		dialog.close();
+		dialog.remove();
+	};
+	dialog.oncancel = event => {
+		event.preventDefault();
+		dismiss();
+	};
+	return {dialog, dismiss};
 }

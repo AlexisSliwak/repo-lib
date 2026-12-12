@@ -1,7 +1,14 @@
 import type {DesktopState, Preferences, SavedSession} from './preferences.js';
 import type {UpdateStatus} from './updater.js';
 import type {ProfileRequest, ProfileView} from '../src/core/profiles.js';
-import type {RepositoryInfo, ReviewContents, SelectOption, SyncReview, SyncSummary} from '../src/core/workflows.js';
+import type {
+	RepositoryInfo,
+	StoredFile,
+	ReviewContents,
+	SelectOption,
+	SyncReview,
+	SyncSummary,
+} from '../src/core/workflows.js';
 
 export const commands = [
 	'init',
@@ -20,6 +27,8 @@ export const commands = [
 	'discover',
 	'pull',
 	'list',
+	'compareAll',
+	'checkProject',
 	'profile',
 ] as const;
 export type Command = (typeof commands)[number];
@@ -30,6 +39,7 @@ export interface Workspace {
 	key: string;
 	projectKeys: string[];
 	usesProfiles: boolean;
+	activeProfiles: string[];
 }
 export type Question =
 	| {kind: 'text'; message: string; placeholder: string; initial?: string}
@@ -55,12 +65,25 @@ export const failureReasons = [
 	'partial output',
 ] as const;
 export type FailureReason = (typeof failureReasons)[number];
+// Project-wide searches need filenames and a count, never the comparison
+// reader, file states, preview content or other profiles from a bulk scan.
+export function projectCheck(rows: readonly StoredFile[], profile: string) {
+	return {
+		profile,
+		files: rows.map(row => row.file),
+		attention: rows.reduce((count, row) => count + Number(row.condition !== 'same'), 0),
+		checkedAt: new Date(),
+	};
+}
+export type ProjectCheck = ReturnType<typeof projectCheck>;
+
 export interface Outcome {
 	reason?: FailureReason;
 	status: 'completed' | 'cancelled' | 'failed';
 	message?: string;
 	retryRemote?: boolean;
-	files?: string[];
+	check?: ProjectCheck;
+	inspection?: {id: number; rows: StoredFile[]};
 	profile?: ProfileView;
 	project?: string;
 	summary?: SyncSummary;
@@ -84,6 +107,8 @@ export interface DesktopApi {
 	run(command: Command, project?: string, request?: ProfileRequest): Promise<Outcome>;
 	answer(id: number, value: Answer): Promise<boolean>;
 	preview(id: number, file: string): Promise<Preview>;
+	compare(id: number, file: string): Promise<Preview>;
+	forgetComparison(): Promise<void>;
 	browse(id: number): Promise<string | null>;
 	cancel(): Promise<void>;
 	onProgress(listener: (event: Progress) => void): () => void;

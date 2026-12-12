@@ -7,6 +7,7 @@ export interface ReviewPreferences {
 }
 
 export const shortcutLabels = {
+	quick: 'Quick switcher',
 	find: 'Find projects or files',
 	library: 'Project library',
 	activity: 'Session activity',
@@ -21,6 +22,8 @@ export type Shortcut = keyof typeof shortcutLabels;
 export const shortcuts = Object.keys(shortcutLabels) as Shortcut[];
 
 export interface Preferences {
+	theme: 'Dark' | 'Light' | 'System';
+	pinned: string[];
 	channel: Channel;
 	automaticChecks: boolean;
 	notifications: boolean;
@@ -32,11 +35,14 @@ export interface Preferences {
 
 export function defaults(): Preferences {
 	return {
+		theme: 'Dark',
+		pinned: [],
 		channel: 'Stable',
 		automaticChecks: false,
 		notifications: true,
 		restoreSession: true,
 		shortcuts: {
+			quick: 'Mod+K',
 			find: 'Mod+F',
 			library: 'Mod+1',
 			activity: 'Mod+2',
@@ -84,6 +90,10 @@ export function checkPreferences(value: unknown): asserts value is Preferences {
 	if (
 		!record(value) ||
 		Object.keys(value).some(key => !Object.hasOwn(defaults(), key)) ||
+		(value.theme !== 'Dark' && value.theme !== 'Light' && value.theme !== 'System') ||
+		!Array.isArray(value.pinned) ||
+		new Set(value.pinned).size !== value.pinned.length ||
+		!Array.from(value.pinned).every(key => typeof key === 'string' && /^[a-f0-9]{64}$/u.test(key)) ||
 		(value.channel !== 'Stable' && value.channel !== 'Nightly') ||
 		typeof value.automaticChecks !== 'boolean' ||
 		typeof value.notifications !== 'boolean' ||

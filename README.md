@@ -22,8 +22,9 @@ Node.js **22.12 or newer**.
 
 Open the [latest stable release](https://github.com/AlexisSliwak/repo-lib/releases/latest)
 or choose a **Nightly** prerelease from [all releases](https://github.com/AlexisSliwak/repo-lib/releases).
-Profiles, change-aware Restore and the new discovery behavior require the nightly
-or a build from current source. The **Nightly** badge identifies prereleases.
+The file checks, quick switcher, profiles and change-aware Restore described
+below require a recent nightly or a build from current source. The **Nightly**
+badge identifies prereleases.
 **Workspace details** shows the running version and channel. If your copy has no
 **Updates** tab, download a newer build from Releases to get the in-app updater.
 
@@ -50,18 +51,55 @@ An existing CLI library appears on startup. On first use, choose **Import
 backup** or **Set up library**. Setup asks whether to discover existing Git
 projects and lets you browse to the library and worktree directories.
 
-- **Project library** lists registered Git checkouts. Use **Add project** to
-  register an existing checkout. **Clone repository** shows the source and destination
-  for approval, clones tracked source into a new worktree folder, and registers its origin.
-  Each project has its own library folder. Cloning leaves submodules uninitialized.
-  Select a project in the sidebar to open its stored files.
-  Press `/` or `Ctrl/Cmd+F` to focus project or filename search.
-- Under **Store in library**, **Add files** and **Add folder** include explicitly
-  selected ignored files. **Refresh stored** updates known copies.
-  **Discover new** suggests only untracked, non-ignored files missing from the
-  current profile and Shared. It leaves existing copies and cleanup for **Refresh
-  stored**. Files staged for addition are already tracked.
-  **Restore** copies stored files back to the worktree.
+### Find a project or file
+
+**Project library** lists registered Git checkouts. Use **Add project** to register
+an existing checkout. **Clone repository** shows the source and destination
+for approval, clones tracked source into a new worktree folder, and registers
+its origin. Each project has its own library folder. Cloning leaves submodules
+uninitialized.
+
+- Star frequently used projects to pin them in the sidebar and at the top of
+  the library. Use **Pinned** to hide everything else.
+- **Check projects** compares saved files with each local checkout. It leaves
+  files untouched and never fetches from a remote. Select **Needs review** to
+  see projects with differences, incomplete checks or unavailable checkouts.
+  Stopping keeps results from projects already checked.
+- Type a project or checked filename in the search box. Press `/` or
+  `Ctrl/Cmd+F` to focus it. **Quick switcher** (`Ctrl/Cmd+K`) finds projects,
+  checked files and actions from any page. Use the arrow keys and Enter to
+  open a result or Esc to close it. Try a project name followed by `.env`.
+- Results reflect the last local check and stay in this window. Open a project
+  or reload it to check again. Searches look at names, never file contents.
+
+### Check and sync files
+
+The project view compares each saved file in the active profile with the
+worktree. A profile copy takes precedence over Shared. Filter by status or
+scope, then select a filename for details and profile actions.
+
+| Status | What to do |
+| --- | --- |
+| **Different** | Choose **Compare** to see the worktree and library versions side by side or in one diff. |
+| **Library only** | Choose **View saved** to inspect a missing file. Restore can bring it back. Refresh keeps it saved. |
+| **In sync** | Both copies matched at the last check. |
+| **Git tracked** | Git owns this path, even if it is only staged. Refresh or Restore can remove the saved copy after review. |
+| **Unavailable** | Check for links, conflicting directories, permissions or recent edits. Reload after resolving the issue. |
+| **Not checked** | Automatic content comparisons read up to 32 MiB per side per project. Choose **Check all sizes** to include the remaining files. |
+
+Comparisons show the local version first and the saved version second. To
+act on one file, choose **Review refresh** or **Review restore**. Repo Lib
+prepares a fresh plan. Only that file starts checked, and only if the same
+action and scope still apply and your selection preference allows it.
+Other changes, including cleanup, stay unchecked. Cancel to leave them all alone.
+
+| Action | Result after review |
+| --- | --- |
+| **Add files** or **Add folder** | Save selected untracked files, including ignored files such as `.env`. |
+| **Discover new** | Suggest only untracked, non-ignored files missing from both the active profile and Shared. |
+| **Refresh stored** | Copy worktree changes to the library in the scope shown for each file. |
+| **Restore** | Check Git first, then copy saved files back to the worktree. |
+
 - For ordinary sync operations, the desktop shows both directories and groups
   the affected filenames by action. Removals in sync reviews affect only library
   copies of files Git now tracks. Select a filename
@@ -70,11 +108,12 @@ projects and lets you browse to the library and worktree directories.
   hidden until selected. Use **Hide file contents** to close the preview.
   Binary files, non-UTF-8 files, files over 256 KiB, and exceptionally large
   text diffs show file sizes. Previews stay out of session activity.
-  By default, each proposed file starts checked. Uncheck any creation, overwrite, or library
-  removal you want to leave for later.
+  For a project-wide sync, every proposed change starts checked by default.
+  Uncheck any creation, overwrite or library removal you want to leave for later.
   **Select all files** works across pages. When you filter the list, **Select
-  matching files** affects only the matches. The **Apply** button shows how many
-  files you have selected. The result lists files you left out.
+  matching files** affects only the matches. The footer counts selections
+  outside the current filter or page. Use **Show selected** to check the full
+  selection before choosing **Apply**. The result lists files you left out.
   Identical files need no action. Cancellation at
   this review preserves every private file. If a reviewed file changes while the
   window is open, start a new review.
@@ -100,6 +139,8 @@ projects and lets you browse to the library and worktree directories.
 
 Open **Workspace details** in the sidebar.
 
+- **Preferences → Appearance** offers Dark, Light and System. System follows
+  the device setting. New installations start in Dark.
 - **Preferences** sets the diff layout and initial file selection. Choose
   **All projects** or a project in the drop-down. A project can inherit either
   setting independently. **Review defaults** inside a project opens its overrides.
@@ -111,12 +152,13 @@ Open **Workspace details** in the sidebar.
   activity**. Turning it off clears the saved location. Searches, file previews,
   pending approvals and unfinished operations stay closed. Window size,
   position and maximization follow the available displays.
-- **Restore defaults** asks for confirmation before resetting shortcuts, review
-  settings, project overrides and startup and update preferences. Your projects,
+- **Restore defaults** asks for confirmation before clearing pins and resetting
+  appearance, shortcuts, review settings, project overrides, startup and update
+  preferences. Your projects,
   profiles, private files and backups stay intact.
 
-Desktop preferences, window state, project identifiers and up to 100 diagnostic
-events live in `repo-lib-desktop.json` in Electron's user data directory.
+Pins use workspace-specific project hashes. Desktop preferences, window state,
+project identifiers and up to 100 diagnostic events live in `repo-lib-desktop.json` in Electron's user data directory.
 Keep `REPO_LIB_CONFIG` separate. On first launch, existing desktop review
 defaults carry over. **Help & logs** lets you read, copy or clear local
 diagnostics and open GitHub to report a bug or suggest an improvement.
@@ -196,7 +238,7 @@ the current checkout and leaves the Git branch alone.
 1. Open the project and choose **New profile**. The first profile becomes active.
    Existing copies stay **Shared**. For example, all environments can use the
    same `.vscode/settings.json`.
-2. Choose **Customize** beside a shared `.env`. Review the new profile copy.
+2. Select the shared `.env` filename, then **Customize**. Review the new profile copy.
    It uses the worktree version if present and the saved shared version otherwise.
    Files added for the first time while a named profile is active belong to that
    profile. To add an ignored `.env`, choose **Add files**.
@@ -816,7 +858,10 @@ review preferences across reload, partial approval of private-file changes,
 current and incoming Git revisions, and profile switching with shared files.
 It also tests both update channels with a simulated GitHub feed, redacted
 logs, retry after a failed remote check, a backup round trip and reopening
-the project in a second Electron process.
+the project in a second Electron process. A separate multi-project fixture
+checks the minimum window size, local comparisons, pins, search, theme
+persistence, stale previews and file selection after the Git index, profile
+scope or worktree changes.
 
 Package verification installs the tarball once in a temporary project with the
 same pnpm pin, then exercises help, listing, profiles, skipped-file output
@@ -874,7 +919,10 @@ reports, private files and local configuration out of Git.
 
 - `desktop/main.ts` owns the native window, file dialogs and IPC.
   `desktop/preload.cts` exposes the desktop API to a sandboxed renderer.
-  `desktop/operations.ts` adapts workflow prompts and cancellation.
+  `desktop/operations.ts` coordinates workflow prompts, previews and cancellation.
+  `desktop/renderer.ts` connects navigation to the file and project lists in
+  `desktop/catalog.ts`, keyboard search in `desktop/switcher.ts` and private
+  comparisons and approvals in `desktop/review.ts`.
   `desktop/services.ts` connects local preferences, diagnostics and help to the
   renderer. `desktop/updater.ts` manages checks and offers. `desktop/installer.ts`
   extracts verified downloads into a new portable app directory.

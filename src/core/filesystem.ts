@@ -85,15 +85,14 @@ export function sameFileState(previous: FileState | null, current: FileState | n
 
 export const maxReviewBytes = 256 * 1024;
 
+const readFlags =
+	process.platform === 'win32' ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+
 /** Read only the regular file captured in the plan, even if the path was replaced. */
 export async function readReviewText(target: string, expected: FileState, signal: AbortSignal): Promise<string | null> {
 	signal.throwIfAborted();
 	if (expected.size > BigInt(maxReviewBytes)) throw new RepoLibError('File exceeds the preview limit.');
-	const flags =
-		process.platform === 'win32'
-			? constants.O_RDONLY
-			: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
-	const handle = await open(target, flags);
+	const handle = await open(target, readFlags);
 	try {
 		const check = async () => {
 			const current = await handle.stat({bigint: true});
@@ -584,15 +583,25 @@ export async function copyFileAtomic(
 	});
 }
 
-export async function filesEqual(first: string, second: string, signal?: AbortSignal): Promise<boolean> {
+export async function filesEqual(
+	first: string,
+	second: string,
+	signal?: AbortSignal,
+	expected?: CopyFileState,
+): Promise<boolean> {
 	signal?.throwIfAborted();
 	let firstHandle: FileHandle | undefined;
 	let secondHandle: FileHandle | undefined;
 	try {
-		firstHandle = await open(first, 'r');
+		firstHandle = await open(first, expected ? readFlags : 'r');
 		signal?.throwIfAborted();
-		secondHandle = await open(second, 'r');
-		const [firstStat, secondStat] = await drainAll([firstHandle.stat(), secondHandle.stat()]);
+		secondHandle = await open(second, expected ? readFlags : 'r');
+		const [firstStat, secondStat] = await drainAll([
+			firstHandle.stat({bigint: true}),
+			secondHandle.stat({bigint: true}),
+		]);
+		if (expected && (!sameFileState(expected.source, firstStat) || !sameFileState(expected.destination, secondStat)))
+			throw new RepoLibError('File changed while comparing the two copies.');
 		signal?.throwIfAborted();
 		if (!firstStat.isFile() || !secondStat.isFile() || firstStat.size !== secondStat.size) {
 			return false;
@@ -600,16 +609,20 @@ export async function filesEqual(first: string, second: string, signal?: AbortSi
 		// One byte beyond a small file permits an actual EOF read even if the
 		// file changed after stat. A matching full block resumes normal reads.
 		const probeLimit = 64 * 1024;
-		const firstBlockSize = Math.min(probeLimit, firstStat.size + 1);
-		const nextBlockSize =
-			firstStat.size > 2 * probeLimit ? Math.min(1024 * 1024, firstStat.size - firstBlockSize) : probeLimit;
+		const size = Number(firstStat.size);
+		const firstBlockSize = Math.min(probeLimit, size + 1);
+		const nextBlockSize = size > 2 * probeLimit ? Math.min(1024 * 1024, size - firstBlockSize) : probeLimit;
+		// An inspection is limited to its captured size, even if a writer keeps
+		// appending. The caller checks the paths against the snapshot after reading.
+		let remaining = expected ? size : Infinity;
 		let firstBuffer = Buffer.allocUnsafe(firstBlockSize);
 		let secondBuffer = Buffer.allocUnsafe(firstBlockSize);
-		for (;;) {
+		while (remaining > 0) {
+			const length = Math.min(firstBuffer.length, remaining);
 			// Settle both reads before cleanup closes their handles on cancellation.
 			const [firstBytes, secondBytes] = await drainAll([
-				readBlock(firstHandle, firstBuffer, signal),
-				readBlock(secondHandle, secondBuffer, signal),
+				readBlock(firstHandle, firstBuffer, signal, length),
+				readBlock(secondHandle, secondBuffer, signal, length),
 			]);
 			if (
 				firstBytes !== secondBytes ||
@@ -619,16 +632,17 @@ export async function filesEqual(first: string, second: string, signal?: AbortSi
 			}
 			// readBlock returns a partial block only after observing EOF. Both
 			// matching partial blocks are complete; another EOF read adds no evidence.
-			if (firstBytes < firstBuffer.length) {
-				return true;
-			}
+			if (firstBytes < length) return !expected;
+			remaining -= firstBytes;
+			if (!remaining) break;
 			if (firstBuffer.length !== nextBlockSize) {
 				firstBuffer = Buffer.allocUnsafe(nextBlockSize);
 				secondBuffer = Buffer.allocUnsafe(nextBlockSize);
 			}
 		}
+		return true;
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+		if (!expected && (error as NodeJS.ErrnoException).code === 'ENOENT') {
 			return false;
 		}
 		throw error;
@@ -637,11 +651,16 @@ export async function filesEqual(first: string, second: string, signal?: AbortSi
 	}
 }
 
-async function readBlock(handle: FileHandle, buffer: Buffer, signal?: AbortSignal): Promise<number> {
+async function readBlock(
+	handle: FileHandle,
+	buffer: Buffer,
+	signal?: AbortSignal,
+	length = buffer.length,
+): Promise<number> {
 	let offset = 0;
-	while (offset < buffer.length) {
+	while (offset < length) {
 		signal?.throwIfAborted();
-		const {bytesRead} = await handle.read(buffer, offset, buffer.length - offset, null);
+		const {bytesRead} = await handle.read(buffer, offset, length - offset, null);
 		signal?.throwIfAborted();
 		if (bytesRead === 0) break;
 		offset += bytesRead;

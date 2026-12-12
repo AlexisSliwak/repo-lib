@@ -24,6 +24,18 @@ For nested projects, follow the incoming Git tree changes before merge as well
 as the private-file overlay. Exercise bare directories on either side,
 ordinary and linked child checkouts, a missing child marker, and child
 registration during approval with `tests/nested-sync-edges.test.ts`.
+Trace `desktop/catalog.ts` and `desktop/switcher.ts` through the inspection
+commands to `inspectProjectWorkflow`. With `tests/project-inspection.test.ts`,
+`tests/comparison-resources.test.ts` and `tests/desktop/browsing.mjs`, check
+the automatic byte limit, missing and unsafe files, staged additions, nested
+checkouts, profile overrides, cancellation and unavailable checkouts. Verify
+that a bulk check returns only a summary, never a preview reader. Try an old
+comparison after navigating, changing scope or editing the file. A review
+started from a comparison must replan and respect selection preferences,
+including on retry. Change a creation to an overwrite and remove an override.
+Neither change should start checked. Check the smallest supported window,
+keyboard navigation, pin scope, theme persistence and shortcuts on upgrade.
+
 Trace desktop clone and repository settings through `cloneRepositoryWorkflow` and
 `configureRemoteWorkflow`. Verify the intended origin, checkout/mirror ownership,
 explicit fetch URL, branch configuration and separate confirmations using

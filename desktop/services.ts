@@ -90,7 +90,7 @@ export async function startServices(
 			running() ||
 			!(await confirm(
 				'Restore default preferences?',
-				'Reset review defaults, project overrides, shortcuts, startup and update preferences. Projects, saved files, profiles and backups stay untouched.',
+				'Reset appearance, pinned projects, review defaults, project overrides, shortcuts, startup and update preferences. Projects, saved files, profiles and backups stay untouched.',
 				'Restore defaults',
 			))
 		)

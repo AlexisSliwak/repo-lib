@@ -165,3 +165,51 @@ it('restores normal bounds on the most visible display, recovers missing display
 		minHeight: 480,
 	});
 });
+
+it('upgrades old bindings without taking over Quick switcher keys and persists appearance and pins by workspace hash', async () => {
+	await using box = await createSandbox();
+	const file = path.join(box.root, 'repo-lib-desktop.json');
+	const store = new DesktopStore(box.root);
+	await store.setPreferences(defaults());
+	const previous = JSON.parse(await readFile(file, 'utf8'));
+	delete previous.navigation;
+	previous.preferences.shortcuts.find = 'Mod+K';
+	previous.preferences.shortcuts.activity = 'Mod+Shift+K';
+	previous.preferences.channel = 'Nightly';
+	await writeFile(file, JSON.stringify(previous));
+	const upgraded = new DesktopStore(box.root);
+	await upgraded.load();
+	expect(upgraded.current.warning).toBe('');
+	const prefs = structuredClone(upgraded.preferences);
+	expect(prefs.theme).toBe('Dark');
+	expect(prefs.channel).toBe('Nightly');
+	expect(shortcutFor('Mod+K', prefs)).toBe('find');
+	expect(shortcutFor('Mod+Shift+K', prefs)).toBe('activity');
+	expect(shortcutFor(prefs.shortcuts.quick, prefs)).toBe('quick');
+	prefs.pinned.push(session.project);
+	prefs.theme = 'System';
+	await upgraded.setPreferences(prefs);
+	const saved = JSON.parse(await readFile(file, 'utf8'));
+	expect(saved.preferences).toEqual(previous.preferences);
+	expect(JSON.stringify(saved)).not.toContain('private/client');
+	const reopened = new DesktopStore(box.root);
+	await reopened.load();
+	expect(reopened.preferences).toEqual(prefs);
+	const another = workspaceWithKeys({...current, worktreeRoot: '/alternative'});
+	expect(reopened.preferences.pinned).not.toContain(another.projectKeys[0]);
+	expect((await reopened.reset()).preferences).toEqual(defaults());
+});
+it('rejects readable pin names and repeated keys, sparse arrays and unknown appearance values', () => {
+	const sparse: string[] = [];
+	sparse.length = 1;
+	for (const invalid of [
+		{pinned: ['a/b']},
+		{pinned: [session.project, session.project]},
+		{pinned: sparse},
+		{pinned: 'abc'},
+		{theme: 'default'},
+		{theme: null},
+	]) {
+		expect(() => checkPreferences({...defaults(), ...invalid})).toThrow();
+	}
+});

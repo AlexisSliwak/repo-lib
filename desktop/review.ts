@@ -1,15 +1,17 @@
 import type {SyncReview} from '../src/core/workflows.js';
 import type {Preview} from './contracts.js';
 import {diffText, splitRows, type DiffLine, type TextDiff} from './diff.js';
-import {button, group, icon, node} from './elements.js';
+import {button, group, icon, node, escapeControl, visiblePath, iconButton, transientDialog} from './elements.js';
 
 import type {ReviewPreferences} from './preferences.js';
 type Layout = ReviewPreferences['layout'];
 type Action = 'create' | 'replace' | 'remove';
+export interface ReviewTarget {
+	file: string;
+	profileId: string | undefined;
+	action: 'create' | 'replace';
+}
 const statuses = {create: 'Added', replace: 'Modified', remove: 'Deleted'};
-const escapeControl = (char: string) => '\\u{' + char.codePointAt(0)!.toString(16) + '}';
-const visiblePath = (file: string) => file.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, escapeControl);
-
 function lineCell(line: DiffLine | undefined, side: 'old' | 'new' | 'both', showEndings: boolean) {
 	const cell = group('diff-line ' + (line?.kind ?? 'blank'));
 	if (!line) return cell;
@@ -51,7 +53,7 @@ function renderLines(diff: TextDiff, layout: Layout) {
 	return body;
 }
 
-function size(bytes: number | null) {
+export function size(bytes: number | null) {
 	if (bytes === null) return 'No file';
 	if (bytes < 1024) return `${bytes} B`;
 	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
@@ -63,6 +65,7 @@ export function reviewPanel(
 	read: (file: string) => Promise<Preview>,
 	onSelection: (count: number) => void,
 	preferences: ReviewPreferences,
+	focus?: ReviewTarget,
 ) {
 	const storing = plan.direction === 'store';
 	const fixed = Boolean(plan.profileChange);
@@ -108,7 +111,18 @@ export function reviewPanel(
 		{action: 'remove', paths: plan.removeFromWorktree ?? [], title: 'Remove from worktree · saved in outgoing profile'},
 	] as const;
 	const all = groups.flatMap(group => group.paths);
-	const included = new Set<string>(preferences.selectAll || fixed ? all : []);
+	const focused = focus !== undefined && !fixed;
+	const focusFile = focus?.file;
+	// Only preselect the same action on the same stored copy. A new override,
+	// a removed override, or a newly created local file needs a fresh choice.
+	const target =
+		focused &&
+		plan[focus.action].includes(focus.file) &&
+		(plan.copyProfiles && Object.hasOwn(plan.copyProfiles, focus.file) ? plan.copyProfiles[focus.file] : undefined) ===
+			focus.profileId;
+	const included = new Set<string>(
+		fixed ? all : focused ? (target && preferences.selectAll ? [focus.file] : []) : preferences.selectAll ? all : [],
+	);
 	const count = all.length;
 	const list = group('change-files');
 	const nav = group(
@@ -150,6 +164,19 @@ export function reviewPanel(
 	if (plan.profileChange)
 		panel.prepend(group('profile-review', icon('layers'), node('strong', '', plan.profileChange.explanation)));
 	if (plan.notice) panel.prepend(node('p', 'profile-review', plan.notice));
+	if (focused)
+		panel.prepend(
+			node(
+				'p',
+				'focus-notice',
+				target
+					? visiblePath(focus.file) +
+							(preferences.selectAll
+								? ' is the only file checked to start.'
+								: ' is ready to review. Nothing is checked.')
+					: 'This file or its scope changed. Nothing is checked. Review the new plan or cancel.',
+			),
+		);
 	const buttons = new Map<Layout, HTMLButtonElement>();
 	let layout: Layout = preferences.layout;
 	let selected: {file: string; action: Action} | undefined;
@@ -235,18 +262,44 @@ export function reviewPanel(
 	const bulkText = node('span');
 	const bulkLabel = node('label', 'review-bulk');
 	bulkLabel.append(bulk, bulkText);
+	let selectedOnly = false;
+	const filter = node('input', 'text-input diff-filter');
+	const hidden = node('span', 'hidden-selection');
+	hidden.setAttribute('role', 'status');
+	const toggle = button(
+		'Show selected',
+		() => {
+			selectedOnly = !selectedOnly;
+			filter.value = '';
+			toggle.setAttribute('aria-pressed', String(selectedOnly));
+			toggle.textContent = selectedOnly ? 'Show all' : 'Show selected';
+			renderFiles('');
+		},
+		'small link',
+	);
+	const selectionTools = group('selection-tools', hidden, toggle);
+	const visibleCount = () => {
+		const outside = included.size - list.querySelectorAll('.review-paths input:checked').length;
+		hidden.textContent = outside ? outside + ' selected out of view' : '';
+		toggle.disabled = !selectedOnly && !included.size;
+	};
 	let matching: string[] = [];
 	let matchingChecked = 0;
 	const updateSelection = () => {
 		bulk.disabled = matching.length === 0;
 		bulk.checked = matching.length > 0 && matchingChecked === matching.length;
 		bulk.indeterminate = matchingChecked > 0 && matchingChecked < matching.length;
+		visibleCount();
 		onSelection(included.size);
 	};
 	bulk.onchange = () => {
 		for (const file of matching) {
 			if (bulk.checked) included.add(file);
 			else included.delete(file);
+		}
+		if (selectedOnly) {
+			renderFiles(filter.value.toLowerCase());
+			return;
 		}
 		matchingChecked = bulk.checked ? matching.length : 0;
 		for (const box of list.querySelectorAll<HTMLInputElement>('input[type=checkbox]'))
@@ -259,7 +312,9 @@ export function reviewPanel(
 		matchingChecked = 0;
 		bulkText.textContent = query ? 'Select matching files' : 'Select all files';
 		for (const {action, paths, title: heading} of groups) {
-			const filtered = query ? paths.filter(file => labelFor(file).toLowerCase().includes(query)) : paths;
+			const filtered = paths.filter(
+				file => (!selectedOnly || included.has(file)) && (!query || labelFor(file).toLowerCase().includes(query)),
+			);
 			if (!filtered.length) continue;
 			for (const file of filtered) {
 				matching.push(file);
@@ -272,8 +327,8 @@ export function reviewPanel(
 				rows,
 			);
 			const pager = group('pager');
-			let page = 0;
 			const pageSize = 50;
+			let page = target && !query ? Math.max(0, Math.floor(filtered.indexOf(focus.file) / pageSize)) : 0;
 			const update = () => {
 				rows.replaceChildren();
 				for (const file of filtered.slice(page * pageSize, (page + 1) * pageSize)) {
@@ -281,6 +336,7 @@ export function reviewPanel(
 					const row = button(label, () => void select(file, action, row), 'diff-file ' + action, 'file');
 					row.setAttribute('aria-label', statuses[action] + ' ' + label);
 					row.title = label;
+					if (target && file === focusFile) row.classList.add('focused-file');
 					if (selected?.file === file) row.setAttribute('aria-current', 'true');
 					const box = node('input');
 					box.type = 'checkbox';
@@ -290,6 +346,11 @@ export function reviewPanel(
 					box.onchange = () => {
 						if (box.checked) included.add(file);
 						else included.delete(file);
+						if (selectedOnly) {
+							renderFiles(query);
+							toggle.focus();
+							return;
+						}
 						matchingChecked += box.checked ? 1 : -1;
 						updateSelection();
 					};
@@ -298,6 +359,7 @@ export function reviewPanel(
 					else item.append(box, row);
 					rows.append(item);
 				}
+				visibleCount();
 				pager.replaceChildren();
 				if (filtered.length <= pageSize) return;
 				const prev = button(
@@ -328,7 +390,6 @@ export function reviewPanel(
 		updateSelection();
 	};
 	if (count > 8) {
-		const filter = node('input', 'text-input diff-filter');
 		filter.type = 'search';
 		filter.placeholder = 'Filter files…';
 		filter.setAttribute('aria-label', 'Filter changed files');
@@ -338,5 +399,114 @@ export function reviewPanel(
 	renderFiles('');
 	if (!fixed) nav.append(bulkLabel);
 	nav.append(list);
-	return {panel, selectedFiles: () => [...included]};
+	return {panel, selectionTools: fixed || count < 2 ? undefined : selectionTools, selectedFiles: () => [...included]};
+}
+
+// Comparing a displayed file never starts a sync, changes Git or creates an activity entry.
+export function openComparison(
+	file: string,
+	scope: string,
+	layout: Layout,
+	read: () => Promise<Preview>,
+	review: (command: 'push' | 'pull', action: ReviewTarget['action']) => void,
+	reload: () => void,
+) {
+	const {dialog, dismiss} = transientDialog('comparison', 'Compare ' + visiblePath(file));
+	const close = iconButton('Close comparison', 'close', dismiss);
+	const heading = group(
+		'dialog-head',
+		group('dialog-icon', icon('compare')),
+		group('compare-title', node('span', 'label', 'Read-only comparison · ' + scope), node('h2', '', visiblePath(file))),
+		close,
+	);
+	const controls = group('diff-layout');
+	const info = group('diff-stats');
+	const title = group('diff-toolbar', node('h3', '', 'Worktree → Library'), info, controls);
+	const sides = group('diff-sides');
+	const body = group('diff-content', node('p', 'diff-empty', 'Comparing the saved and local copies…'));
+	body.tabIndex = 0;
+	body.setAttribute('role', 'region');
+	body.setAttribute('aria-label', 'File differences');
+	const hint = node('span', 'muted', 'No files have been changed.');
+	const footer = group('dialog-actions', hint);
+	const done = button('Close', dismiss);
+	footer.append(done);
+	dialog.append(heading, group('compare-body', title, sides, body), footer);
+	document.body.append(dialog);
+	dialog.showModal();
+	done.focus();
+	void read()
+		.catch((): Preview => ({kind: 'unavailable'}))
+		.then(preview => {
+			if (!dialog.open) return;
+			if (preview.kind === 'unavailable') {
+				body.replaceChildren(
+					node(
+						'p',
+						'diff-empty',
+						'The files, profile or Git index changed, or a file is unavailable. Reload to check again.',
+					),
+				);
+				footer.insertBefore(
+					button(
+						'Reload project',
+						() => {
+							dismiss();
+							reload();
+						},
+						'small',
+						'refresh',
+					),
+					done,
+				);
+				return;
+			}
+			const missing = preview.beforeBytes === null;
+			hint.textContent = missing
+				? 'Restore checks Git first, then reviews the saved copy.'
+				: 'Refresh updates the library. Restore checks Git first, then updates the worktree.';
+			sides.append(
+				node('span', '', 'Worktree · ' + size(preview.beforeBytes)),
+				node('span', '', 'Library · ' + size(preview.afterBytes)),
+			);
+			const diff = preview.kind === 'text' ? diffText(preview.before, preview.after) : null;
+			if (diff?.hunks.length) {
+				info.append(node('span', 'plus-lines', '+' + diff.added), node('span', 'minus-lines', '−' + diff.removed));
+				const draw = () => {
+					for (const item of controls.querySelectorAll('button'))
+						item.setAttribute('aria-pressed', String(item.textContent === layout));
+					body.replaceChildren(renderLines(diff, layout));
+				};
+				for (const mode of ['Unified', 'Split'] as const)
+					controls.append(
+						button(mode, () => {
+							layout = mode;
+							draw();
+						}),
+					);
+				draw();
+			} else {
+				const message =
+					preview.kind === 'binary'
+						? 'Binary or non-UTF-8 file. Compare the sizes above.'
+						: preview.kind === 'large'
+							? 'The text preview is limited to 256 KiB.'
+							: diff
+								? 'The saved file is empty.'
+								: 'This file has too many lines to preview.';
+				body.replaceChildren(node('p', 'diff-empty', message));
+			}
+			const start = (cmd: 'push' | 'pull') => {
+				dismiss();
+				review(cmd, missing ? 'create' : 'replace');
+			};
+			const action = button('Review restore', () => start('pull'), 'small', 'restore');
+			action.title = 'Check Git, then review copying from the library into the worktree.';
+			if (!missing) {
+				const store = button('Review refresh', () => start('push'), 'small', 'store');
+				store.title = 'Review replacing the saved copy with the worktree version.';
+				footer.insertBefore(store, done);
+			}
+			footer.insertBefore(action, done);
+		});
 }

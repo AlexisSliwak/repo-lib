@@ -51,6 +51,12 @@ publish real library payload. See [README.md](README.md) for command semantics.
 - Desktop clone reserves a new checkout and mirrored library entry. Keep each
   project's approved restore URL independent of its named Git remotes. Changing
   a branch upstream requires a separate confirmation and must preserve HEAD.
+- Desktop browsing checks only the effective saved files against the local
+  checkout. Never fetch, discover additions or modify payload during a check.
+  Keep search results in memory. Revalidate both copies, scope and Git index
+  before showing private contents. A comparison never grants approval. A new
+  review may preselect only the same file, scope and action when launched from
+  a comparison. Count selections hidden by filters and pagination.
 - Keep desktop preferences separate from workspace data. Reset must preserve
   projects, profiles and payload. Scope overrides to the workspace and project.
   Remember the last project or library position through settings and activity.

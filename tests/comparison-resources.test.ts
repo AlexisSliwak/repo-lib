@@ -1,7 +1,7 @@
-import {open, writeFile} from 'node:fs/promises';
+import {appendFile, open, rename, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {afterEach, beforeEach, expect, it, vi} from 'vitest';
-import {filesEqual} from '../src/core/filesystem.js';
+import {assertCopyState, captureCopyState, filesEqual} from '../src/core/filesystem.js';
 import {CancelledError} from '../src/core/errors.js';
 import {createSandbox, type Sandbox} from './helpers.js';
 
@@ -172,4 +172,29 @@ it('detects a size mismatch before reading or allocating large read buffers', as
 	await handle.close();
 	expect(await filesEqual(first, second)).toBe(false);
 	expect(measured.reads).toBe(0);
+});
+
+it('limits an inspection to the captured bytes while both files grow and refuses the stale snapshot', async () => {
+	await pair(513);
+	const state = await captureCopyState(first, second);
+	const grow = async () => {
+		const extra = Buffer.alloc(2 * 1024 * 1024, 42);
+		await Promise.all([appendFile(first, extra), appendFile(second, extra)]);
+	};
+	let growing: Promise<void> | undefined;
+	measured.beforeRead = () => (growing ??= grow());
+	await filesEqual(first, second, undefined, state);
+	expect(measured.bytes).toBeLessThanOrEqual(513 * 2);
+	expect(measured.closes).toBe(2);
+	await expect(assertCopyState(first, second, state)).rejects.toThrow(/changed/u);
+});
+
+it('refuses to read a replaced file whose length happens to match the captured length', async () => {
+	await pair(4096);
+	const state = await captureCopyState(first, second);
+	await rename(second, second + '.old');
+	await writeFile(second, Buffer.alloc(4096, 13));
+	await expect(filesEqual(first, second, undefined, state)).rejects.toThrow(/changed/u);
+	expect(measured.bytes).toBe(0);
+	expect(measured.closes).toBe(2);
 });

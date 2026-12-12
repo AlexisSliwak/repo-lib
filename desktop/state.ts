@@ -2,7 +2,8 @@ import {createHash} from 'node:crypto';
 import {lstat, readFile, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {replaceFileAtomic} from '../src/core/atomic-file.js';
-import {getConfigPath, type ConfigPathOptions} from '../src/core/config.js';
+import {payloadPathIdentity} from '../src/core/path-policy.js';
+import {getConfigPath, type ProjectProfile, type ConfigPathOptions} from '../src/core/config.js';
 import {assertSafePath, getPathType} from '../src/core/filesystem.js';
 import {commands, failureReasons, type FailureReason, type Workspace, type Outcome} from './contracts.js';
 import {defaults, checkPreferences, record, validSession, type DesktopState, type SavedSession} from './preferences.js';
@@ -55,7 +56,9 @@ const hash = (...parts: string[]) => createHash('sha256').update(JSON.stringify(
 export function workspaceWithKeys(
 	{libraryRoot, worktreeRoot, projects}: Pick<Workspace, 'libraryRoot' | 'worktreeRoot' | 'projects'>,
 	usesProfiles = false,
+	profiles: readonly ProjectProfile[] = [],
 ): Workspace {
+	const active = new Map(profiles.filter(p => p.active).map(p => [payloadPathIdentity(p.project), p.name]));
 	const key = hash(libraryRoot, worktreeRoot);
 	return {
 		libraryRoot,
@@ -63,6 +66,7 @@ export function workspaceWithKeys(
 		projects,
 		key,
 		usesProfiles,
+		activeProfiles: projects.map(id => active.get(payloadPathIdentity(id)) ?? 'Shared'),
 		projectKeys: projects.map(project => hash(key, project)),
 	};
 }
@@ -99,6 +103,36 @@ export function diagnosticText(log: readonly Diagnostic[], version: string) {
 			.filter(diagnostic)
 			.map(e => `${new Date(e.at).toISOString()}  ${e.action}  ${e.result}${e.reason ? '  ' + e.reason : ''}`),
 	].join('\n');
+}
+
+// Keep the original preference shape readable by the previous portable
+// build. Pins are device-local project hashes, never paths or file names.
+function storedSettings({
+	theme,
+	pinned,
+	shortcuts: {quick, ...shortcuts},
+	...preferences
+}: DesktopState['preferences']) {
+	return {preferences: {...preferences, shortcuts}, navigation: {theme, pinned, quick}};
+}
+
+function loadSettings(value: unknown, navigation: unknown) {
+	if (!record(value) || !record(value.shortcuts)) throw new Error('Invalid desktop preferences.');
+	if (navigation !== undefined && !record(navigation)) throw new Error('Invalid navigation preferences.');
+	const used = new Set(Object.values(value.shortcuts));
+	// Users of the previous build could already have assigned Ctrl/Cmd+K.
+	const fallback = ['K', 'P', 'L', 'B', 'E']
+		.flatMap(key => ['Mod+' + key, 'Mod+Shift+' + key])
+		.find(binding => !used.has(binding));
+	const extra = navigation ?? {theme: 'Dark', pinned: [], quick: fallback};
+	const settings = {
+		...value,
+		theme: extra.theme,
+		pinned: extra.pinned,
+		shortcuts: {...value.shortcuts, quick: extra.quick},
+	};
+	checkPreferences(settings);
+	return settings;
 }
 
 interface Stored {
@@ -149,12 +183,12 @@ export class DesktopStore {
 			if (!stat.isFile() || stat.size > 4 * 1024 * 1024) throw new Error();
 			const data: unknown = JSON.parse(await readFile(this.file, 'utf8'));
 			if (!record(data) || data.version !== 1 || typeof data.migrated !== 'boolean') throw new Error();
-			checkPreferences(data.preferences);
+			const preferences = loadSettings(data.preferences, data.navigation);
 			this.state = {
 				version: 1,
-				preferences: data.preferences,
+				preferences,
 				frame: validFrame(data.frame) ? data.frame : null,
-				session: data.preferences.restoreSession && validSession(data.session) ? data.session : null,
+				session: preferences.restoreSession && validSession(data.session) ? data.session : null,
 				log: Array.isArray(data.log) ? data.log.filter(diagnostic).slice(-maxEvents) : [],
 				migrated: data.migrated,
 			};
@@ -239,7 +273,7 @@ export class DesktopStore {
 		this.pending = this.pending.then(async () => {
 			try {
 				await this.checkFile();
-				const data = JSON.stringify(this.state);
+				const data = JSON.stringify({...this.state, ...storedSettings(this.preferences)});
 				if (Buffer.byteLength(data) > 4 * 1024 * 1024) throw new Error();
 				await replaceFileAtomic(this.file, async temp => {
 					await writeFile(temp, data, {mode: 0o600, flag: 'wx'});
