@@ -1,17 +1,95 @@
-# repo-lib
+<img align="right" width="210" alt="" src="https://raw.githubusercontent.com/AlexisSliwak/repo-lib/main/desktop/assets/archive.png">
 
-`repo-lib` is a small local companion for projects whose source code lives in
-remote Git repositories. It keeps only untracked, machine-local project files
-such as `.env` files in a separate **library**, then restores those files into
-the corresponding project in a **worktree**.
+# Repo Lib
+
+Keep local files such as `.env` alongside your Git projects, even after a fresh
+clone. Repo Lib stores the untracked files you select in a separate **library**
+and restores them to the matching project in your **worktree**.
+
+[Desktop](#desktop-app) · [CLI quick start](#quick-start) · [Development](#development) · [Builds](#continuous-integration-and-builds)
 
 > [!WARNING]
 > The library is plain, unencrypted storage and may contain passwords, API keys,
-> certificates, and other secrets. Keep it private, protect it with appropriate
-> filesystem permissions and backups, and never publish or commit it.
+> certificates, and other secrets. Keep the library outside **every** Git checkout,
+> restrict access to it, back it up privately, and never publish or commit it.
 
-`repo-lib` is an interactive terminal application built with React and Ink. It
-requires Node.js **22.12 or newer**.
+Repo Lib has an Electron desktop app and an interactive CLI. Both use the same
+configuration, project registry and sync workflows. Git must be available on
+the system PATH. The packaged desktop app includes its runtime. The CLI requires
+Node.js **22.12 or newer**.
+
+## Desktop app
+
+To try the current code, [run from source](#development) or download a
+[verified development build](#continuous-integration-and-builds).
+Launch **Repo Lib** from its application folder. On Windows, keep
+`Repo Lib.exe` with its sibling files. An existing CLI library appears on
+startup. On first use, select **Set up library**, choose whether to discover
+existing Git projects, and enter or browse to the library and worktree directories.
+
+- **Project library** lists registered Git checkouts. Use **Add project** to
+  register an existing checkout. **Clone repository** shows the source and destination
+  for approval, clones tracked source into a new worktree folder, and registers its origin.
+  Each project has its own library folder. Cloning leaves submodules uninitialized.
+  Select a project in the sidebar to open its stored files.
+  Press `/` or `Ctrl/Cmd+F` to focus project or filename search.
+- Under **Store in library**, **Add files** and **Add folder** include explicitly
+  selected ignored files. **Refresh stored** updates known copies.
+  **Discover new** also finds untracked, non-ignored files.
+  **Restore** copies stored files back to the worktree.
+- Before changing private files, the desktop shows both directories and groups
+  the affected filenames under **Create**, **Replace**, and **Remove**. Removal
+  applies only to the library copy of a file Git now tracks. Select a filename
+  to see its line changes in **Unified** or **Split** view. The comparison runs
+  from the current destination to the proposed result. File contents stay
+  hidden until selected. Use **Hide file contents** to close the preview.
+  Binary files, non-UTF-8 files, files over 256 KiB, and exceptionally large
+  text diffs show file sizes. Previews stay out of session activity.
+  By default, each proposed file starts checked. Uncheck any creation, overwrite, or library
+  removal you want to leave for later.
+  **Select all files** works across pages. When you filter the list, **Select
+  matching files** affects only the matches. The **Apply** button shows how many
+  files you have selected. The result lists files you left out.
+  Identical files need no action. Cancellation at
+  this review preserves every private file. If a reviewed file changes while the
+  window is open, start a new review.
+- Remote restores show the local branch, upstream and fetch URL for approval before updating tracked source with Git.
+  The private-file review uses the resulting checkout. A completed Git update
+  stays in place if you cancel the private-file review.
+- **Session activity** keeps the last 30 operation results in memory for this
+  window. **Workspace details** shows both roots and saves desktop review defaults.
+  Choose a unified or side-by-side diff, and whether to start with all files
+  checked or select them individually. These preferences apply to future reviews on this device.
+- Cancelling or closing the window during work asks the current operation to
+  stop and waits for cleanup. Once application of an approved plan starts,
+  completed removals and copies remain. Expand a result count to see its paths.
+
+### Working with remotes
+
+Open a project and select **Repository settings** to see its local branch,
+upstream, configured fetch URLs, and the source used by **Restore**. Opening
+settings reads local Git state and can identify an uncommitted tracked change,
+detached checkout, missing upstream, or stale source association before a restore.
+
+1. **Add remote** saves a name and fetch address in Git configuration shared by linked worktrees. Use an HTTPS,
+   HTTP, SSH or `git://` URL, an SCP-style address such as `git@host:team/project.git`,
+   a file URL, or an absolute local repository path. Configure hosted access
+   with your Git credential helper or SSH agent. Embedded HTTP credentials,
+   passwords and URL query strings are rejected for new connections.
+2. **Choose restore source** selects the exact fetch URL saved in the library.
+   Use this after a remote moves, or to switch between a fork and upstream.
+   The change takes effect for both the desktop and CLI. Private documents stay
+   on this machine.
+3. **Set upstream** fetches the named remote branch and sets the current local
+   branch to track it. The prompt shows both branches and the URL. This changes
+   Git configuration shared with other Git tools. If one remote name has
+   multiple fetch URLs, give a secondary URL its own name to track it. For a
+   custom fetch refspec, configure the upstream with Git. A later **Restore**
+   separately confirms and performs the fast-forward before reviewing private files.
+
+Cloning requires a new top-level folder name in the configured worktree and
+an unused matching library path. If registration fails after Git finishes,
+the checkout is preserved. Inspect it and use **Add project** to register it.
 
 ## Concepts
 
@@ -22,12 +100,64 @@ requires Node.js **22.12 or newer**.
 - Tracked Git files are never stored in the library. This includes files staged
   for addition and files deleted from disk but still present in the index.
 - Nested Git repositories, submodules, and linked worktrees are separate
-  projects. Operations on a parent project do not enter them.
+  projects. Register a child checkout separately to store or restore its files.
+  Parent operations also protect bare repositories and separate Git administration
+  directories in either tree. Detection uses the on-disk layout, including
+  `HEAD` with `objects` and `refs`, or `HEAD` with `commondir` and `gitdir`.
+  A folder name ending in `.git` alone is eligible for storage.
+  Both configured roots must be outside Git administration directories.
+- Windows project registration and boundaries ignore path casing; duplicate
+  registrations with different casing are rejected.
+  Native containment and registered-project identity in both roots are checked
+  before using a Git root: distinct names such as `k`/`K`, or `a`/`A` in a case-sensitive Windows
+  directory, must not select another project's index or library payload.
+  If the two roots disagree about case identity, correct the registered spelling
+  or directory names before retrying; repo-lib does not merge different mirrors.
+- Project paths cannot contain reserved `.git` or `remote-repo.txt` segments.
+  Project commands stop if the configured library root contains a `.git` entry
+  or a mapped library project sits at or beneath a nested Git repository.
+- POSIX project directory names containing literal backslashes are rejected:
+  portable project paths must map back to the exact Git root. This check also
+  applies to indexed submodules, including uninitialized ones, before pruning.
+- Filename bytes must be valid UTF-8. Unsupported names in Git path output or
+  directory discovery cause an error instead of mapping to another file. The same
+  check applies when resolving directory aliases and the current working directory.
+- Paths and remote URLs must contain well-formed Unicode. Unpaired UTF-16
+  surrogates, including escaped values in configuration JSON, are rejected
+  instead of silently resolving to replacement-character names.
 - The current project is determined from the current directory with Git's
-  project root. It must be registered beneath the configured worktree root.
+  project root. It must be beneath the configured worktree root. `add`, `push`,
+  and `pull` register projects on first use; `list` requires an existing entry.
 
 One active library/worktree pair is stored in the operating system's user
 configuration directory.
+
+`REPO_LIB_CONFIG` can select a different configuration file. Keep it outside
+both managed roots, including through directory aliases. Both the configuration
+file itself and the directory entry replaced during a save must be outside the roots. Configuration inside
+either root is rejected so registration cannot overwrite source or payload,
+and synchronization cannot copy or prune the active configuration. To relocate
+an existing configuration, move it outside both roots and update the override.
+Configuration must be a regular file containing valid UTF-8 JSON. Devices,
+FIFOs, and directories are rejected before reading or replacement. Loading
+malformed bytes fails rather than silently changing project or root names.
+Project lists saved under another system locale remain readable. New saves use
+stable UTF-8 byte ordering; loading does not rewrite existing configuration.
+Loading validates the stored project list once without sorting it again.
+Project lookup compares validated relative names and constructs absolute paths
+only for matching descendants. `list` reuses those descendants when adding
+boundaries from the current Git index.
+
+Before saving a first-use project registration, repo-lib checks that the
+configuration still matches the settings it loaded, and checks again after
+staging the update. Changed, removed, or unreadable configuration stops the
+command before payload synchronization; newer contents are preserved. Retry
+after other writers have stopped. A remote marker already created remains.
+These checks do not lock the configuration against concurrent writers.
+
+First-use registration creates a missing remote marker exclusively. If a marker
+appears while you select a remote, the command stops and preserves it, including
+an unfinished marker. Inspect that association before retrying.
 
 ## Quick start
 
@@ -59,6 +189,22 @@ can add a Git remote later and run `npx @alexissliwak/repo-lib push`.
 
 The library destination must be empty, and the library and worktree roots must
 not overlap.
+Initialization validates the selected project registrations before publishing
+the library. On Windows, selected project names that differ only by case cannot
+share a registration, even when the worktree filesystem stores them separately.
+
+If an initially missing library destination appears while initialization waits
+for your choices, initialization stops and preserves that directory.
+If the selected worktree directory is moved, replaced, or redirected during
+registration choices, initialization stops before publishing those registrations.
+Initialization also checks that its temporary directory and ancestors have not
+been replaced or redirected before writing, publishing, or cleaning it. If safe
+cleanup cannot be confirmed, it preserves the path and reports it for inspection.
+
+Directory input preserves significant spaces. `~` and `~/` expand to your home
+directory; enter directory names without surrounding shell quotes.
+
+Discovery recognizes case variants of `.git` on Windows and skips their contents.
 
 ## Commands
 
@@ -76,6 +222,20 @@ npx @alexissliwak/repo-lib init
 Initialization shows the plaintext-storage warning before configuration is
 saved. It does not copy untracked files from an existing worktree.
 
+An existing empty library directory is retained, including its ownership and
+access permissions. Registration choices are collected before creating entries;
+new directories and markers are created exclusively. If entry creation fails,
+completed entries remain and the command reports the preserved location. A failed
+new-marker write can leave an incomplete marker; inspect preserved entries before
+retrying. Configuration is not saved until all entries have been created.
+Remote discovery processes at most four repositories and four remotes per
+repository concurrently, keeping resource use bounded for large worktrees.
+
+If configuration saving fails after the library directory is created, that
+directory and its contents are preserved. The command reports its location and
+fails; inspect the preserved files before retrying. A non-empty library still
+cannot be used as an initialization destination.
+
 ### `repo-lib add <path...>`
 
 Explicitly adds files or directories from the current project to its library:
@@ -87,9 +247,24 @@ npx @alexissliwak/repo-lib add .env config/local.json private-certs/
 Directories are traversed recursively. Only untracked regular files are copied.
 Explicitly named ignored files are eligible, which makes `add` the appropriate
 command for `.env` and similar files. Tracked files, `.git`,
-`remote-repo.txt`, nested projects, symlinks, and junctions are skipped.
+`remote-repo.txt`, and nested projects are skipped. Directory walks skip links
+and junctions; explicitly selecting a link or a path through one is rejected.
+An explicit selection stops at the first reserved or child-project boundary,
+including when the named file beneath it is missing.
 
 All paths must remain inside the current Git project.
+
+Before copying, `add` checks all selected destinations for type conflicts and
+previews differing library files. Replacing them requires confirmation.
+Files with identical contents are left untouched, including their timestamps.
+Repeated selections of the same file are copied once, including case variants
+on Windows. Overlapping directory selections share one traversal per subtree;
+each explicitly selected path is still checked for safety.
+If distinct Windows filenames share a comparison key, `add` rejects
+the ambiguous selection instead of silently omitting a file. Rename one before
+selecting them together; ordinary aliases of the same file remain supported.
+Completed traversal lookup follows path ancestors, avoiding pairwise comparisons
+when many separate directories are selected.
 
 ### `repo-lib push [--all]`
 
@@ -104,13 +279,51 @@ npx @alexissliwak/repo-lib push --all
 ```
 
 Before copying, both forms remove library payload that has become tracked and
-prune empty directories. The default form updates existing library payload when
-the corresponding worktree file still exists; a library file is preserved when
-its worktree counterpart is missing.
+prune empty parent directories. `push` reads index membership after remote
+selection and local-only approval, acquiring indexed child-project boundaries
+after these choices too. Only exact indexed file names are removed:
+if an indexed file has a directory at the matching library path, cleanup stops
+with a type-conflict error and preserves that directory. Its descendants can be
+the only remaining copies of untracked files; they are never recursively deleted.
+Move the conflicting library directory to a safe location before retrying.
+Cleanup preserves child projects, including indexed
+submodules that have not been initialized, and refuses to remove a directory
+containing protected metadata, links, or special files. Special entries such as
+FIFOs, sockets, and devices are preserved even when their exact name is tracked;
+they are reported as skipped rather than deleted as ordinary payload.
+An exact indexed library link or junction is also preserved and reported as
+skipped. A linked ancestor in either tree blocks cleanup before the command inspects
+anything through that link.
+Cleanup also preserves nested worktree
+projects whose library mirrors have no Git marker, including inside a directory replacing an indexed
+file. The default form updates existing
+library payload when the corresponding worktree file still exists; a library
+file is preserved when its worktree counterpart is missing.
+
+Cleanup skips absent library subtrees using directory listings collected within
+the current operation. Paths that might contain payload retain live safety checks
+before removal; listings are not reused by later commands.
+
+Before copying, `push` checks all eligible destinations for type conflicts and
+asks before overwriting differing library files. Declining leaves payload copies
+unchanged; completed registration and tracked-payload pruning remain in place.
 
 `--all` additionally previews and asks before copying new, non-ignored,
-untracked files. Newly ignored files are not bulk-added and must be selected
-explicitly with `repo-lib add`.
+untracked files. The preview lists eligible file names and their total size;
+links and other non-files are excluded from the approval count.
+After approval, Git checks the pending additions again. If one has become
+ignored or otherwise ineligible, the command stops before copying any payload.
+Retry to preview the current additions. Use `repo-lib add` to select an ignored
+file explicitly.
+Bulk discovery checks directory boundaries in both trees, skips Git-ignored
+directories, and asks Git about the remaining candidate filenames. When a
+directory belongs to a child project, its name can appear as a skipped directory.
+Identical library files are left untouched and are not counted as copied.
+On Windows, bulk discovery recognizes existing payload regardless of filename
+casing, so case variants do not appear as new additions or duplicate copies.
+Ambiguous case collisions between distinct names stop `push` before payload
+copying instead of silently dropping a candidate. Earlier tracked-file pruning
+can still have completed.
 
 For a local-only project, `push` warns that tracked source is not backed up and
 asks for confirmation. If remotes have since been added, it creates a marker
@@ -131,14 +344,41 @@ For a remote-backed project, `pull` requires:
 - an attached branch with an upstream; and
 - an upstream remote URL matching `remote-repo.txt`.
 
-It runs a fast-forward-only Git pull. If Git cannot fast-forward, no library
-payload is overlaid. After a successful Git update, files that have become
+A tag with the same name as the current branch does not change which branch's
+upstream configuration is used.
+
+Tracked changes inside submodules also block pull, even when Git's status
+configuration hides them. Untracked submodule files do not block pull.
+
+Before fetching, repo-lib also checks Git's interpretation of the selected URL
+without contacting the remote. If it resolves to a different repository through
+another remote name or a chained `insteadOf` rewrite, pull stops before fetching.
+Use an unambiguous URL (an absolute path for a local repository) and correct
+chained rewrite rules before retrying. Ordinary URL rewrites remain supported.
+
+It fetches the configured upstream source ref and merges it with fast-forward-only
+and ignored-file overwrite protection, including when a custom fetch mapping
+renames the remote-tracking branch. If incoming tracked source would overwrite
+an ignored local file or directory, the update fails and both worktree and library
+payload are preserved. Move the conflicting local payload to a safe location
+outside the project before retrying. A rejected collision leaves the current
+branch unchanged, though fetched objects and references may remain.
+If Git cannot fast-forward, no library payload is overlaid. After a successful Git update, files that have become
 tracked are removed from the library, then the remaining library files are
 copied to the worktree.
 
+Before fast-forwarding, repo-lib checks the fetched commit for paths that
+would change a nested checkout or cover a registered child directory. A
+collision stops the parent branch update and the private-file restore. A parent
+can update its submodule pointer while the child stays at its current checkout.
+
 Differing untracked destination files are previewed and require one
-confirmation. File/directory type conflicts stop the operation safely. If that
-confirmation is cancelled after Git updated, the Git update remains but no
+confirmation. Existing files are compared once while planning the overlay;
+identical files keep their contents and timestamps and are not counted as restored.
+File/directory type conflicts and linked ancestors are checked
+before any payload is copied. Unregistered nested Git worktrees are excluded
+from the overlay as well. If that confirmation is cancelled after Git updated,
+the Git update remains but no
 library payload is copied.
 
 For a local-only project, no Git pull is attempted. The command warns that
@@ -153,7 +393,12 @@ order:
 npx @alexissliwak/repo-lib list
 ```
 
-The reserved marker and nested projects are not shown.
+The listing omits the reserved marker and nested projects. Each path is written
+once, at full length, on terminals and in redirected output. If either input or
+output is redirected, all commands write plain status lines. A command that
+needs confirmation exits with an error when either stream is redirected.
+If the output pipe closes, the command reports the write failure on stderr and
+finishes any cleanup already in progress.
 
 ### Help and version
 
@@ -163,15 +408,107 @@ npx @alexissliwak/repo-lib --version
 npx @alexissliwak/repo-lib push --help
 ```
 
+Help, version, and invalid-usage responses load without initializing the terminal
+UI or project workflows.
+
 ## Safety behavior
 
 - Git commands are invoked directly without a shell.
+- Once a project is selected, Git operations use its worktree and `.git` entry
+  explicitly. If that entry disappears during approval, the command stops
+  before using an enclosing repository's index or fetching into it.
+- Repository-local Git environment overrides (such as `GIT_DIR` and
+  `GIT_INDEX_FILE`, including those inherited from hooks) are cleared so that
+  the current project and its own index determine what is tracked. Transport
+  and authentication environment variables and global Git configuration remain
+  available; repository-local injected configuration is cleared.
 - Copy targets are canonicalized and constrained to the configured roots.
 - Symlinks and junctions are skipped rather than followed.
-- Copies use temporary sibling files and atomic replacement where supported.
-- Tracked payload is removed from the library on every `push` and `pull`.
+- Windows alternate data streams are rejected before payload copying. Select
+  the ordinary file path; streams cannot be stored as independent payload files.
+- Windows short-name aliases (such as `LONGFI~1.TXT`) are rejected when they
+  resolve to a different full filename, including in ancestor directories.
+  Use full names so tracked-file, metadata, and project boundaries stay intact.
+- Copies and metadata replacements use temporary sibling files. If replacement fails,
+  the original file is retained; repo-lib never deletes it to retry a rename.
+  If staging cleanup also fails, the error identifies the temporary path where
+  private data may remain. This recovery detail is retained after cancellation;
+  completed replacements still remain in place.
+- Payload copy plans record file identity, size, permissions, and modification
+  timestamps for both sides. The same snapshot determines whether a destination
+  needs overwrite approval. Files with different sizes need no content reads
+  during comparison. After confirmation, all planned files are rechecked
+  before copying. Each copy is checked again before staging and before replacement.
+  Detected edits, replacements, deletions, or newly appeared destinations stop
+  the command and preserve that destination; earlier completed changes remain.
+  Stop other writers and retry so any overwrite approval uses the current files.
+- Temporary filenames have bounded length so long payload names remain usable.
+- Before copying, `add`, `push`, and `pull` recheck the planned paths against
+  the current Git index. If a file or its ancestor became tracked during planning
+  or approval, synchronization stops before any payload copy. Completed
+  registration, Git updates, and pruning remain in place.
+- After approval, the entire copy plan rechecks both worktree and library paths
+  for links and nested Git projects before copying any payload. Each copy also
+  checks for nested Git projects below its source and destination project roots
+  before and after staging.
+  A newly detected child project stops the copy and preserves that destination.
+- Planning rechecks source and destination boundaries before comparing contents,
+  including files that would otherwise be left untouched as identical.
+- The mapped library project and its ancestors are rechecked against the
+  configured library root after interactive choices, before registration and
+  pruning, and before each payload copy. A newly detected Git repository stops
+  synchronization; completed earlier changes remain.
+- Remote markers must be regular files containing one non-empty URL line;
+  invalid UTF-8, extra lines, and special files are rejected before use.
+  Spaces in a local fetch URL are significant and are preserved, including a
+  leading space before a dash. Remote names beginning with a dash are also
+  supported and passed to Git as names. Valid surrounding Unicode spaces in
+  remote and branch names are preserved.
+  Configured Git fetch URLs are validated before remote selection; embedded line
+  breaks cannot become separate remote choices or silently change the saved URL.
+- New library roots use owner-only permissions on POSIX. Initialization retains
+  the permissions of an existing empty library directory. Windows access is
+  governed by filesystem ACLs.
+- Exact tracked payload files are removed from the library on `push` and `pull`.
+  Conflicting library directories are preserved and block synchronization.
 - `remote-repo.txt` is metadata only and is never copied into a worktree.
-- New ignored files are copied only when explicitly named with `add`.
+- New ignored files are copied only when selected with `add`, either directly
+  or through a selected directory.
+
+Ctrl-C cancels prompts, including transitions between prompts, and requests
+cancellation during work. Git project reads,
+pull preflight, fetch, and merge receive the cancellation signal, with checkpoints
+between operations. Started parallel reads finish closing before failure returns.
+File comparisons check cancellation between bounded reads and close both files
+before returning. Each initial read buffer holds at most 64 KiB. For smaller
+files it holds the file size plus one byte to check for end of file. After a
+matching first block, comparisons use larger blocks for payloads over 128 KiB,
+capped at 1 MiB per file.
+Matching partial final blocks already establish EOF; comparisons do not issue
+another redundant read of each file.
+Payload planning inspects at most four paths concurrently, using up to eight
+comparison file handles. Started inspections finish before an error is returned
+or an overwrite prompt is shown. Preview order stays stable, and payload copying
+remains sequential with the same state and boundary rechecks.
+Directory scans
+check cancellation between entries and after directory reads, including during
+initialization; an active filesystem call finishes before cancellation is handled.
+Remote discovery also receives cancellation and waits for started Git processes
+to close before returning an error or allowing initialization cleanup.
+Other filesystem work
+stops at a safe checkpoint. Pruning
+checks cancellation between tracked entries and before starting each removal;
+an in-progress removal finishes before cancellation is reported. Completed
+Git updates, pruning, and individual copies remain in place. Commands are not
+whole-project transactions; a later I/O failure can leave earlier copies done.
+Avoid concurrent Git or filesystem changes while syncing.
+File-state checks reduce accidental overwrites during prompts and staging, but
+cannot lock out another process in the final interval before filesystem replacement.
+They do not guarantee recovery from power loss or failing storage.
+
+`add`, `push`, and `pull` report skipped payload paths and reasons, showing up to
+ten entries plus a count of any remaining omissions. Routine reserved metadata
+exclusions are silent.
 
 `repo-lib` is not a replacement for a secret manager, encryption, access
 controls, or a backup of remote Git repositories.
@@ -185,56 +522,158 @@ controls, or a backup of remote Git repositories.
 | `2` | Invalid command-line usage. |
 | `130` | The user cancelled an interactive operation. |
 
+Git failures use exit code `1`; Git's own status remains in the error message.
+
 ## Development
 
+Use Git, Node.js **22.13 or newer** and the pnpm version pinned in
+`package.json`. The CLI itself supports Node.js 22.12. Run these commands in
+Bash with Corepack available, or use the pinned pnpm directly.
+
 ```sh
+git clone https://github.com/AlexisSliwak/repo-lib.git
+cd repo-lib
 corepack enable
 pnpm install --frozen-lockfile
-pnpm run typecheck
-pnpm test
-pnpm run coverage
-pnpm run build
-pnpm run pack:verify
+pnpm desktop
 ```
 
+The first launch downloads Electron and opens **Project library** or the setup
+screen. The app reads your real configuration. For a disposable project and
+profile, use `pnpm run desktop:test` instead. To try the CLI built from this
+checkout, run `pnpm run build` followed by `node dist/cli.js --help`.
+
+### Checks
+
+Run `pnpm run check` from the repository root for the same checks as CI.
+
+| Command | What it checks |
+| --- | --- |
+| `pnpm run typecheck` | TypeScript for the CLI, core, tests and desktop |
+| `pnpm test` | Workflows, Git, filesystem boundaries, terminal UI and packaging |
+| `pnpm run coverage` | Core code, with 90% minimum lines, functions and statements and 85% branches |
+| `pnpm run build` | Clean CLI compilation into `dist/` |
+| `pnpm run pack:verify` | Contents and behavior of the installed npm archive |
+| `pnpm run desktop:build` | Desktop compilation and staging into `desktop-out/app/` |
+
 Tests use isolated real Git repositories and local bare remotes; they do not
-need network access. Continuous integration runs on Windows and Ubuntu with
-Node.js 22 and 24. The repository pins pnpm through the `packageManager` field;
-`package-lock.json` is intentionally not used.
+need network access. Test setup and package smoke checks clear inherited Git
+repository overrides and disable personal/system Git configuration and templates.
+Tests can explicitly inject synthetic settings when exercising configuration behavior.
+Directory-link checks use junctions on Windows and symlinks on POSIX. Fixture
+creation failures fail the tests instead of silently bypassing safety assertions.
+
+`pnpm run desktop:test` exercises the real Electron window with a temporary Git
+project, config and user profile. It requires a graphical session, or a virtual
+display on Linux (`xvfb-run -a pnpm run desktop:test`). Native file pickers are supplied with fixture paths during
+this check. It exercises clone and remote switching against local bare repositories,
+review preferences across reload, and partial approval of private-file changes.
+
+Package verification installs the tarball once in a temporary project with the
+same pnpm pin, then exercises help, listing and skipped-file output there.
+It may need registry access. The failure-cleanup test disables Corepack downloads.
+On Windows, verification invokes the active pnpm launcher or Corepack directly
+so shell expansion cannot change filenames. Without either launcher, run the
+documented `pnpm run pack:verify` command or install Corepack; invoking the script
+directly does not fall back to `cmd.exe`.
+
+Security overrides for transitive dependencies live in `pnpm-workspace.yaml`.
+The Nano ID 3 override keeps the development toolchain on a patched release for
+[GHSA-2v37-7h3g-55p8](https://github.com/advisories/GHSA-2v37-7h3g-55p8).
+
+### Continuous integration and builds
+
+[CI](https://github.com/AlexisSliwak/repo-lib/actions/workflows/ci.yml)
+checks pull requests, pushes to `main` and manual runs on Windows and Ubuntu
+with Node.js 22 and 24. Each job also exercises the Electron window. Once all
+four pass, two native packaging jobs verify the app files against a fresh
+staging directory and repeat the workflow test using the packaged code.
+
+On `main`, open a successful run and download the artifact for your platform.
+The unsigned x64 builds are retained for seven days. The Windows artifact
+contains a ZIP, and the Linux artifact contains a tar archive and the CLI
+package. Extract the outer artifact, run `sha256sum -c SHA256SUMS` in its
+directory and check that every file reports `OK` before unpacking. Keep the
+whole application folder together. CI does not publish to npm or create releases.
+
+To reproduce a native package in a graphical session, run the following from
+the repository root. The first package build may download the Electron runtime.
+
+```sh
+pnpm run desktop:package
+pnpm run desktop:test:packaged
+```
+
+The output is under `desktop-out/releases/`. You can also specify a platform
+and architecture, for example `pnpm run desktop:package win32 x64`. The smoke
+test uses the host platform and architecture. Keep build products, audit
+reports, private files and local configuration out of Git.
+
+### Source layout
+
+- `desktop/main.ts` owns the native window, file dialogs and IPC.
+  `desktop/preload.cts` exposes the desktop API to a sandboxed renderer.
+  `desktop/operations.ts` adapts workflow prompts and cancellation.
+  `scripts/stage-desktop.mjs` lists the runtime files included in desktop builds.
+
+- `src/cli.tsx` dispatches commands. `src/ui/` owns interactive rendering,
+  prompts, and line output for listings and redirected commands.
+- `src/core/workflows.ts` owns command decisions through `WorkflowUi`.
+- `src/core/git.ts` owns Git subprocesses and parsing, including tracked and
+  non-ignored untracked file discovery.
+- `src/core/concurrency.ts` bounds asynchronous discovery work, preserves result
+  order, and drains started operations after failure or cancellation, including
+  parallel Git inspections and file comparisons.
+- `src/core/projects.ts` owns project mapping and registered/indexed boundaries.
+  Sync planning reads the boundaries after registration or local-only approval.
+  Remote restore also reads registered children after fetching, before merging,
+  and reads the updated Git index before planning private-file changes.
+- `src/core/remote-url.ts` shares URL validation between Git discovery and markers.
+- `src/core/path-policy.ts` owns pure containment, portable path conversion, and
+  lossless UTF-8 decoding, plus shared metadata and Windows stream rules. Payload
+  sorting shares UTF-8 byte order and encodes each path once per sort.
+  Traversal, selection, pruning, and bulk discovery reuse the boundary matcher
+  within a scan. The workflows recheck project ownership after approval and
+  inspect filesystem boundaries before applying changes.
+  Filesystem safety does not depend
+  on configuration loading, project discovery, or Git execution.
+- `src/core/filesystem.ts` owns payload traversal, path checks, and cleanup;
+  `src/core/atomic-file.ts` owns replacement for payload, config, and markers.
+- Tests use disposable sandboxes in `tests/helpers.ts` and shared project and
+  sync-command fixtures in `tests/workflow-fixture.ts`. `tests/setup.ts` establishes
+  their isolated Git environment. Build and package checks live in `scripts/`.
 
 ## Publishing
 
 Publishing is intentionally manual. Before release:
 
-1. Confirm the package name is still available and that the registry account has
-   permission to publish it:
+1. Check the registry version and confirm the publishing account has access.
+   Choose an unused release version in `package.json` before building.
 
    ```sh
    pnpm view @alexissliwak/repo-lib name version
    ```
 
-   An unclaimed name normally returns a registry `E404`; a successful response
-   means the name is already registered and ownership must be verified.
-
-2. Run the complete verification suite:
+2. Run the complete verification suite and export the verified tarball to a
+   new path. The verifier refuses to replace an existing archive.
 
    ```sh
    pnpm install --frozen-lockfile
-   pnpm run typecheck
-   pnpm test
-   pnpm run coverage
-   pnpm run build
-   pnpm run pack:verify
+   pnpm run check
+   pnpm run pack:verify --output repo-lib-cli.tgz
+   tar -tzf repo-lib-cli.tgz
    ```
 
-3. Inspect the generated package archive, then publish publicly:
+3. After inspecting the archive, publish that exact file when ready.
 
    ```sh
-   pnpm publish --access public
+   pnpm publish ./repo-lib-cli.tgz --access public
    ```
 
 The npm package should contain only compiled output, this README, the license,
 and package metadata.
+Package verification requires exact root document names: automatically included
+variants such as `README.md.private` or `LICENSE.private` fail the check.
 
 ## License
 

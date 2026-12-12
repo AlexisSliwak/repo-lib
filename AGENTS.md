@@ -1,0 +1,125 @@
+# Project goal
+
+`repo-lib` preserves private, machine-local, untracked project files in a separate
+plaintext library and restores them beside source managed by Git. Prioritize
+preventing data loss and accidental secret exposure over sync convenience. The
+library is not a tracked-source backup or a secret manager; never commit or
+publish real library payload. See [README.md](README.md) for command semantics.
+
+## Boundaries that must survive changes
+
+- The **worktree root** contains projects; the **library root** mirrors their
+  relative paths. Keep canonical roots non-overlapping and operations inside the
+  intended project. Never traverse symlinks, junctions, `.git`, or nested project
+  boundaries, including submodules and linked worktrees.
+- **Tracked** means present in the Git index, including staged additions and
+  indexed files missing from disk. Never copy tracked files as payload.
+  `remote-repo.txt` is reserved fetch-URL metadata, never payload.
+- `init` registers projects without importing payload. `add` explicitly selects
+  untracked files, including ignored files. Default `push` refreshes existing
+  payload and preserves library files missing from the worktree; `push --all`
+  discovers only non-ignored additions and requires confirmation before copying
+  them. Do not turn missing source files into library deletions.
+- Remote-backed `pull` requires clean tracked state, an attached branch, and a
+  matching upstream URL; Git must fast-forward successfully before overlay.
+  Re-read tracked paths after Git updates and remove newly tracked library
+  payload. Both `push` and `pull` prune tracked payload before copying. In
+  the desktop review, apply only checked copies and removals. An unchecked
+  tracked library copy remains eligible for cleanup on a later sync.
+  Preview differing destinations and confirm overwrites; reject type conflicts.
+  Cancellation after Git updates does not undo Git. Keep local-only warnings
+  explicit about tracked source not being backed up or restored.
+- Desktop clone reserves a new checkout and mirrored library entry. Keep each
+  project's approved restore URL independent of its named Git remotes. Changing
+  a branch upstream requires a separate confirmation and must preserve HEAD.
+- Keep Git execution shell-free and file replacement in the shared safety
+  helpers. Preserve portable path handling and Windows behavior. Keep workflow
+  decisions in [src/core/workflows.ts](src/core/workflows.ts), behind `WorkflowUi`,
+  and terminal rendering in [src/ui/workflow-app.tsx](src/ui/workflow-app.tsx).
+
+## Change discipline
+
+- For every change, establish the requested outcome and relevant root cause.
+  Trace execution/data paths, callers, dependencies, shared contracts and
+  invariants, including affected tests, schemas, configuration, build/CI/release
+  workflows, docs, and AI instructions or skills. Read implementations,
+  consumers, and tests beyond the immediate diff; check conflicting assumptions,
+  regressions, duplication, unnecessary complexity, and resource inefficiencies.
+  Verify suspected problems with tests or targeted measurements.
+- Make the smallest complete fix, including necessary supporting updates.
+  Resolve issues introduced by the change; report unrelated findings separately.
+  Broad refactors, redesigns, dependency migrations, and opportunistic cleanup
+  require an explicit request. Review the final diff against the impact analysis;
+  before committing, inspect the staged diff and exclude unrelated edits.
+- Check README/docs, comments, examples, contributor guidance, root/nested AI
+  instructions, and project skills with their scripts/references on every change.
+  Update affected guidance in the same change when behavior, interfaces, setup,
+  commands, architecture, or workflows change. Fix stale links and conflicting
+  instructions at their authoritative source; leave unaffected artifacts alone.
+  Implementation and guidance must agree before completion.
+
+## Validation
+
+Use Node.js >=22.13 and the pnpm version pinned in [package.json](package.json);
+preserve `pnpm-lock.yaml`. Follow [README development steps](README.md#development).
+
+Write extensive automated coverage for changed behavior: normal paths,
+boundaries, failures, and affected integrations. Bug fixes need regression tests
+that catch the original defect when feasible. Assert behavior, not implementation
+details. Use [tests/helpers.ts](tests/helpers.ts) for isolated real Git repositories,
+local bare remotes, and temporary configuration; never test against personal
+libraries. Exercise relevant traversal, tracked/ignored, nested-project,
+overwrite, cancellation, and partial-failure cases.
+
+Before committing, run new and relevant existing tests and all required checks
+from the repository root: `pnpm run typecheck`, `pnpm test`, `pnpm run coverage`,
+`pnpm run build`, and `pnpm run pack:verify`. Use `pnpm run check` to run these
+checks and `pnpm run desktop:build` together. Preserve the coverage thresholds in
+[vitest.config.ts](vitest.config.ts) and the Windows/Ubuntu, Node 22/24 matrix in
+[CI](.github/workflows/ci.yml). All required checks must pass; report failures or
+blockers and do not commit or claim success when they cannot run. Never weaken
+valid assertions, skip failures, or bypass checks. Documentation-only authoring
+needs link/content/diff review, not new application tests; commit gates still apply.
+
+Publishing is manual. Keep the npm package restricted to compiled output, README,
+license, and package metadata. Preserve [package verification](scripts/verify-pack.mjs).
+Keep desktop files on the [staging allowlist](scripts/stage-desktop.mjs) and
+verify packaged resources with [the desktop verifier](scripts/verify-desktop.mjs).
+For packaging changes, run `pnpm run desktop:package` and
+`pnpm run desktop:test:packaged` with a real or virtual display. CI artifacts are
+unsigned development builds. Keep local audits, private payload and generated
+archives out of the index.
+
+## PR communication
+
+- Use a short Conventional Commit title describing the outcome. Start the body
+  with the problem, then the fix and resulting behavior; include only material
+  implementation details, risks, and actual validation. Keep one concern per PR
+  and rewrite stale descriptions when scope changes.
+- End agent-written PR bodies with the actual model and harness. Begin posted
+  comments/review replies with brief model/harness attribution and whose behalf
+  you represent. Use known identities; if unavailable, identify the agent
+  honestly and say "the user". Never guess versions or post placeholders.
+- Verify review feedback against current source and diff. Explain the specific
+  fix with evidence, or justify declining it; distinguish false positives from
+  valid improvements outside scope. Resolve threads only after addressing the
+  concern or recording a justified dismissal. Avoid repetitive status comments
+  and claims about tests not run.
+- For visible terminal UI changes, include before/after images and short video
+  when timing matters, using the supported PR upload mechanism. Keep PR-only
+  media out of source control and disclose unavailable evidence.
+- These rules do not authorize opening PRs or posting messages; apply them only
+  within explicit user authorization, including existing PR-review authorization.
+
+<!-- context7 -->
+Use Context7 MCP to fetch current documentation whenever the user asks about a library, framework, SDK, API, CLI tool, or cloud service — even well-known ones like React, Next.js, Prisma, Express, Tailwind, Django, or Spring Boot. This includes API syntax, configuration, version migration, library-specific debugging, setup instructions, and CLI tool usage. Use even when you think you know the answer — your training data may not reflect recent changes. Prefer this over web search for library docs.
+
+Do not use for: refactoring, writing scripts from scratch, debugging business logic, code review, or general programming concepts.
+
+## Steps
+
+1. Always start with `resolve-library-id` using the library name and what to look up in the library's documentation, unless the user provides an exact library ID in `/org/project` format
+2. Pick the best match (ID format: `/org/project`) by: exact name match, description relevance, code snippet count, source reputation (High/Medium preferred), and benchmark score (higher is better). If results don't look right, try alternate names or queries (e.g., "next.js" not "nextjs", or rephrase the question). Use version-specific IDs when the user mentions a version
+3. `query-docs` with the selected library ID and what to look up in the library's documentation (not single words), scoped to a single concept. If the question spans multiple distinct concepts (e.g. routing and auth and caching), make a separate `query-docs` call per concept with the same library ID, unless the question is about how the concepts interact — combined queries dilute ranking and return shallow results for each topic
+4. Answer using the fetched docs
+<!-- context7 -->

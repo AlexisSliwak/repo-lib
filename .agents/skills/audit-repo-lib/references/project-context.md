@@ -1,0 +1,488 @@
+# repo-lib audit map
+
+All source paths below are relative to the repository root (four levels above this reference directory). Refresh symbols, tests, scripts, and applicable instructions before use. These are investigation routes, not pre-established findings. README.md and AGENTS.md own product constraints; tests provide evidence of specific behavior, not blanket proof of safety.
+
+## Flows and ownership
+
+For the desktop entry point, trace `desktop/renderer.ts` through the named
+preload methods, validated main-frame handlers and native selectors in
+`desktop/main.ts` to the shared workflows. Check that selected checkout and
+workspace roots still match before registration, pruning or copying. Check
+prompt IDs, stale replies, single-operation ownership, window-close cancellation
+and cleanup through `desktop/operations.ts`. Verify the desktop reviews creations,
+replacements and tracked library removals together, rechecks the approved files,
+and obtains separate approval for a remote Git update. Exercise
+`tests/desktop-sync-review.test.ts`, `tests/desktop-operations.test.ts` and `pnpm desktop:test` with a graphical
+session. The latter creates a synthetic config, Git project and app profile.
+Trace per-file previews through the pending prompt and its captured file states.
+Exercise partial approval across creations, replacements and removals, including
+hidden selections across filtering and pagination. Verify that only checked
+paths are revalidated for a partial apply and published or pruned.
+Check stale prompt IDs, ownership and index changes, directional text diffs,
+binary/oversize summaries and the absence of file contents in activity history.
+For nested projects, follow the incoming Git tree changes before merge as well
+as the private-file overlay. Exercise bare directories on either side,
+ordinary and linked child checkouts, a missing child marker, and child
+registration during approval with `tests/nested-sync-edges.test.ts`.
+Trace desktop clone and repository settings through `cloneRepositoryWorkflow` and
+`configureRemoteWorkflow`. Verify the intended origin, checkout/mirror ownership,
+explicit fetch URL, branch configuration and separate confirmations using
+`tests/desktop-remotes.test.ts`. Exercise a stale association, multiple fetch URLs,
+and saved file selection defaults in the Electron smoke test.
+Compare the desktop staging allowlist in `scripts/stage-desktop.mjs` with the
+packaged resources using `scripts/verify-desktop.mjs` and
+`tests/desktop-package.test.mjs`. Check changed bytes, unexpected files, links,
+and the packaged manifest. Run `pnpm run desktop:package` and
+`pnpm run desktop:test:packaged` on the host target with a display. The latter
+loads the packaged app code in the Electron test harness. The npm CLI has its
+own package allowlist.
+
+| Area | Source and contract | Investigation and evidence |
+| --- | --- | --- |
+| Initialization and registration | `src/core/workflows.ts`: `initWorkflow`, `activeProject`; `src/core/markers.ts`; `src/core/git.ts`: `discoverGitRepositories` | Follow plaintext warning, empty destination validation, discovery, remote selection/local-only choice, existing-directory publication or new-directory staging rename, config save, and cleanup on failure. Does cancellation or save failure preserve pre-existing state? No payload should be imported. Compare lazy registration in add/push/pull's `activeProject` with strict resolution in list and README's registration claims. Use `tests/workflows.test.ts` initialization/registration cases and `tests/markers.test.ts`. |
+| Root and project identity | `src/core/path-policy.ts`: containment; `src/core/config.ts`: `canonicalizePath`, `createConfig`, `validateConfig`, `loadConfig`; `src/core/projects.ts`: `projectPaths`, `resolveCurrentProject`, `resolvePathInProject`, `getProjectBoundaries` | Follow actual callers of lexical and canonical checks; an unused safety helper does not protect a flow. Check missing ancestors, overlap, root project `.`, Windows case/separators, directory aliases, malformed projects, and changed roots. Does the same project map to both spaces without escaping? Use `tests/config-projects.test.ts`, then exercise consequential workflow consumers. |
+| Traversal, replacement, pruning | `src/core/filesystem.ts`: `assertSafePath`, `walkRegularFiles`, `collectSelectedFiles`, `copyFileAtomic`, `removeTrackedLibraryPaths`, `crossesNestedGitWorktree` | Check source and destination ancestors from the root before inspecting descendants. A linked worktree ancestor must also block pruning. Check leaf types, configured and unregistered nested repositories, `.git` files/submodules/worktrees, reserved marker segments, links/junctions, and missing paths. Follow mutations outside the shared helper too (config, marker, init cleanup). Does a conflicting library directory produce a preserving error, and can replacement failure lose the old destination? Trace shared `src/core/atomic-file.ts` replacement failure and temporary-file cleanup and bounded temporary names for long valid payload names; distinguish per-file replacement from whole-command atomicity. Start with `tests/filesystem.test.ts` and workflow integration cases; use outside sentinel files in fixtures. |
+| Add and push eligibility | `src/core/workflows.ts`: `addWorkflow`, `pushWorkflow`; `src/core/git.ts`: `getTrackedFiles`, `getGitlinkPaths`, `getUntrackedNonIgnoredFiles` | Verify index entries include staged-new and missing-on-disk files. Explicit add accepts ignored regular files; add and push validate their full destination set and confirm differing library overwrites before copying; default push refreshes known payload and retains library-only files; `--all` discovers non-ignored additions and confirms before copying. Trace pruning before confirmation and side effects of `activeProject` before cancellation. Recheck nested boundaries in both worktree and library for known payload as well as discovered additions; the shared copy helper must reject nested Git destinations. Use `tests/git.test.ts` index cases and `tests/workflows.test.ts` add/push/cancel cases. |
+| Pull state sequence | `src/core/workflows.ts`: `pullWorkflow`; `src/core/git.ts`: `inspectPullPreflight`, `pullFastForward`; filesystem cleanup/overlay | Check clean tracked state (including dirty submodules despite ignore configuration, while ignoring untracked submodule payload), attached branch, upstream identity, concrete matching fetch URL, and fast-forward failure before payload overlay. Follow fresh index read after Git, pruning, complete conflict/overwrite preview, confirmation, copy loop, and terminal result. Does a newly tracked payload stay out of the overlay? Can a type conflict in an ancestor or a later copy failure leave earlier copies behind? Record partial state accurately rather than promising rollback. Use the detailed route below. |
+| CLI and observation | `src/cli.tsx`, `src/core/cli-args.ts`, `src/core/errors.ts`, `src/ui/workflow-app.tsx`: `WorkflowApp`; `listWorkflow` | Compare parsed commands/help with README, and exits 0/1/2/130 with actual process completion. Git subprocess statuses must map to public operational failure 1 through `exitCodeForError`; check `tests/errors.test.ts` and `tests/workflow-exit.test.tsx`. Follow prompt resolution/rejection, default cancel, non-TTY behavior, Ctrl-C during prompts versus busy operations, and final-frame/exit timing. Check stable list ordering, hidden metadata/nested projects, and whether returned skipped summaries reach users. Use `tests/cli-args.test.ts`, `tests/workflow-app.test.tsx`, workflow list tests, and package smoke checks. |
+| Distribution and resource use | `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `tsconfig*.json`, `scripts/clean.mjs`, `scripts/verify-pack.mjs`, `.github/workflows/ci.yml`, `vitest.config.ts` | Verify compiled executable/metadata resolution and package allowlist exclude private data, audit output, and source-only skills. Check build cleanup boundaries and installed CLI smoke behavior. Measure only demonstrated concerns: bounded comparisons in `filesEqual`, bounded remote-discovery scheduling and subprocess closure, retained UI messages, Git output buffering and repository-identity freshness. Use synthetic sizes and repositories; do not infer a performance defect from code shape alone. |
+
+Each row can be investigated separately, but root safety and filesystem conclusions must be reconciled across all mutating workflows. Keep Git preflight, post-pull index refresh, cleanup, and overlay under one owner. A narrow UI audit still follows cancellation to the active workflow; a narrow filesystem audit follows callers' root assumptions.
+
+`src/core/path-policy.ts` owns pure containment, portable path conversion, Windows stream detection, and reserved metadata segments, shared by configuration, Git discovery and payload consumers. Filesystem safety must not import configuration loading or project/Git discovery. Check Windows alternate data streams are rejected before copying any selected files; test uppercase `.GIT` discovery and exclusion of Git administrative directories. Initialization must still reject discovered reserved project identities. Verify project identities reject reserved segments before registration or staging; `relativeProjectPath` must not let project-level mapping bypass payload policy. Check `assertLibraryProjectPath` in workflows before marker/config mutation and list traversal: a mapped project at or below a nested Git root in the library is protected even when the boundary lies above the mapped project.
+
+Atomic staging cleanup failures must retain the primary cause/status and report
+the temporary path without reading its contents. A successful rename consumes
+staging and needs no additional removal. `tests/atomic-cleanup.test.ts` covers
+stage/rename/cancellation failures; the config wrapper and terminal cancellation
+must preserve the diagnostic, including wrapped causes. Keep the corresponding
+config cleanup regression and `tests/workflow-exit.test.tsx` cases.
+
+Tracked cleanup removes only exact indexed files, never directory descendants.
+Push obtains its pruning index after remote selection and local-only approval;
+child-project boundaries are acquired after these choices too. Exercise
+index additions/removals and new gitlinks during both prompt paths, plus fresh
+reader failures and cancellation, with `tests/push-pruning-index-freshness.test.ts`.
+Never use a pre-prompt index snapshot to delete a sole remaining library copy.
+Registration returns a context without boundary state; workflows complete it
+only at the use point (after registration for add, approval for push, Git for
+pull). Preserve this type distinction and the single useful scan checks in
+`tests/workflow-boundary-startup-resources.test.ts`; do not omit fresh checks
+merely to avoid discarded startup scans.
+An ordinary library directory that conflicts with an indexed file causes a
+preserving type-conflict error before payload copying. Protected nested projects,
+metadata, links and special files retain their skipped behavior. Inspect both
+mirrors: an indexed file may have become a worktree directory containing an
+unregistered child repository whose library mirror has no Git marker.
+`tests/pruning-conflicts.test.ts` verifies library-only descendants survive local
+push/pull and a remote fast-forward; completed Git updates remain on failure.
+`removeTrackedLibraryPaths` reads the library's top-level entries once per cleanup
+and lazily snapshots safe directory prefixes to skip absent indexed subtrees
+even when an ancestor contains other payload. Validate each absent spelling once
+to reject Windows short aliases; possible removals retain live containment,
+nested-project, type and link checks. Snapshots are not shared across commands.
+Indexes with fewer than 16 entries keep top-level-only snapshots to avoid
+unamortized ancestor/boundary inspections. Retain a small-index regression;
+benchmark dense removals as well as sparse libraries before tuning this tradeoff.
+Directory and absent-path cache keys preserve exact spelling: distinct native
+Windows directories can share a JavaScript lowercase key. The Unicode pruning
+regression in `tests/pruning-unicode-identities.test.ts` verifies each directory's
+snapshot is independent and unrelated payload survives.
+`tests/pruning-shared-prefix-resources.test.ts` checks shared-prefix work,
+protected directories, late boundaries, cancellation/errors and fresh operations.
+`tests/pruning-resources.test.ts` measures filesystem
+calls on sparse libraries and tests mixed removals, casing, aliases, cancellation
+and errors. A worktree-only nested repository with no matching library payload
+does not produce a phantom skipped-payload warning; configured boundaries retain
+their skipped reporting.
+Registration errors should point to lazy-registration commands (`add`, `push`,
+`pull`), not require reinitializing a non-empty library.
+
+First-use remote association must create an absent marker exclusively after
+selection. `tests/marker-concurrent-registration.test.ts` creates valid or
+unfinished markers during the remote prompt for add/push/pull; preserve the
+newer marker, config and payload, and fail before reporting an association.
+
+Initialization retains an existing empty destination's directory identity,
+ownership, Windows ACLs, and POSIX permission bits. Choices are collected before
+publication, followed by identity/emptiness validation and exclusive creation of
+directories and markers. Partial publication is preserved and reported on failure;
+check cancellation, conflicting late entries, and original-directory replacement.
+Only a previously missing destination uses sibling staging and rename. Check the selected worktree identity after registration choices and before saving configuration. Exercise replaced and redirected directories with both publication paths in `tests/init-worktree-identity.test.ts`.
+Validate the complete selected registry before either publication path. Distinct
+native Windows project names can collide under configuration comparison; reject
+that batch before populating the destination, while permitting declined local-only
+projects to be excluded. `tests/init-project-identity.test.ts` covers both cases.
+Before that rename, reject a destination created during the prompts. Capture
+staging identity and recheck it with safe ancestors before stage mutations,
+publication and cleanup; do not delete a replaced or redirected staging path.
+`tests/init-late-destination.test.ts` models POSIX replacement semantics on Windows
+and uses native behavior on POSIX. `tests/init-staging-identity.test.ts` checks
+directory/link/ancestor replacement on both continuation and cancellation.
+Use `tests/init-directory-permissions.test.ts` and initialization failure tests.
+
+If config saving fails after initialization publishes its library directory,
+preserve the directory and report its location. Do not recursively roll it back:
+another writer may already have placed data there. The unpublished staging path
+is cleaned on failure only after its identity and ancestors are revalidated.
+`tests/init-failure-preservation.test.ts` covers new
+and pre-existing destinations, both init modes, injected late data, and real
+config-file type failures.
+
+Check exact project identity across Git output parsing and portable configuration: remove only Git's output terminator, preserve whitespace/newlines in POSIX roots, and reject a literal POSIX backslash when normalization would select another project. Local fetch URL spaces must also survive marker round-trips. Bulk push previews must list only eligible regular files with accurate counts and size; link omissions are reported. Add, push and pull share copy planning in `syncCopies`: validate all destinations and confirm differing files, then leave identical library files and timestamps untouched. These paths have POSIX-specific regression tests as well as Windows coverage.
+
+Git path output and directory discovery share `decodePathBytes` in path-policy.ts. Validate UTF-8 before decoding; a raw invalid byte filename must never alias a legitimate Unicode replacement-character filename and cause the latter's payload to be pruned. Exercise native byte filenames on POSIX and valid/invalid byte buffers on both platforms. Canonical roots, Git directories and the implicit working directory must also preserve native path bytes. Exercise the sibling-directory fixture in `tests/canonical-path-encoding.test.ts`.
+
+Also validate strings before filesystem or marker encoding: escaped unpaired
+UTF-16 surrogates in JSON are valid JSON syntax but cannot preserve path identity.
+`isWellFormedUnicode` rejects these in configuration roots, project paths,
+configuration overrides, payload safety checks and remote URLs. Valid replacement
+characters and non-BMP characters remain supported. Check configuration/project,
+marker, path-policy and filesystem tests for both rejection and round trips.
+
+Check native path identity beyond decoding: `assertSafePath` rejects Windows short-name aliases after inspecting links, including the existing prefix of a missing destination. Case differences and literal tilde filenames remain supported. `getProjectBoundaries` applies `relativeProjectPath` to indexed gitlinks before mapping them, so a literal POSIX backslash cannot redirect an uninitialized child's boundary and expose its payload to pruning. Initialization home expansion must preserve significant input spaces. Exercise these paths using the filesystem and workflow regressions; Windows short-name tests require a volume with 8.3 naming enabled.
+
+Payload selection, bulk discovery, and tracked matching share `payloadPathIdentity`:
+Windows case aliases must not produce duplicate copies or false new-file prompts.
+Bulk push recognizes known library candidates before running new-addition checks;
+known candidates still receive the shared refresh eligibility and copy-plan checks. Recheck pending new additions against current Git ignore rules after the last approval. Verify changes during the new-file and overwrite prompts, an eligible retry, explicit add and refresh of known ignored files in `tests/push-ignore-changes.test.ts`.
+`tests/push-discovery-resources.test.ts` measures the redundant inspections and
+checks mixed new/known files, type changes, nested projects and junctions.
+Check changed and identical existing payload, overlapping explicit selections,
+and preservation of distinct case-sensitive POSIX files.
+`collectSelectedFiles` processes ancestor directories first and reuses completed
+walks within one call. Explicit selections stop before inspecting descendants of a reserved or child-project boundary. Walks validate ancestors even for missing roots, classify ordinary leaves from directory entries, and recheck directories before descending. Exercise cancellation in a wide directory and stale directory entries in `tests/traversal-metadata.test.ts`. `tests/selection-traversal.test.ts` measures directory reads and checks
+that overlap never hides invalid selections; do not cache across commands.
+Completed-walk membership follows candidate ancestors in a Set rather than
+comparing every pair of selected directories. The resource regression in
+`tests/selection-membership-resources.test.ts` checks disjoint selections,
+cross-operation freshness, and case-sensitive directory identities.
+
+## Pull walkthrough and acceptance route
+
+The copy decision must use the captured destination state to determine whether an overwrite needs approval. Exercise a file appearing during planning in `tests/workflow-copy-snapshot.test.ts`. Files of different sizes require no content reads.
+
+Planning must validate both sides before content comparison, even for identical
+files omitted from the copy plan. `tests/pull-planning-source-boundaries.test.ts`
+inserts a source junction or nested repository after scanning;
+`tests/workflow-planning-nested-boundaries.test.ts` checks both mirrors and Git
+file/directory boundaries across all commands, requiring zero protected comparisons.
+Recheck mapped library identity from the configured library root after prompts,
+before marker/config registration and pruning, after planning, and before each
+copy. A project-level check excludes its own root and cannot detect a new `.git`
+there or above it. `tests/workflow-library-root-changes.test.ts` creates real
+repositories during remote selection, overwrite approval and local-only push
+confirmation, preserving indexed library files, both payload copies and absent
+markers. Include a Git directory or gitfile at the configured library root for root and descendant projects, as in `tests/workflow-library-git-root.test.ts`. These checkpoints do not lock out writers between checks and mutation.
+`tests/workflow-library-publication-boundaries.test.ts` covers bulk approval and
+new mapped-root repositories between copies: retain the first completed copy,
+stop before the second, and never report command success after the boundary error.
+
+Resolve the full symbolic HEAD and remove only its `refs/heads/` prefix to read
+the exact branch configuration. Git's abbreviated symbolic names can change
+when a tag shares the branch name. `tests/git-branch-identity.test.ts` exercises
+same-named tags, slash-containing branches, actual fast-forwards, and symbolic
+HEAD outside the branch namespace.
+
+Trace `src/cli.tsx`'s pull dispatch through `WorkflowApp` to `pullWorkflow` and `activeProject`. Resolve config, roots, remote marker selection/validation, and registration side effects before the busy operation. `pullFastForward` runs preflight and awaits shell-free `runGit`; failure rejects through the UI workflow. Only after successful Git does `pullWorkflow` read the index again, remove tracked library entries, walk payload, preview differing destinations, confirm, and copy.
+
+The Git update uses separate fetch and merge commands because `git pull` does
+not expose `merge --no-overwrite-ignore`. Verify ignored file and directory
+collisions abort before branch changes, library pruning, or overlay. Fetch uses
+the selected URL and upstream source ref without recursive submodule fetching;
+merge is explicitly fast-forward-only, without autostash or squash. Cancellation
+is checked between subprocesses. A completed fetch may remain after merge failure.
+Use the collision regressions in `tests/git.test.ts` and `tests/workflows.test.ts`.
+
+Before fetch, verify the selected URL survives Git's repository-argument
+interpretation using ls-remote --get-url (no remote contact). A URL that is also
+a remote name, or the output of one insteadOf rule that matches another rule,
+must not fetch a different repository. Git tests cover actual wrong-repository
+fast-forwards before the guard, unchanged HEAD/FETCH_HEAD after rejection, and
+successful ordinary rewrites, secondary fetch URLs, and relative local paths.
+
+Pull preflight resolves its root once within that call and validates only the
+configured upstream remote, sharing raw/expanded URL checks with full remote
+discovery. Public standalone Git readers still resolve roots freshly; there is
+no cross-call cache. `tests/git-preflight-resources.test.ts` checks process counts
+stay constant as unrelated remotes increase, selected URL changes are detected,
+and dirty tracked state retains priority. Full workflow association still reads
+all remote choices, so preflight timings are not whole-pull speed claims.
+
+Use the existing `tests/workflows.test.ts` case **fast-forwards from the associated remote before restoring payload** as the starting fixture: real repositories and a local bare remote, explicit `configPath`, `FakeUi`, and synthetic `.env` bytes. It checks restored payload, cancellation with updated tracked source retained, and an upstream change that makes `.env` tracked and removes its library copy. Combine with dirty/detached/mismatched/diverged preflight cases in `tests/git.test.ts`, then examine overlay failure boundaries beyond this happy-path fixture.
+
+Acceptance evidence should show the expected Git revision/content, index membership, worktree bytes, library bytes or absence, and UI error/success for each relevant branch. A declined overwrite must preserve differing worktree bytes while describing the completed Git update. A failed fast-forward must not overlay payload. Use README's pull, safety, and exit-code claims plus AGENTS.md as policy anchors. This route is a walkthrough; no test is claimed executed simply because it is listed here.
+
+Pull plans only missing or differing payload. `tests/workflow-io.test.ts` measures
+actual comparison bytes for identical, differing, and missing destinations: an
+existing pair is read once, and identical destinations retain their timestamps.
+Keep full conflict validation and confirmation before copying the planned files.
+
+Copy plans also capture source and destination file state before comparison.
+After planning and approval, all nonempty copy plans also read a fresh Git index
+before any copies begin. `tests/workflow-index-changes.test.ts` stages exact
+payload or an ancestor gitlink during approval for add/push/pull and checks that
+the entire plan stops; unrelated staging remains allowed. This check does not
+lock the index against changes during the later copy loop.
+`tests/workflow-changed-files.test.ts` changes either side during approval and
+creates an initially absent destination: all commands must reject the stale plan
+before starting copies. `tests/atomic-file.test.ts` covers changes during staging,
+replacement, deletion, and same-size edits with restored modification times.
+Check both plan-wide validation after approval and per-file validation before
+staging and replacement. Metadata checks are not cross-process locks or a
+power-loss durability guarantee; retain the documented concurrency limitation.
+
+`WorkflowApp` batches synchronous message bursts before merging them into its
+history, avoiding a growing-array copy for every listed file. It still retains
+and displays every message in order. UI tests check ordered complete output
+across async boundaries, warnings, success, errors and final-frame exit; do not
+replace complete list output with a bounded history as an optimization.
+
+Each prompt subtree uses its unique prompt ID so consecutive Select prompts
+cannot reuse selected state. `tests/workflow-prompt-identity.test.tsx` requires
+fresh choices for matching/different option sets and verifies separate remote
+markers during real-repository initialization.
+
+Filesystem traversal/selection/pruning, Git payload results, and push candidates
+share `sortPayloadPaths` in path-policy.ts. It encodes one UTF-8 key per input
+instead of allocating buffers for each comparator invocation. Preserve byte
+ordering (which differs from UTF-16 ordering for non-BMP names), stable duplicates,
+and input immutability. `tests/filesystem-sort-resources.test.ts` checks linear
+encoding work and Unicode order through filesystem consumers.
+
+`createNestedProjectMatcher` prepares lexical boundary membership once per walk,
+selection, pruning, or bulk-push discovery call and checks candidate ancestors, avoiding a full
+boundary scan for every file. It does not cache filesystem observations or survive
+between operations. `tests/nested-boundary-matcher.test.ts` compares it against
+the existing containment policy (including Windows drive/UNC/case behavior),
+bounds normalization work, and verifies protected payload and refreshed boundary
+sets. Keep all live link, .git, and copy-state checks.
+`tests/push-boundary-resources.test.ts` checks bulk discovery scales without a
+file-by-project scan, respects sibling prefixes and refreshes changed registered
+boundaries on the next command. Timing benchmarks must identify whether they
+measure preview/cancellation or actual payload copying.
+
+Prompt cancellation must attach to the pending promise when it is created,
+independently of the last rendered prompt. `tests/workflow-exit.test.tsx` sends
+Ctrl-C during transitions to text/select/confirm prompts, checks exit 130 and
+checks abort-listener cleanup after both answers and cancellation.
+
+## Effective configuration
+
+Payload replacement receives both project roots and rechecks source and
+destination nested Git boundaries before and after staging. Atomic-file tests
+and `tests/copy-source-boundaries.test.ts` create .git files/directories during
+staging and verify existing or absent destinations remain untouched and temporary
+files are cleaned. `tests/workflow-boundary-changes.test.ts` creates boundaries
+in either mirror during approval for add/push/pull; the whole plan must reject
+before even an earlier unrelated file is copied. Source containment, the current
+project's own .git, and unrelated child repositories also have acceptance cases.
+These checks reduce race windows; they do not lock out external filesystem writers.
+
+`tests/traversal-cancellation.test.ts` aborts during directory reads for init,
+add, push, pull, and list. Discovery and payload walkers must stop before child
+reads, preserve payload, and propagate cancellation. Initial cancellation and
+cancellation after init directory input must not create roots or configuration.
+`tests/traversal-missing-root-cancellation.test.ts` checks cancellation during
+the initial missing-root inspection: an empty result still needs a completion
+checkpoint after asynchronous I/O.
+`tests/list-completion-cancellation.test.ts` covers the final worktree-boundary
+inspection: list must check cancellation before emitting or returning its result.
+Pruning's directory inspection passes the same signal into its walker.
+
+Follow cancellation through project Git reads and pull preflight too, including
+root resolution, index/gitlink queries, remote selection and URL interpretation.
+`tests/git-read-cancellation.test.ts` checks no later subprocess starts after
+cancellation and all started children close before rejection. Parallel startup
+and preflight use `drainAll` to retain that lifetime guarantee on failure.
+`tests/comparison-cancellation.test.ts` checks bounded reads and handle closure
+during add/push/pull comparisons, including short reads. Neither cancellation path
+may advance to payload copying; full command rollback remains unsupported.
+`filesEqual` caps its first buffer at 64 KiB and requests the file size plus one byte for smaller files. This checks actual EOF and bounds the allocation for small files. A full probe can return to normal block sizes if the file grew. Files over 128 KiB use larger blocks after the first block matches. Each later buffer is capped at 1 MiB and the
+remaining initial size. Two active buffers total at most 2 MiB; the discarded
+initial pair may remain until garbage collection. `tests/comparison-resources.test.ts`
+checks fewer reads, unchanged small/early-mismatch work, adaptive block boundaries,
+short reads, cancellation after growth, and drained failure cleanup. In-flight
+cancellation can finish one bounded read per file; preserve the first-block bound
+and do not substitute timestamps or hashes for exact content comparison.
+Large synthetic-buffer preservation assertions use native byte equality in this
+suite and workflow-io tests. Generic deep object equality can spend seconds
+enumerating buffer entries and obscure cancellation timing; retain exact byte,
+read-count and handle-lifetime assertions without extending test deadlines.
+
+First-use registration passes the loaded configuration to `saveConfig` as its
+expected prior value. Compare current settings before staging and immediately
+before replacement; reject changed roots/projects, malformed contents, or a
+removed file without publishing the stale update. Formatting/key order alone
+does not change settings. `tests/config-concurrent-registration.test.ts` covers
+edits during remote selection for add/push/pull, edits during config staging,
+and unchanged/reformatted success. Already-created remote markers remain after
+this failure; payload synchronization must not start. This optimistic check is
+not a cross-process lock and does not guard every configuration reader.
+
+`assertConfigOutsideRoots` checks the effective config path and its canonical
+target on load/save and before initialization creates directories. Keep config
+outside both managed roots so it cannot overwrite source, become payload, or be
+pruned. Exercise explicit/environment overrides and directory aliases. Remote
+marker and configuration bytes must also be valid UTF-8 before decoding,
+URL matching, or project mapping.
+
+Configuration load/save validates a regular file before reading or replacement,
+so a FIFO/device cannot hang a command or be replaced during registration.
+`tests/config-file-types.test.ts` checks both paths using simulated special-file
+metadata; ordinary and missing config paths remain covered by config-project tests.
+
+Tracked-payload cleanup must preserve special entries both as exact indexed
+names and within directory conflicts. `tests/filesystem-special-files.test.ts`
+models FIFO/device metadata on Windows and checks push/pull leave the entry
+untouched and report it as skipped. Never open a real blocking stream merely
+to test its exclusion.
+
+Exact indexed library links and junctions must be reported as skipped without
+blocking unrelated payload synchronization. Validate ancestors before inspecting
+the leaf with lstat; linked ancestors still fail. The filesystem and workflow
+tests cover external sentinels and both push/pull consumers.
+
+Trace `WorkflowOptions` -> `getConfigPath` -> `loadConfig` -> workflow consumers. `configPath` takes precedence over `REPO_LIB_CONFIG` in the supplied environment (or process environment); empty explicit values fail. Without an override, platform selection uses APPDATA/home fallback on Windows, Library/Application Support on macOS, and XDG_CONFIG_HOME/home fallback elsewhere. Distinguish the function's process-cwd path resolution from `WorkflowOptions.cwd` and init's home expansion. Test overrides must actually reach every caller; never rely on the personal default config.
+
+Inspect schemaVersion, canonical absolute roots, unique normalized portable project paths, load-time canonicalization, and config replacement/permissions. Saving sorts projects by UTF-8 bytes; loading accepts legacy locale-dependent orders without rewriting the file. `tests/config-locale.test.ts` checks English/Swedish orders, optimistic saves and real first-use registration while retaining identity validation. Compare injected `env`, `platform`, and `homeDir` test options with the real CLI (which invokes workflows without those injections). These options are not all public CLI flags. Use `tests/config-projects.test.ts` and `tests/helpers.ts` for unset/empty/invalid/overridden cases.
+
+Follow Git's separate environment path: `runGit` clears repository-local environment variables (including alternate index, Git directory, worktree and injected local config), retains transport/authentication and global configuration, and sets `GIT_TERMINAL_PROMPT=0` and `LC_ALL=C`; workflow config `env` is not a general Git environment override. Trace branch/upstream config, multiple fetch URLs, reserved marker validation (regular files only and exactly one URL line), and repository-root resolution through their consumers. Record setting names and synthetic values, never real credential-bearing URLs. There is no server deployment, database, queue, or configuration hot-reload service in this repository; mark those systems inapplicable unless the architecture changes.
+
+When checking the configuration location, verify both the resolved target and its entry in the canonical parent. Saving replaces that entry even when the target itself is outside managed roots.
+
+Configuration loads validate the stored project registry once, then canonicalize
+only its roots. Do not pass the already-validated projects through the creation
+sort when returning their original order. `tests/config-load-resources.test.ts`
+measures eliminated key encodings and retains invalid-project and root-alias checks.
+Project membership compares normalized portable identities using Windows lowercase
+keys. Those keys are not a complete model of volume-specific native case rules.
+Before consuming an active Git root's mapped paths, both activeProject and
+resolveCurrentProject must call assertSafePath against the configured worktree.
+On differing component spellings, it verifies canonical containment independently
+of JavaScript/path.relative folding, including missing destination tails.
+Only drive-letter casing can use the spelling fast path: Windows directories
+can explicitly enable case sensitivity, making ASCII a/A distinct too.
+`tests/windows-case-sensitive-paths.test.ts` uses isolated fsutil-enabled fixtures;
+ordinary existing case aliases still require and receive native canonical proof.
+Before library access, assertRegisteredProjectIdentity also verifies differently
+spelled registrations in both roots. Source aliases must not select distinct
+case-sensitive library mirrors, including a missing alternate mirror. Reject
+ambiguous association instead of automatically merging or remapping private data.
+`tests/workflow-native-project-identity.test.ts` verifies all four active-project
+commands preserve another project's library, while ordinary aliases still work.
+`tests/workflow-native-root-identity.test.ts` protects tracked source from an
+outside sibling's index; `tests/windows-native-identity.test.ts` covers shared
+copy guards, missing roots, aliases and file/directory selection collisions.
+Selections and push candidates reject distinct native identities behind colliding
+keys before dropping an entry; real aliases remain supported. Keep the
+`tests/push-native-identity.test.ts` bulk-discovery and cross-mirror cases.
+Nested-project discovery validates every entry, constructing absolute paths only
+for actual descendants; it retains component boundaries, root `.` and locale
+ordering. `tests/project-registry-resources.test.ts` measures path mapping work
+and checks invalid unrelated entries, Unicode/whitespace, prefixes and casing. `list` reuses registered descendants from the resolved project while obtaining current Git boundaries.
+
+## Terminal and error evidence
+
+`readBlock` returns a partial block only after observing EOF. Matching partial
+final blocks need no extra EOF reads in `filesEqual`; retain checks for full
+blocks, forced short reads, differences, cancellation and drained cleanup.
+`tests/comparison-eof-resources.test.ts` measures saved reads without claiming a
+substantial whole-workflow speedup.
+
+Add/push/pull copy planning uses at most four concurrent read-only path inspections
+and content comparisons, through the existing draining scheduler. Results remain
+in input order; no overwrite prompt or copying starts before planning drains.
+State/index/boundary rechecks and mutation loops remain sequential. This uses up
+to eight comparison file handles and eight active buffers of at most 1 MiB each.
+`tests/workflow-planning-resources.test.ts` checks bounds, unchanged payload and
+failure/cancellation drainage across all three commands. Benchmark results for
+planning are workload-specific, not a universal fourfold command speed claim.
+`captureCopyState` drains both started file-state reads before propagating an
+error; `tests/copy-state-drain.test.ts` delays the sibling inspection to verify
+that a rejected source inspection cannot escape the plan's drainage boundary.
+
+Help, version and invalid usage return before loading Ink, React or workflows.
+`tests/cli-startup.test.ts` rejects eager terminal/workflow loading; package smoke
+checks must still exercise ordinary command dispatch and distributed modules.
+
+`src/core/concurrency.ts` preserves order while bounding async work and draining
+started operations after failure/cancellation. Init scans four repositories at a
+time; `getRemotes` scans four remotes per repository (at most sixteen simultaneous
+Git children across init). `runGit` waits for close after errors, including abort,
+so returning cancellation does not leave started children running during cleanup.
+Use `tests/concurrency.test.ts` and `tests/git-remote-resources.test.ts` for real
+process counts, cancellation, failure, ordering, and initialization integration.
+
+Git remote discovery validates original NUL-delimited URL configuration before
+using line-delimited get-url output. `src/core/remote-url.ts` shares validation
+with markers without coupling Git to filesystem mutations. Check malformed
+configured URLs, valid insteadOf rewrites, and rewrites that introduce new lines.
+Keep significant URL whitespace when checking option prefixes: ` -remote.git`
+is a valid local filename. `tests/remote-url-leading-spaces.test.ts` verifies
+marker round-trips and a real local fetch. Remote names can themselves begin
+with a dash; terminate get-url options before the name in discovery and pull
+preflight. `tests/git-remote-name-options.test.ts` covers real fast-forwards
+with names such as `--push` and `--all`. Exercise exact remote, branch and merge-ref names with significant Unicode spaces.
+
+There is no dedicated telemetry exporter or logging pipeline. Operational messages flow through `WorkflowUi`. Prompt-capable commands use `WorkflowApp` and Ink when stdin and stdout are both terminals. All listings and commands with either stream redirected use `runLineWorkflow`. Check that each filename is written once, a redirected confirmation exits with a visible error, and a closed output pipe reports to stderr after cleanup. Exercise the final write and cancellation with `tests/line-workflow.test.ts`. Both use the same workflow failure and cancellation status mapping. Usage and bootstrap errors go to stderr in `src/cli.tsx`. Check a narrow captured output with the installed CLI. Follow filesystem/Git exceptions through `errorMessage` and error classes. `GitCommandError` retains stdout/stderr and uses stderr in its message; verify whether URLs, private paths, or payload could appear in diagnostics before exporting evidence.
+
+Check busy-label cleanup in `finally`, duplicate workflow prevention, cancellation without an active prompt, and whether `WorkflowUi.signal` reaches Git pulls and filesystem checkpoints. Verify the final visible result corresponds to completed work; absent messages do not prove no files changed. FakeUi checks establish core decisions, while rendered frames and packaged process checks cover different boundaries. If interactive timing or another OS cannot be tested, name that gap.
+
+## Checks and guidance maintenance
+
+Commands run from the repository root. Source of truth: package.json scripts, README development steps, and CI. Require Node >=22.13 for the pinned pnpm 11 development toolchain (the published CLI supports >=22.12), available Git, and the pinned packageManager (currently pnpm@11.15.1); refresh rather than upgrading. Dependency setup is `pnpm install --frozen-lockfile` when needed and authorized; preserve the lockfile.
+
+For focused evidence, select relevant existing test files through the test script, for example `pnpm test tests/workflows.test.ts tests/git.test.ts` or `pnpm test tests/filesystem.test.ts tests/config-projects.test.ts`. The script runs Vitest; these selections are identified commands, not prior execution evidence.
+
+`pnpm run check` runs the project gates from AGENTS.md and CI together with the desktop build. It runs `pnpm run typecheck`, `pnpm test`, `pnpm run coverage`, `pnpm run build`, `pnpm run pack:verify` and `pnpm run desktop:build`. Build recreates dist and prepack also builds. Package verification packs into a temporary directory, installs the tarball, and runs help/list/skipped-file smoke checks with synthetic config. Inspect security overrides in pnpm-workspace.yaml and revalidate advisory reachability before calling an affected development package an exploitable application defect. Installation can need registry/cache access even though Git workflow tests use local remotes. Report environmental failures separately from product defects.
+
+Trace the frozen install through `.github/actions/setup/action.yml` and CI. Verify that desktop and CLI delivery depends on the complete test matrix, uploads only development archives and checksums on main, and leaves publication manual. Check that `pnpm run pack:verify --output <archive.tgz>` exports only a verified tarball and preserves an existing destination.
+
+The single temporary installation used by the help, list and skipped-file smoke checks must retain the root `packageManager` pin; otherwise Corepack can resolve or download an unrelated version outside the checkout. The failed-pack cleanup regression disables Corepack networking and asserts the packing-command error, so an earlier script failure cannot masquerade as successful cleanup coverage.
+
+Windows package verification must invoke the active pnpm JavaScript/executable
+launcher or Corepack without cmd.exe. Percent sequences in paths can expand even
+when an explicit cmd process was spawned with shell:false. The synthetic
+`tests/pack-launcher.test.ts` disables Corepack discovery and checks literal
+arguments, unsupported-launcher errors and staging cleanup. Absence of a safe
+launcher must produce an actionable error rather than shell interpretation.
+
+The pack allowlist must match root README/license/manifest names exactly, not by
+prefix: package managers automatically include documentation variants even when
+the manifest lists only the ordinary document. `tests/package-allowlist.test.ts`
+uses actual synthetic archives to reject README.md.private, LICENSE.private and
+non-compiled files under dist.
+
+Tracked matching uses the per-operation index set directly on POSIX. Windows prepares its folded keys once. Disjoint selected directory walks and pruning conflict walks share their operation's registered boundary matcher.
+
+Git membership reads use the same fresh, losslessly decoded index reader as
+ordered path arrays without creating sorting keys for a Set. Keep byte ordering
+for getTrackedFiles and pruning output. `tests/git-index-resources.test.ts`
+checks zero sort-key encodings for membership plus staged/missing Unicode names. Gitlink discovery validates the full staged output and decodes only gitlink names. Verify ordinary filenames containing the mode text, unmerged stages, record delimiters and malformed UTF-8. Once a workflow has selected its Git root, subsequent Git commands bind to that worktree and its own metadata. In `tests/workflow-git-root-changes.test.ts`, check parent index and fetch isolation alongside linked and separate Git directories.
+`tests/git-submodule-boundaries.test.ts` checks that parent fast-forward updates
+the indexed gitlink without changing child checkout/payload, including with
+submodule.recurse enabled; this behavior already passed before the audit changes.
+
+Workflow tests use `tests/workflow-fixture.ts` for project pairs and command dispatch. Dispose each test sandbox with `await using` or its explicit cleanup after draining active work.
+
+Test isolation starts in `tests/setup.ts` and `fixtureGitEnvironment` in
+`tests/helpers.ts`: inherited `GIT_*` settings are cleared before applying synthetic
+identity and disabling global/system configuration and templates. Fixture Git
+commands rebuild this environment on every call, while tests may explicitly inject
+settings into production consumers. The standalone package verifier applies the
+same isolation in its own Node runtime. Check `tests/helpers.test.ts` for foreign
+repository and injected-configuration regressions; never use personal repositories
+as negative fixtures. `tests/filesystem-cancellation.test.ts` interrupts actual
+pruning between entries and during directory inspection. Both push and pull must
+pass the signal into cleanup, preserve completed removals, retain unstarted entries,
+and avoid success after cancellation, including when no payload remains.
+
+Coverage currently targets core code with 90% lines/functions/statements and 85% branches; it does not certify CLI/UI coverage. Preserve thresholds and Windows/Ubuntu with Node 22/24 CI coverage. One local platform is not the full matrix. Skill-only authoring needs content/link/diff validation; an audit or full project suite is not implied by skill creation. Commit gates still apply if committing is requested.
+
+Directory-link fixtures must succeed before their safety assertions run. Tests use
+junctions on Windows and symlinks on POSIX; do not catch setup errors and return
+a passing result. Explicit platform conditions and reported 8.3-volume skips
+remain distinguishable from executed checks.
+
+Cross-check README command examples, HELP_TEXT, relevant comments, root/nested AGENTS.md, this skill and its references, manifest scripts, compiler output, CI, and pack allowlist. Inspect duplicated or conflicting guidance at its authoritative source. Record discrepancies as candidates with the exact claim, contrary evidence, consequence, and unresolved intent; don't silently rewrite policy to match implementation. For authorized fixes update only affected guidance with the correction. No report, PR, publish, or source change is authorized merely by this map.

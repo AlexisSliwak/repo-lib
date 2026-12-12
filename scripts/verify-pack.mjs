@@ -1,51 +1,59 @@
-import {mkdtemp, mkdir, realpath, rm, writeFile} from 'node:fs/promises';
+import {copyFile, mkdtemp, mkdir, readFile, realpath, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
-import {existsSync} from 'node:fs';
+import {constants, existsSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+const args = process.argv.slice(2);
+if (args.length && (args.length !== 2 || args[0] !== '--output' || !args[1].endsWith('.tgz'))) {
+	throw new Error('Usage: pnpm run pack:verify [--output <archive.tgz>]');
+}
+const destination = args[1];
+const smokeEnv = {
+	...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_'))),
+	GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+	GIT_CONFIG_NOSYSTEM: '1',
+	GIT_TEMPLATE_DIR: '',
+	GIT_TERMINAL_PROMPT: '0',
+	COLUMNS: '1', LINES: '1',
+};
 const temporaryRoot = await realpath(
 	await mkdtemp(path.join(tmpdir(), 'repo-lib-pack-'))
 );
-const packed = run(
-	pnpmCommand(),
-	['pack', '--json', '--pack-destination', temporaryRoot],
-	root
-);
-const report = parseJsonReport(packed.stdout);
-
-if (!report?.filename || !Array.isArray(report.files)) {
-	throw new Error('pnpm pack returned an unexpected report.');
-}
-
-const allowed = /^(?:package\.json|README\.md|LICENSE|dist\/)/u;
-const unexpected = report.files
-	.map(file => file.path)
-	.filter(file => !allowed.test(file));
-
-if (unexpected.length > 0) {
-	throw new Error(`Unexpected packed files: ${unexpected.join(', ')}`);
-}
-
-const installRoot = path.join(temporaryRoot, 'install');
-const tarballPath = path.isAbsolute(report.filename)
-	? report.filename
-	: path.join(temporaryRoot, report.filename);
-
 try {
-	await mkdir(installRoot, {recursive: true});
-	await writeFile(path.join(installRoot, 'package.json'), '{"private":true}\n', 'utf8');
-	run(
+	const packed = run(
 		pnpmCommand(),
-		['add', '--ignore-scripts', tarballPath],
-		installRoot
+		['pack', '--json', '--pack-destination', temporaryRoot],
+		root
 	);
-	const smoke = run(pnpmCommand(), ['exec', 'repo-lib', '--help'], installRoot);
-	if (!smoke.stdout.includes('repo-lib')) {
-		throw new Error('Packaged CLI help did not run successfully.');
+	const report = parseJsonReport(packed.stdout);
+
+	if (!report?.filename || !Array.isArray(report.files)) {
+		throw new Error('pnpm pack returned an unexpected report.');
 	}
+
+	// README/license variants may be auto-included despite the manifest's files
+	// list. Root documents must match exactly; a private suffix is not allowed.
+	const allowedRootFiles = new Set(['package.json', 'README.md', 'LICENSE']);
+	const compiledFile = /^dist\/(?:[\w-]+\/)*[\w-]+\.(?:js|d\.ts)(?:\.map)?$/u;
+	const unexpected = report.files
+		.map(file => file.path)
+		.filter(file => !allowedRootFiles.has(file) && !compiledFile.test(file))
+		.sort();
+
+	if (unexpected.length > 0) {
+		throw new Error(`Unexpected packed files: ${unexpected.join(', ')}`);
+	}
+
+	const installRoot = path.join(temporaryRoot, 'install');
+	const tarballPath = path.isAbsolute(report.filename)
+		? report.filename
+		: path.join(temporaryRoot, report.filename);
+	// Corepack must keep the repository's pnpm version outside the checkout too.
+	const {packageManager, name} = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
+	const smokeManifest = `${JSON.stringify({private: true, packageManager})}\n`;
 
 	const worktreeRoot = path.join(installRoot, 'worktree');
 	const projectRoot = path.join(worktreeRoot, 'project');
@@ -56,8 +64,12 @@ try {
 	await mkdir(libraryProject, {recursive: true});
 	await mkdir(path.dirname(configPath), {recursive: true});
 	run({executable: 'git', prefix: [], label: 'git'}, ['init', '-b', 'main'], projectRoot);
-	await writeFile(path.join(projectRoot, 'package.json'), '{"private":true}\n', 'utf8');
+	await writeFile(path.join(projectRoot, 'package.json'), smokeManifest, 'utf8');
 	run(pnpmCommand(), ['add', '--ignore-scripts', tarballPath], projectRoot);
+	const smoke = run(pnpmCommand(), ['exec', 'repo-lib', '--help'], projectRoot, smokeEnv);
+	if (!smoke.stdout.includes('repo-lib')) {
+		throw new Error('Packaged CLI help did not run successfully.');
+	}
 	await writeFile(path.join(libraryProject, '.env'), 'PACKAGED_SMOKE=1\n', 'utf8');
 	await writeFile(
 		configPath,
@@ -77,25 +89,46 @@ try {
 		pnpmCommand(),
 		['exec', 'repo-lib', 'list'],
 		projectRoot,
-		{...process.env, REPO_LIB_CONFIG: configPath}
+		{...smokeEnv, REPO_LIB_CONFIG: configPath}
 	);
-	if (!list.stdout.includes('.env')) {
+	if (!list.stdout.split(/\r?\n/u).includes('• .env')) {
 		throw new Error('Packaged CLI could not execute a real list command.');
 	}
 	if (list.stdout.includes('\u001B[')) {
 		throw new Error('Packaged non-interactive list output contains ANSI control codes.');
 	}
+	// Listings and redirected commands bypass Ink. Check the installed interactive UI and its
+	// runtime dependencies as well, without requiring a pseudo-terminal in CI.
+	run({executable: process.execPath, prefix: [], label: 'node'}, [
+		'--input-type=module', '--eval',
+		"await import(new URL('./dist/ui/workflow-app.js', import.meta.resolve(process.argv[1])));",
+		`${name}/package.json`,
+	], projectRoot);
+	await writeFile(path.join(projectRoot, 'tracked.txt'), 'tracked smoke fixture\n');
+	run({executable: 'git', prefix: [], label: 'git'}, ['add', '--', 'tracked.txt'], projectRoot);
+	const skipped = run(
+		pnpmCommand(),
+		['exec', 'repo-lib', 'add', 'tracked.txt'],
+		projectRoot,
+		{...smokeEnv, REPO_LIB_CONFIG: configPath}
+	);
+	if (!skipped.stdout.includes('tracked.txt (tracked)')) {
+		throw new Error('Packaged CLI did not explain the skipped tracked file.');
+	}
+	// Deliver exactly the archive installed above. Never replace a previous build.
+	if (destination) await copyFile(tarballPath, destination, constants.COPYFILE_EXCL);
 	process.stdout.write(`Verified ${report.filename} (${report.files.length} files).\n`);
 } finally {
 	await rm(temporaryRoot, {force: true, recursive: true});
 }
 
-function run(command, args, cwd, env = process.env) {
+function run(command, args, cwd, env = smokeEnv) {
 	const result = spawnSync(command.executable, [...command.prefix, ...args], {
 		cwd,
 		encoding: 'utf8',
 		env,
-		shell: false
+		shell: false,
+		windowsHide: true
 	});
 	if (result.error) {
 		throw result.error;
@@ -119,6 +152,16 @@ function parseJsonReport(output) {
 
 function pnpmCommand() {
 	if (process.platform === 'win32') {
+		// pnpm run exposes its actual launcher, including standalone executables.
+		// Invoke it directly: cmd.exe would expand percent sequences in paths even
+		// when spawnSync receives a separate arguments array and shell: false.
+		const activePnpm = process.env.npm_execpath;
+		if (activePnpm && path.isAbsolute(activePnpm) &&
+			/^pnpm\.(?:cjs|mjs|js|exe)$/iu.test(path.basename(activePnpm)) && existsSync(activePnpm)) {
+			return path.extname(activePnpm).toLowerCase() === '.exe'
+				? {executable: activePnpm, prefix: [], label: 'pnpm'}
+				: {executable: process.execPath, prefix: [activePnpm], label: 'pnpm'};
+		}
 		const corepackPnpm = path.join(
 			path.dirname(process.execPath),
 			'node_modules',
@@ -133,11 +176,7 @@ function pnpmCommand() {
 				label: 'pnpm'
 			};
 		}
-		return {
-			executable: process.env.ComSpec ?? 'cmd.exe',
-			prefix: ['/d', '/s', '/c', 'pnpm'],
-			label: 'pnpm'
-		};
+		throw new Error('Cannot locate a shell-free pnpm launcher. Run "pnpm run pack:verify" or install Corepack.');
 	}
 	return {executable: 'pnpm', prefix: [], label: 'pnpm'};
 }

@@ -3,7 +3,8 @@ import {defineConfig} from 'vitest/config';
 export default defineConfig({
 	test: {
 		environment: 'node',
-		include: ['tests/**/*.test.{ts,tsx}'],
+		setupFiles: ['tests/setup.ts'],
+		include: ['tests/**/*.test.{ts,tsx,mjs}'],
 		testTimeout: 20_000,
 		hookTimeout: 20_000,
 		coverage: {

@@ -1,3 +1,4 @@
+import {linkDirectory} from './helpers.js';
 import {
 	mkdtemp,
 	mkdir,
@@ -18,10 +19,8 @@ import {
 	configExists,
 	createConfig,
 	getConfigPath,
-	isPathInside,
 	loadConfig,
 	normalizeProjectRelativePath,
-	rootsOverlap,
 	saveConfig,
 	validateConfig,
 } from '../src/core/config.js';
@@ -32,12 +31,12 @@ import {
 	getNestedProjectBoundaries,
 	getNestedProjects,
 	isRegisteredProject,
-	pathCrossesNestedProject,
 	projectPaths,
 	relativeProjectPath,
 	resolveCurrentProject,
 	resolvePathInProject,
 } from '../src/core/projects.js';
+import {isPathInside, pathCrossesNestedProject, rootsOverlap} from '../src/core/path-policy.js';
 
 const temporaryDirectories: string[] = [];
 
@@ -58,6 +57,120 @@ afterEach(async () => {
 });
 
 describe('configuration', () => {
+	it.each(['\uD800', '\uDC00'])('rejects unpaired surrogates without aliasing a replacement-character path (%j)', async invalid => {
+		const root = await temporaryDirectory();
+		const actual = path.join(root, '\uFFFD');
+		await mkdir(actual);
+		await expect(canonicalizePath(path.join(root, invalid))).rejects.toMatchObject({code: 'CONFIG_PATH_INVALID'});
+		await expect(canonicalizePath('child', path.join(root, invalid))).rejects.toMatchObject({code: 'CONFIG_PATH_INVALID'});
+		expect(() => normalizeProjectRelativePath(`parent/${invalid}`)).toThrow(/Unicode/u);
+		const config = await createConfig({libraryRoot: path.join(root, 'library'), worktreeRoot: path.join(root, 'worktree'), projects: []});
+		const configPath = path.join(root, 'config.json');
+		expect(() => validateConfig({...config, libraryRoot: path.join(root, invalid)})).toThrow(/Unicode/u);
+		await writeFile(configPath, JSON.stringify({...config, projects: [invalid]}));
+		await expect(loadConfig({configPath})).rejects.toThrow(/Unicode/u);
+		expect(await canonicalizePath(actual)).toBe(actual);
+		expect(normalizeProjectRelativePath('parent/\uFFFD/\u{1F30D}')).toBe('parent/\uFFFD/\u{1F30D}');
+	});
+
+	it.each(['explicit', 'environment', 'default'])('rejects malformed Unicode in the %s configuration path before reading or writing', async source => {
+		const root = await temporaryDirectory();
+		const invalid = path.join(root, '\uD800');
+		const options = source === 'explicit' ? {configPath: invalid}
+			: source === 'environment' ? {env: {REPO_LIB_CONFIG: invalid}}
+				: {platform: 'linux' as const, env: {XDG_CONFIG_HOME: invalid}};
+		expect(() => getConfigPath(options)).toThrow(/Unicode/u);
+		await expect(configExists(options)).rejects.toThrow(/Unicode/u);
+		await expect(loadConfig(options)).rejects.toThrow(/Unicode/u);
+		await expect(saveConfig({libraryRoot: path.join(root, 'library'), worktreeRoot: path.join(root, 'worktree')}, options)).rejects.toThrow(/Unicode/u);
+	});
+
+	it('rejects malformed UTF-8 configuration instead of selecting a different project', async () => {
+		const root = await temporaryDirectory();
+		const config = await createConfig({libraryRoot: path.join(root, 'library'), worktreeRoot: path.join(root, 'worktree'), projects: ['PLACEHOLDER']});
+		const configPath = path.join(root, 'config.json');
+		const [before, after] = JSON.stringify(config).split('PLACEHOLDER');
+		await writeFile(configPath, Buffer.concat([Buffer.from(before!), Buffer.from([0xff]), Buffer.from(after!)]));
+		await expect(loadConfig({configPath})).rejects.toBeInstanceOf(ConfigError);
+		await saveConfig({...config, projects: ['\uFFFD']}, {configPath});
+		expect((await loadConfig({configPath})).projects).toEqual(['\uFFFD']);
+	});
+	it.each(['library', 'worktree'])('rejects config writes and loads inside the %s root', async space => {
+		const root = await temporaryDirectory();
+		const config = await createConfig({libraryRoot: path.join(root, 'library'), worktreeRoot: path.join(root, 'worktree')});
+		const configPath = path.join(root, space, 'config.json');
+		await mkdir(path.dirname(configPath));
+		await writeFile(configPath, 'original payload');
+		await expect(saveConfig(config, {configPath})).rejects.toThrow('outside the library and worktree');
+		expect(await readFile(configPath, 'utf8')).toBe('original payload');
+		await writeFile(configPath, JSON.stringify(config));
+		await expect(loadConfig({configPath})).rejects.toThrow('outside the library and worktree');
+	});
+
+	it('rejects config paths through an alias into a managed root', async () => {
+		const root = await temporaryDirectory();
+		const config = await createConfig({libraryRoot: path.join(root, 'library'), worktreeRoot: path.join(root, 'worktree')});
+		await mkdir(config.libraryRoot);
+		const alias = path.join(root, 'alias');
+		await linkDirectory(config.libraryRoot, alias);
+		await expect(saveConfig(config, {configPath: path.join(alias, 'new', 'config.json')})).rejects.toThrow('outside the library and worktree');
+	});
+
+	it.runIf(process.platform !== 'win32').each(['library', 'worktree'])('preserves a config symlink inside the %s accessed through an external directory alias', async space => {
+		const root = await temporaryDirectory();
+		const config = await createConfig({libraryRoot: path.join(root, 'library'), worktreeRoot: path.join(root, 'worktree')});
+		const managed = path.join(root, space);
+		const alias = path.join(root, 'directory-alias');
+		const outside = path.join(root, 'outside.json');
+		const entry = path.join(managed, 'settings.json');
+		const options = {configPath: path.join(alias, 'settings.json')};
+		await mkdir(managed);
+		await writeFile(outside, JSON.stringify(config));
+		await symlink(managed, alias);
+		await symlink(outside, entry);
+
+		await expect(saveConfig({...config, projects: ['new']}, options)).rejects.toThrow(/outside the library and worktree/u);
+		await expect(loadConfig(options)).rejects.toThrow(/outside the library and worktree/u);
+		expect(await realpath(entry)).toBe(outside);
+		expect(await readFile(outside, 'utf8')).toBe(JSON.stringify(config));
+	});
+
+	it('rejects a config path equal to a root and allows a sibling with a shared prefix', async () => {
+		const root = await temporaryDirectory();
+		const config = await createConfig({libraryRoot: path.join(root, 'library'), worktreeRoot: path.join(root, 'worktree')});
+		await expect(saveConfig(config, {configPath: config.libraryRoot})).rejects.toThrow('outside the library and worktree');
+		const configPath = `${config.libraryRoot}-settings.json`;
+		await saveConfig(config, {configPath, env: {REPO_LIB_CONFIG: path.join(config.worktreeRoot, 'unsafe.json')}});
+		expect(await loadConfig({configPath})).toEqual(config);
+	});
+
+	it.each(['C:relative', 'C:/absolute'])('rejects drive-qualified project path %s', project => {
+		expect(() => normalizeProjectRelativePath(project)).toThrow('relative');
+	});
+	it.runIf(process.platform === 'win32')('rejects stream syntax in project identities', () => {
+		expect(() => normalizeProjectRelativePath('project:stream')).toThrow('alternate data streams');
+		expect(() => normalizeProjectRelativePath('parent/project::$DATA')).toThrow('alternate data streams');
+	});
+	it.runIf(process.platform === 'win32')('rejects reserved project segments regardless of case', () => {
+		expect(() => normalizeProjectRelativePath('group/.GIT/child')).toThrow('reserved');
+		expect(() => normalizeProjectRelativePath('REMOTE-REPO.TXT/child')).toThrow('reserved');
+	});
+	it('allows ordinary project names that only resemble metadata', () => {
+		expect(normalizeProjectRelativePath('git/project.git')).toBe('git/project.git');
+		expect(normalizeProjectRelativePath('remote-repo.txt-backup')).toBe('remote-repo.txt-backup');
+	});
+	it.each(['.git/project', 'group/.git/project', 'remote-repo.txt/project', 'group/remote-repo.txt'])('rejects reserved project path %s', async project => {
+		const root = await temporaryDirectory();
+		await expect(createConfig({libraryRoot: path.join(root, 'library'), worktreeRoot: path.join(root, 'worktree'), projects: [project]})).rejects.toThrow(/reserved/u);
+	});
+	it.runIf(process.platform === 'win32')('rejects project aliases that differ only in casing', async () => {
+		const root = await temporaryDirectory();
+		await expect(createConfig({
+			libraryRoot: path.join(root, 'library'),
+			worktreeRoot: path.join(root, 'worktree'),
+			projects: ['Project', 'project'],
+		})).rejects.toThrow('Duplicate project path');
+	});
 	it('selects platform config directories and permits an explicit override', () => {
 		expect(
 			getConfigPath({
@@ -124,15 +237,7 @@ describe('configuration', () => {
 		const alias = path.join(root, 'alias');
 		await mkdir(actual);
 
-		try {
-			await symlink(actual, alias, process.platform === 'win32' ? 'junction' : 'dir');
-		} catch {
-			// Environments without symlink permission still exercise missing-tail handling.
-			expect(await canonicalizePath(path.join(actual, 'new', 'directory'))).toBe(
-				path.join(actual, 'new', 'directory'),
-			);
-			return;
-		}
+		await linkDirectory(actual, alias);
 
 		expect(await canonicalizePath(path.join(alias, 'new', 'directory'))).toBe(
 			path.join(actual, 'new', 'directory'),
@@ -249,7 +354,6 @@ describe('configuration', () => {
 			{...base, projects: 'not-an-array'},
 			{...base, projects: ['app/./nested']},
 			{...base, projects: ['app', 'app']},
-			{...base, projects: ['z', 'a']},
 		];
 		for (const invalid of invalidValues) {
 			expect(() => validateConfig(invalid)).toThrow(ConfigError);
@@ -288,6 +392,13 @@ describe('configuration', () => {
 });
 
 describe('project mapping', () => {
+	it.runIf(process.platform !== 'win32')('rejects a literal backslash that would map to a different POSIX project', async () => {
+		const root = await temporaryDirectory();
+		const config = await createConfig({libraryRoot: path.join(root, 'library'), worktreeRoot: path.join(root, 'worktree')});
+		expect(() => relativeProjectPath(config, path.join(config.worktreeRoot, 'group\\project'))).toThrow(/cannot be represented/u);
+		expect(relativeProjectPath(config, path.join(config.worktreeRoot, 'group', 'project'))).toBe('group/project');
+	});
+
 	async function fixture() {
 		const root = await temporaryDirectory();
 		const libraryRoot = path.join(root, 'library');
@@ -330,7 +441,7 @@ describe('project mapping', () => {
 			'packages/child',
 		);
 		expect(() => getRegisteredProject(config, 'other')).toThrow(
-			/not registered/u,
+			/not registered.*repo-lib add.*repo-lib push.*repo-lib pull/u,
 		);
 	});
 
@@ -399,20 +510,23 @@ describe('project mapping', () => {
 		).resolves.toBe(path.join(libraryRoot, 'safe.env'));
 	});
 
+	it.runIf(process.platform === 'win32')('matches registration and nested boundaries without case sensitivity', async () => {
+		const {config} = await fixture();
+		config.projects = ['Packages', 'packages/child'];
+		expect(isRegisteredProject(config, 'PACKAGES')).toBe(true);
+		expect(getNestedProjects(config, 'Packages').map(project => project.relativePath)).toEqual(['packages/child']);
+	});
+
 	it('rejects a symlink that resolves outside the project', async () => {
 		const {root, config, worktreeRoot} = await fixture();
 		const outside = path.join(root, 'outside');
 		const link = path.join(worktreeRoot, 'outside-link');
 		await mkdir(outside);
-		try {
-			await symlink(
-				outside,
-				link,
-				process.platform === 'win32' ? 'junction' : 'dir',
-			);
-		} catch {
-			return;
-		}
+		await symlink(
+			outside,
+			link,
+			process.platform === 'win32' ? 'junction' : 'dir',
+		);
 
 		await expect(
 			resolvePathInProject(path.join(link, 'secret.env'), projectPaths(config, '.')),

@@ -1,0 +1,85 @@
+import {mkdir, readFile, writeFile} from 'node:fs/promises';
+import path from 'node:path';
+import {afterEach, expect, it, vi} from 'vitest';
+import {pushWorkflow} from '../src/core/workflows.js';
+import {readText, linkDirectory, createSandbox, FakeUi, initRepository} from './helpers.js';
+import {registerProjects} from './workflow-fixture.js';
+
+const measured = vi.hoisted(() => ({enabled: false, inspections: 0}));
+vi.mock('node:fs/promises', async importOriginal => {
+	const actual = await importOriginal<typeof import('node:fs/promises')>();
+	return {...actual, lstat: (...args: Parameters<typeof actual.lstat>) => {
+		if (measured.enabled) measured.inspections++;
+		return actual.lstat(...args);
+	}};
+});
+afterEach(() => {measured.enabled = false;});
+
+it('bulk push does not rescan known payload as prospective additions', async () => {
+	const sandbox = await createSandbox();
+	try {
+		await initRepository(sandbox.worktree);
+		await mkdir(sandbox.library);
+		for (let index = 0; index < 128; index++) {
+			const name = `payload-${index.toString().padStart(3, '0')}`;
+			await writeFile(path.join(sandbox.worktree, name), 'unchanged');
+			await writeFile(path.join(sandbox.library, name), 'unchanged');
+		}
+		await registerProjects(sandbox, ['.']);
+		const counts: number[] = [];
+		for (const includeAll of [false, true]) {
+			const ui = new FakeUi({confirm: [true]});
+			measured.enabled = true;
+			measured.inspections = 0;
+			const result = await pushWorkflow(ui, includeAll, sandbox.options(sandbox.worktree));
+			counts.push(measured.inspections);
+			measured.enabled = false;
+			expect(result).toEqual({copied: [], removed: [], skipped: []});
+			expect(ui.messagesOf('prompt:confirm')).toHaveLength(1);
+		}
+		// All candidates are already represented. Bulk discovery may add a little
+		// fixed work, but should not repeat a second per-file eligibility pass.
+		expect(counts[1]!).toBeLessThanOrEqual(counts[0]! * 1.1);
+	} finally {measured.enabled = false; await sandbox.cleanup();}
+});
+
+it.each(['changed file', 'empty directory', 'junction', 'nested project'])(
+	'bulk discovery still validates known payload with a worktree %s alongside new files', async kind => {
+		await using sandbox = await createSandbox();
+		await initRepository(sandbox.worktree);
+		await mkdir(sandbox.library);
+		await writeFile(path.join(sandbox.library, 'known'), 'library original');
+		await writeFile(path.join(sandbox.worktree, 'new'), 'new payload');
+		const source = path.join(sandbox.worktree, 'known');
+		if (kind === 'changed file') await writeFile(source, 'worktree update');
+		else if (kind === 'empty directory') await mkdir(source);
+		else if (kind === 'nested project') await initRepository(source);
+		else {
+			const external = path.join(sandbox.root, 'external');
+			await mkdir(external);
+			await writeFile(path.join(external, 'sentinel'), 'external data');
+			await linkDirectory(external, source);
+		}
+		await registerProjects(sandbox, ['.']);
+		const ui = new FakeUi({confirm: [true, true, true]});
+		const operation = pushWorkflow(ui, true, sandbox.options(sandbox.worktree));
+		if (kind === 'junction' && process.platform === 'win32') {
+			// Git lists children of Windows junctions as prospective additions.
+			// Their linked ancestor must still reject the whole copy plan.
+			await expect(operation).rejects.toThrow(/junctions are not followed/u);
+			expect(await readText(sandbox.library, 'known')).toBe('library original');
+			expect(await readText(sandbox.root, 'external', 'sentinel')).toBe('external data');
+			await expect(readFile(path.join(sandbox.library, 'new'))).rejects.toMatchObject({code: 'ENOENT'});
+			expect(ui.messagesOf('success')).toEqual([]);
+			return;
+		}
+		const result = await operation;
+		expect(result.copied).toEqual(kind === 'changed file' ? ['known', 'new'] : ['new']);
+		expect(await readText(sandbox.library, 'known')).toBe(kind === 'changed file' ? 'worktree update' : 'library original');
+		expect(await readText(sandbox.library, 'new')).toBe('new payload');
+		expect(ui.messages.some(message => message.message === 'New untracked files to add:\nnew')).toBe(true);
+		expect(ui.messagesOf('prompt:confirm')).toHaveLength(kind === 'changed file' ? 3 : 2);
+		if (kind !== 'changed file') expect(result.skipped.some(value => value.startsWith('known'))).toBe(true);
+		if (kind === 'junction') expect(await readText(sandbox.root, 'external', 'sentinel')).toBe('external data');
+	},
+);

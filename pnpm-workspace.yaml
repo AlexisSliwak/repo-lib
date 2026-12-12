@@ -1,0 +1,3 @@
+# GHSA-2v37-7h3g-55p8: keep the PostCSS/Vite development dependency patched.
+overrides:
+  'nanoid@>=3.0.0 <3.3.18': '3.3.18'

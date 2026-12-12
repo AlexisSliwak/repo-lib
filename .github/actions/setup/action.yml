@@ -1,0 +1,21 @@
+name: Set up Repo Lib
+description: Install the selected Node.js version and the locked project dependencies
+inputs:
+  node-version:
+    description: Node.js version
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      with:
+        node-version: ${{ inputs.node-version }}
+        package-manager-cache: false
+
+    # Read the pnpm version from package.json.
+    - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      with:
+        cache: true
+
+    - run: pnpm install --frozen-lockfile
+      shell: bash

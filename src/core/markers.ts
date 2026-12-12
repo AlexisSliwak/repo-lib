@@ -1,19 +1,20 @@
-import {readFile, writeFile} from 'node:fs/promises';
+import {isUtf8} from 'node:buffer';
+import {mkdir, readFile, writeFile} from 'node:fs/promises';
 import path from 'node:path';
+import {assertSafePath, getPathType} from './filesystem.js';
+import {replaceFileAtomic} from './atomic-file.js';
 import {RepoLibError} from './errors.js';
-import {REMOTE_REPO_FILE} from './projects.js';
+import {REMOTE_REPO_FILE} from './path-policy.js';
+import {validateRemoteUrl} from './remote-url.js';
 
-export function validateRemoteUrl(url: string): string {
-	const value = url.trim();
-	if (
-		value === '' ||
-		value.startsWith('-') ||
-		value.includes('\0') ||
-		/[\r\n]/u.test(value)
-	) {
-		throw new RepoLibError('A remote URL must be one non-empty line.');
+export {validateRemoteUrl} from './remote-url.js';
+
+async function assertMarkerFile(root: string, marker: string): Promise<void> {
+	await assertSafePath(root, marker);
+	const type = await getPathType(marker);
+	if (type !== 'missing' && type !== 'file') {
+		throw new RepoLibError(`Remote marker must be a regular file: "${marker}".`);
 	}
-	return value;
 }
 
 export async function readRemoteMarker(
@@ -21,7 +22,12 @@ export async function readRemoteMarker(
 ): Promise<string | undefined> {
 	const marker = path.join(libraryProjectRoot, REMOTE_REPO_FILE);
 	try {
-		const raw = await readFile(marker, 'utf8');
+		await assertMarkerFile(libraryProjectRoot, marker);
+		const bytes = await readFile(marker);
+		if (!isUtf8(bytes)) {
+			throw new RepoLibError('Remote markers must contain valid UTF-8.');
+		}
+		const raw = bytes.toString('utf8');
 		const withoutFinalNewline = raw.endsWith('\r\n')
 			? raw.slice(0, -2)
 			: raw.endsWith('\n')
@@ -44,13 +50,18 @@ export async function readRemoteMarker(
 export async function writeRemoteMarker(
 	libraryProjectRoot: string,
 	url: string,
+	options: {exclusive?: boolean; beforeReplace?: () => Promise<void>} = {},
 ): Promise<void> {
-	await import('node:fs/promises').then(({mkdir}) =>
-		mkdir(libraryProjectRoot, {recursive: true}),
-	);
-	await writeFile(
-		path.join(libraryProjectRoot, REMOTE_REPO_FILE),
-		`${validateRemoteUrl(url)}\n`,
-		'utf8',
-	);
+	const value = validateRemoteUrl(url);
+	const marker = path.join(libraryProjectRoot, REMOTE_REPO_FILE);
+	await assertMarkerFile(libraryProjectRoot, marker);
+	await mkdir(libraryProjectRoot, {recursive: true, mode: 0o700});
+	if (options.exclusive) {
+		await writeFile(marker, `${value}\n`, {encoding: 'utf8', mode: 0o600, flag: 'wx'});
+		return;
+	}
+	await replaceFileAtomic(marker, async temporary => {
+		await writeFile(temporary, `${value}\n`, {encoding: 'utf8', mode: 0o600, flag: 'wx'});
+		await options.beforeReplace?.();
+	});
 }

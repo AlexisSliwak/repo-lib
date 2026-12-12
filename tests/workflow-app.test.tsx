@@ -1,4 +1,3 @@
-import React from 'react';
 import {cleanup, render} from 'ink-testing-library';
 import {afterEach, describe, expect, it} from 'vitest';
 import {WorkflowApp} from '../src/ui/workflow-app.js';
@@ -27,6 +26,25 @@ async function waitForInputFrame(
 }
 
 describe('WorkflowApp', () => {
+	it('preserves ordered message bursts across asynchronous work and terminal failure', async () => {
+		const instance = render(<WorkflowApp interactive={false} workflow={async ui => {
+			for (let index = 0; index < 120; index++) ui.info(`payload-${index.toString().padStart(3, '0')}`);
+			await new Promise<void>(resolve => setImmediate(resolve));
+			ui.warn('after payload');
+			ui.success('final message');
+			throw new Error('terminal failure');
+		}} />);
+		const frame = await waitForFrame(instance.frames, /terminal failure/u);
+		const expected = [...Array.from({length: 120}, (_, index) => `payload-${index.toString().padStart(3, '0')}`), 'after payload', 'final message', 'terminal failure'];
+		let position = -1;
+		for (const message of expected) {
+			const next = frame.indexOf(message);
+			expect(next).toBeGreaterThan(position);
+			expect(frame.indexOf(message, next + message.length)).toBe(-1);
+			position = next;
+		}
+	});
+
 	it('renders select, text, confirmation, busy, and success states', async () => {
 		const instance = render(
 			<WorkflowApp
@@ -86,4 +104,45 @@ describe('WorkflowApp', () => {
 		);
 		expect(await waitForFrame(instance.frames, /broken/u)).toContain('×');
 	});
+
+	it('resets input state between consecutive text prompts', async () => {
+		const instance = render(<WorkflowApp interactive workflow={async ui => {
+			const first = await ui.text('First directory', 'first');
+			const second = await ui.text('Second directory', 'second');
+			ui.success(first + ':' + second);
+		}} />);
+		await waitForInputFrame(instance.frames, /First directory/u);
+		instance.stdin.write('\r');
+		await waitForInputFrame(instance.frames, /Second directory/u);
+		instance.stdin.write('\r');
+		expect(await waitForFrame(instance.frames, /first:second/u)).toContain('first:second');
+	});
+
+	it('cancels a busy operation and does not report success', async () => {
+		let finish!: () => void;
+		const instance = render(<WorkflowApp interactive workflow={async ui => {
+			await ui.busy('Waiting for operation', () => new Promise<void>(resolve => {finish = resolve;}));
+			ui.success('Should not succeed');
+		}} />);
+		await waitForInputFrame(instance.frames, /Waiting for operation/u);
+		instance.stdin.write('\u0003');
+		await new Promise<void>(resolve => setImmediate(resolve));
+		finish();
+		const frame = await waitForFrame(instance.frames, /Cancelled/u);
+		expect(frame).not.toContain('Should not succeed');
+	});
+
+	it('reports cancellation even when a workflow finishes its last operation normally', async () => {
+		let finish!: () => void;
+		const instance = render(<WorkflowApp interactive workflow={async ui => {
+			ui.info('Waiting outside busy');
+			await new Promise<void>(resolve => {finish = resolve;});
+		}} />);
+		await waitForInputFrame(instance.frames, /Waiting outside busy/u);
+		instance.stdin.write('\u0003');
+		await new Promise<void>(resolve => setImmediate(resolve));
+		finish();
+		expect(await waitForFrame(instance.frames, /Cancelled/u)).toContain('completed changes remain');
+	});
+
 });

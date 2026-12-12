@@ -1,0 +1,73 @@
+import {copyFile, mkdir, readFile, writeFile} from 'node:fs/promises';
+import path from 'node:path';
+import {fileURLToPath, pathToFileURL} from 'node:url';
+
+export const root = fileURLToPath(new URL('../', import.meta.url));
+export const output = path.join(root, 'desktop-out');
+const compiled = path.join(output, 'compiled');
+
+// The desktop distribution is assembled from named runtime files only.
+export async function stageDesktop(target) {
+	const sourceFiles = [
+		'desktop/index.html',
+		'desktop/styles.css',
+		'desktop/assets/icon.png',
+		'desktop/assets/dm-sans.woff2',
+		'desktop/assets/FONT-LICENSE.txt',
+		'LICENSE',
+	];
+	const compiledFiles = [
+		...[
+			'atomic-file',
+			'concurrency',
+			'config',
+			'errors',
+			'filesystem',
+			'git',
+			'markers',
+			'path-policy',
+			'projects',
+			'remote-url',
+			'workflows',
+		].map(name => `src/core/${name}.js`),
+		'src/ui/workflow-failure.js',
+		'desktop/main.js',
+		'desktop/preload.cjs',
+		'desktop/contracts.js',
+		'desktop/operations.js',
+		'desktop/diff.js',
+		'desktop/elements.js',
+		'desktop/review.js',
+		'desktop/renderer.js',
+	];
+	for (const [base, files] of [
+		[root, sourceFiles],
+		[compiled, compiledFiles],
+	]) {
+		for (const file of files) {
+			const destination = path.join(target, file);
+			await mkdir(path.dirname(destination), {recursive: true});
+			await copyFile(path.join(base, file), destination);
+		}
+	}
+	const {version, license} = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
+	await writeFile(
+		path.join(target, 'package.json'),
+		JSON.stringify(
+			{
+				name: 'repo-lib-desktop',
+				productName: 'Repo Lib',
+				version,
+				license,
+				private: true,
+				type: 'module',
+				main: 'desktop/main.js',
+			},
+			null,
+			2,
+		),
+	);
+}
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+	await stageDesktop(path.join(output, 'app'));
+}

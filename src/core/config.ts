@@ -1,18 +1,19 @@
-import {constants as fsConstants} from 'node:fs';
+import {constants as fsConstants, realpathSync} from 'node:fs';
 import {
 	access,
 	chmod,
 	mkdir,
 	readFile,
 	realpath,
-	rename,
-	rm,
 	stat,
 	writeFile,
 } from 'node:fs/promises';
 import {homedir, platform as currentPlatform} from 'node:os';
 import path from 'node:path';
-import {randomUUID} from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
+import {AtomicCleanupError, replaceFileAtomic} from './atomic-file.js';
+import {assertOutsideGitAdministration} from './filesystem.js';
+import {decodePathBytes, isPathInside, isReservedPayloadPath, isWellFormedUnicode, rootsOverlap, sortPayloadPaths} from './path-policy.js';
 
 export const CONFIG_SCHEMA_VERSION = 1 as const;
 export const CONFIG_PATH_ENV = 'REPO_LIB_CONFIG';
@@ -66,31 +67,19 @@ function comparable(value: string): string {
 	return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
-export function isPathInside(
-	parent: string,
-	candidate: string,
-	options: {allowEqual?: boolean} = {},
-): boolean {
-	const parentValue = comparable(path.resolve(parent));
-	const candidateValue = comparable(path.resolve(candidate));
-	const relative = path.relative(parentValue, candidateValue);
-
-	if (relative === '') {
-		return options.allowEqual ?? true;
+// Node decodes process.cwd() to text. When the replacement character occurs,
+// native bytes distinguish a genuine Unicode name from an unrepresentable cwd.
+function resolveConfigInput(input: string, cwd = '.'): string {
+	if (path.isAbsolute(input) || path.isAbsolute(cwd)) return path.resolve(cwd, input);
+	let current = process.cwd();
+	if (current.includes('\uFFFD')) {
+		try {
+			current = decodePathBytes(realpathSync.native('.', {encoding: 'buffer'}));
+		} catch (error) {
+			throw new ConfigError('Cannot resolve a relative path from the current directory. It must have a valid UTF-8 path.', 'CONFIG_PATH_INVALID', {cause: error});
+		}
 	}
-
-	return (
-		relative !== '..' &&
-		!relative.startsWith(`..${path.sep}`) &&
-		!path.isAbsolute(relative)
-	);
-}
-
-export function rootsOverlap(first: string, second: string): boolean {
-	return (
-		isPathInside(first, second, {allowEqual: true}) ||
-		isPathInside(second, first, {allowEqual: true})
-	);
+	return path.resolve(current, cwd, input);
 }
 
 /**
@@ -100,19 +89,22 @@ export function rootsOverlap(first: string, second: string): boolean {
  */
 export async function canonicalizePath(
 	input: string,
-	cwd = process.cwd(),
+	cwd = '.',
 ): Promise<string> {
 	if (typeof input !== 'string' || input.trim() === '') {
 		throw new ConfigError('A path must be a non-empty string.', 'CONFIG_PATH_INVALID');
 	}
+	if (!isWellFormedUnicode(input) || !isWellFormedUnicode(cwd)) {
+		throw new ConfigError('Paths must contain well-formed Unicode.', 'CONFIG_PATH_INVALID');
+	}
 
-	const absolute = path.resolve(cwd, input);
+	const absolute = resolveConfigInput(input, cwd);
 	const missingParts: string[] = [];
 	let cursor = absolute;
 
 	for (;;) {
 		try {
-			const resolvedAncestor = await realpath(cursor);
+			const resolvedAncestor = decodePathBytes(await realpath(cursor, {encoding: 'buffer'}));
 			return path.resolve(resolvedAncestor, ...missingParts.reverse());
 		} catch (error) {
 			const nodeError = error as NodeJS.ErrnoException;
@@ -142,6 +134,9 @@ export function normalizeProjectRelativePath(project: string): string {
 	if (typeof project !== 'string' || project.includes('\0')) {
 		throw new ConfigError('Project paths must be non-empty strings.');
 	}
+	if (!isWellFormedUnicode(project)) {
+		throw new ConfigError('Project paths must contain well-formed Unicode.');
+	}
 
 	const slashPath = project.replaceAll('\\', '/');
 	if (slashPath === '' || slashPath === '.') {
@@ -150,10 +145,13 @@ export function normalizeProjectRelativePath(project: string): string {
 
 	if (
 		slashPath.startsWith('/') ||
-		/^[a-zA-Z]:\//u.test(slashPath) ||
+		/^[a-zA-Z]:/u.test(slashPath) ||
 		slashPath.startsWith('//')
 	) {
 		throw new ConfigError(`Project path "${project}" must be relative.`);
+	}
+	if (process.platform === 'win32' && slashPath.includes(':')) {
+		throw new ConfigError(`Project path "${project}" cannot contain Windows alternate data streams.`);
 	}
 
 	const parts = slashPath.split('/').filter(part => part !== '' && part !== '.');
@@ -163,6 +161,9 @@ export function normalizeProjectRelativePath(project: string): string {
 
 	if (parts.some(part => part === '..')) {
 		throw new ConfigError(`Project path "${project}" cannot leave the configured root.`);
+	}
+	if (isReservedPayloadPath(parts.join('/'))) {
+		throw new ConfigError(`Project path "${project}" contains a reserved metadata segment.`);
 	}
 
 	return parts.join('/');
@@ -184,6 +185,9 @@ export function validateConfig(value: unknown): asserts value is RepoLibConfig {
 		if (typeof root !== 'string' || root.trim() === '' || !path.isAbsolute(root)) {
 			throw new ConfigError(`Configuration field "${key}" must be an absolute path.`);
 		}
+		if (!isWellFormedUnicode(root)) {
+			throw new ConfigError(`Configuration field "${key}" must contain well-formed Unicode.`);
+		}
 		if (path.normalize(root) !== root) {
 			throw new ConfigError(`Configuration field "${key}" must be normalized.`);
 		}
@@ -201,20 +205,18 @@ export function validateConfig(value: unknown): asserts value is RepoLibConfig {
 	}
 
 	const seen = new Set<string>();
-	let previous: string | undefined;
+	// Older schema-v1 writers used the host locale's collation. Ordering is not
+	// an identity constraint: accept those files after locale changes as well.
 	for (const project of value.projects) {
 		const normalized = normalizeProjectRelativePath(project);
 		if (project !== normalized) {
 			throw new ConfigError(`Project path "${String(project)}" must be normalized.`);
 		}
-		if (seen.has(normalized)) {
+		const identity = comparable(normalized);
+		if (seen.has(identity)) {
 			throw new ConfigError(`Duplicate project path "${normalized}".`);
 		}
-		if (previous !== undefined && previous.localeCompare(normalized) > 0) {
-			throw new ConfigError('Project paths must be stored in lexical order.');
-		}
-		seen.add(normalized);
-		previous = normalized;
+		seen.add(identity);
 	}
 }
 
@@ -233,9 +235,9 @@ export async function createConfig(
 		);
 	}
 
-	const projects = [
+	const projects = sortPayloadPaths([
 		...new Set((options.projects ?? []).map(normalizeProjectRelativePath)),
-	].sort((first, second) => first.localeCompare(second));
+	]);
 
 	const config: RepoLibConfig = {
 		schemaVersion: CONFIG_SCHEMA_VERSION,
@@ -257,7 +259,7 @@ export function getConfigPath(options: ConfigPathOptions = {}): string {
 				'CONFIG_PATH_INVALID',
 			);
 		}
-		return path.resolve(explicit);
+		return checkedConfigPath(resolveConfigInput(explicit));
 	}
 
 	const targetPlatform = options.platform ?? currentPlatform();
@@ -266,17 +268,24 @@ export function getConfigPath(options: ConfigPathOptions = {}): string {
 
 	if (targetPlatform === 'win32') {
 		configDirectory = env.APPDATA
-			? path.resolve(env.APPDATA)
+			? resolveConfigInput(env.APPDATA)
 			: path.join(home, 'AppData', 'Roaming');
 	} else if (targetPlatform === 'darwin') {
 		configDirectory = path.join(home, 'Library', 'Application Support');
 	} else {
 		configDirectory = env.XDG_CONFIG_HOME
-			? path.resolve(env.XDG_CONFIG_HOME)
+			? resolveConfigInput(env.XDG_CONFIG_HOME)
 			: path.join(home, '.config');
 	}
 
-	return path.join(configDirectory, 'repo-lib', 'config.json');
+	return checkedConfigPath(path.join(configDirectory, 'repo-lib', 'config.json'));
+}
+
+function checkedConfigPath(configPath: string): string {
+	if (!isWellFormedUnicode(configPath)) {
+		throw new ConfigError('Configuration paths must contain well-formed Unicode.', 'CONFIG_PATH_INVALID');
+	}
+	return configPath;
 }
 
 export async function configExists(options: ConfigPathOptions = {}): Promise<boolean> {
@@ -291,14 +300,51 @@ export async function configExists(options: ConfigPathOptions = {}): Promise<boo
 	}
 }
 
+/** Configuration must never become payload or overwrite managed source files. */
+export async function assertConfigOutsideRoots(
+	config: RepoLibConfig,
+	options: ConfigPathOptions = {},
+): Promise<void> {
+	const configPath = getConfigPath(options);
+	const canonical = await canonicalizePath(configPath);
+	// Reads follow the final symlink, while a staging rename replaces the entry
+	// in its parent. Those locations can be on opposite sides of a managed root.
+	const locations = [configPath];
+	if (canonical !== configPath) {
+		locations.push(canonical, path.join(await canonicalizePath(path.dirname(configPath)), path.basename(configPath)));
+	}
+	for (const root of [config.libraryRoot, config.worktreeRoot]) {
+		if (locations.some(location => isPathInside(root, location))) {
+			throw new ConfigError(
+				'Configuration must be stored outside the library and worktree roots. Move the config file and update REPO_LIB_CONFIG.',
+				'CONFIG_PATH_INVALID',
+			);
+		}
+	}
+}
+
+/** Reject devices and FIFOs before reads can block or replacement can remove them. */
+async function assertConfigFile(configPath: string, allowMissing = false): Promise<void> {
+	try {
+		if (!(await stat(configPath)).isFile()) {
+			throw new ConfigError(`Configuration at "${configPath}" must be a regular file.`);
+		}
+	} catch (error) {
+		if (allowMissing && (error as NodeJS.ErrnoException).code === 'ENOENT') return;
+		throw error;
+	}
+}
+
 export async function loadConfig(
 	options: ConfigPathOptions = {},
 ): Promise<RepoLibConfig> {
 	const configPath = getConfigPath(options);
 	let raw: string;
 	try {
-		raw = await readFile(configPath, 'utf8');
+		await assertConfigFile(configPath);
+		raw = decodePathBytes(await readFile(configPath));
 	} catch (error) {
+		if (error instanceof ConfigError) throw error;
 		if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
 			throw new ConfigError(
 				`No repo-lib configuration exists at "${configPath}". Run "repo-lib init" first.`,
@@ -307,7 +353,7 @@ export async function loadConfig(
 			);
 		}
 		throw new ConfigError(
-			`Cannot read configuration at "${configPath}".`,
+			`Cannot read configuration at "${configPath}". It must be a readable UTF-8 JSON file.`,
 			'CONFIG_INVALID',
 			{cause: error},
 		);
@@ -325,7 +371,14 @@ export async function loadConfig(
 	}
 
 	validateConfig(parsed);
-	const canonical = await createConfig(parsed);
+	// Projects are already validated and their stored order is preserved below.
+	// Only roots need canonicalization; rebuilding the registry would sort and
+	// validate every project again, then discard all of that work.
+	const canonical = await createConfig({
+		libraryRoot: parsed.libraryRoot,
+		worktreeRoot: parsed.worktreeRoot,
+	});
+	await assertConfigOutsideRoots(canonical, options);
 
 	if (
 		canonical.libraryRoot !== parsed.libraryRoot ||
@@ -342,32 +395,45 @@ export async function loadConfig(
 export async function saveConfig(
 	config: RepoLibConfig | CreateConfigOptions,
 	options: ConfigPathOptions = {},
+	previousConfig?: RepoLibConfig,
 ): Promise<RepoLibConfig> {
 	const normalized = await createConfig(config);
+	await assertConfigOutsideRoots(normalized, options);
 	const configPath = getConfigPath(options);
 	const directory = path.dirname(configPath);
-	const temporaryPath = path.join(
-		directory,
-		`.${path.basename(configPath)}.${process.pid}.${randomUUID()}.tmp`,
-	);
+	// Registration is a read-modify-write operation; never replace newer settings
+	// with the configuration loaded before an interactive prompt.
+	const assertUnchanged = async (): Promise<void> => {
+		if (previousConfig === undefined) return;
+		try {
+			if (isDeepStrictEqual(await loadConfig(options), previousConfig)) return;
+		} catch (error) {
+			throw new ConfigError('Configuration changed or became unreadable during registration. Its current contents were preserved; retry after other writers have stopped.', 'CONFIG_INVALID', {cause: error});
+		}
+		throw new ConfigError('Configuration changed during registration. Its current contents were preserved; retry after other writers have stopped.');
+	};
 
 	try {
+		await assertUnchanged();
+		await assertConfigFile(configPath, true);
 		await mkdir(directory, {recursive: true, mode: 0o700});
-		await writeFile(temporaryPath, `${JSON.stringify(normalized, null, 2)}\n`, {
-			encoding: 'utf8',
-			mode: 0o600,
-			flag: 'wx',
+		await replaceFileAtomic(configPath, async temporaryPath => {
+			await writeFile(temporaryPath, `${JSON.stringify(normalized, null, 2)}\n`, {
+				encoding: 'utf8',
+				mode: 0o600,
+				flag: 'wx',
+			});
+			await assertUnchanged();
 		});
-		await rename(temporaryPath, configPath);
 		try {
 			await chmod(configPath, 0o600);
 		} catch {
 			// Windows and some mounted filesystems do not support POSIX permissions.
 		}
 	} catch (error) {
-		await rm(temporaryPath, {force: true}).catch(() => undefined);
+		if (error instanceof ConfigError) throw error;
 		throw new ConfigError(
-			`Cannot save configuration at "${configPath}".`,
+			`Cannot save configuration at "${configPath}".${error instanceof AtomicCleanupError ? ` ${error.message}` : ''}`,
 			'CONFIG_INVALID',
 			{cause: error},
 		);
@@ -382,6 +448,7 @@ export async function assertConfiguredRootsExist(config: RepoLibConfig): Promise
 		['library', config.libraryRoot],
 		['worktree', config.worktreeRoot],
 	] as const) {
+		await assertOutsideGitAdministration(root);
 		try {
 			const rootStat = await stat(root);
 			if (!rootStat.isDirectory()) {

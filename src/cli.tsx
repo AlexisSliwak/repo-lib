@@ -1,18 +1,8 @@
 #!/usr/bin/env node
 import {readFile} from 'node:fs/promises';
-import {render} from 'ink';
-import React from 'react';
 import {HELP_TEXT, parseCliArguments} from './core/cli-args.js';
 import {errorMessage} from './core/errors.js';
-import {
-	addWorkflow,
-	initWorkflow,
-	listWorkflow,
-	pullWorkflow,
-	pushWorkflow,
-	type WorkflowUi,
-} from './core/workflows.js';
-import {WorkflowApp} from './ui/workflow-app.js';
+import type {WorkflowUi} from './core/workflows.js';
 
 async function version(): Promise<string> {
 	const packageJson = JSON.parse(
@@ -39,34 +29,32 @@ async function main(args: readonly string[]): Promise<number> {
 		return 0;
 	}
 
-	const workflow = async (ui: WorkflowUi): Promise<void> => {
+	const workflow = async (ui: WorkflowUi) => {
+		const {addWorkflow, initWorkflow, listWorkflow, pullWorkflow, pushWorkflow} =
+			await import('./core/workflows.js');
 		switch (command.name) {
-			case 'init': {
-				await initWorkflow(ui);
-				break;
-			}
-			case 'add': {
-				await addWorkflow(ui, command.paths);
-				break;
-			}
-			case 'push': {
-				await pushWorkflow(ui, command.all);
-				break;
-			}
-			case 'pull': {
-				await pullWorkflow(ui);
-				break;
-			}
-			case 'list': {
-				await listWorkflow(ui);
-				break;
-			}
+			case 'init': return initWorkflow(ui);
+			case 'add': return addWorkflow(ui, command.paths);
+			case 'push': return pushWorkflow(ui, command.all);
+			case 'pull': return pullWorkflow(ui);
+			case 'list': return listWorkflow(ui);
 		}
 	};
 
+	const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+	if (command.name === 'list' || !interactive) {
+		const {runLineWorkflow} = await import('./ui/line-workflow.js');
+		return runLineWorkflow(workflow, interactive);
+	}
+
+	const [{render}, {createElement}, {WorkflowApp}] = await Promise.all([
+		import('ink'),
+		import('react'),
+		import('./ui/workflow-app.js'),
+	]);
 	const instance = render(
-		<WorkflowApp workflow={workflow} interactive={Boolean(process.stdin.isTTY)} />,
-		{exitOnCtrlC: false},
+		createElement(WorkflowApp, {workflow, interactive}),
+		{exitOnCtrlC: false, interactive},
 	);
 	const result = await instance.waitUntilExit();
 	return typeof result === 'number' ? result : 0;

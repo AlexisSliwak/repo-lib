@@ -32,7 +32,7 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 	if (parsed.values.version === true) {
 		return {name: 'version'};
 	}
-	if (parsed.values.help === true || parsed.positionals.length === 0) {
+	if (parsed.values.help === true) {
 		return {name: 'help'};
 	}
 
@@ -40,6 +40,8 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 	if (name !== 'push' && parsed.values.all === true) {
 		throw new UsageError('--all is supported only by "repo-lib push".');
 	}
+
+	if (name === undefined) return {name: 'help'};
 
 	switch (name) {
 		case 'init':

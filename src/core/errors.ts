@@ -25,3 +25,8 @@ export class CancelledError extends RepoLibError {
 export function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
+
+/** Only repo-lib errors define public CLI statuses; subprocess codes are internal. */
+export function exitCodeForError(error: unknown): 1 | 2 | 130 {
+	return error instanceof RepoLibError ? error.exitCode : 1;
+}

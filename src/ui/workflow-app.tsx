@@ -1,10 +1,10 @@
 import {ConfirmInput, Select, Spinner, TextInput} from '@inkjs/ui';
 import {Box, Text, useApp, useInput} from 'ink';
 import React, {useEffect, useMemo, useRef, useState} from 'react';
-import {CancelledError, errorMessage} from '../core/errors.js';
-import type {SelectOption, WorkflowUi} from '../core/workflows.js';
-
-type MessageKind = 'info' | 'warning' | 'success' | 'error';
+import {workflowFailure} from './workflow-failure.js';
+import {CancelledError} from '../core/errors.js';
+import type {WorkflowUi} from '../core/workflows.js';
+import {messageStyle, type MessageKind} from './message-style.js';
 
 interface Message {
 	id: number;
@@ -12,51 +12,15 @@ interface Message {
 	text: string;
 }
 
-type Prompt =
-	| {
-			id: number;
-			type: 'text';
-			message: string;
-			defaultValue?: string;
-			resolve(value: string): void;
-			reject(error: Error): void;
-	  }
-	| {
-			id: number;
-			type: 'select';
-			message: string;
-			options: readonly SelectOption[];
-			resolve(value: string): void;
-			reject(error: Error): void;
-	  }
-	| {
-			id: number;
-			type: 'confirm';
-			message: string;
-			resolve(value: boolean): void;
-			reject(error: Error): void;
-	  };
+interface Prompt {
+	id: number;
+	message: string;
+	input: React.JSX.Element;
+}
 
 export interface WorkflowAppProps {
 	workflow(ui: WorkflowUi): Promise<unknown>;
 	interactive?: boolean;
-}
-
-function marker(kind: MessageKind): {icon: string; color: string} {
-	switch (kind) {
-		case 'success': {
-			return {icon: '✓', color: 'green'};
-		}
-		case 'warning': {
-			return {icon: '!', color: 'yellow'};
-		}
-		case 'error': {
-			return {icon: '×', color: 'red'};
-		}
-		default: {
-			return {icon: '•', color: 'cyan'};
-		}
-	}
 }
 
 export function WorkflowApp({
@@ -69,66 +33,58 @@ export function WorkflowApp({
 	const [busyLabel, setBusyLabel] = useState<string>();
 	const [finishedCode, setFinishedCode] = useState<number>();
 	const sequence = useRef(0);
+	const pendingMessages = useRef<Message[]>([]);
 	const started = useRef(false);
+	const cancellation = useRef(new AbortController());
 
 	const append = (kind: MessageKind, text: string): void => {
-		setMessages(previous => [
-			...previous,
-			{id: sequence.current++, kind, text},
-		]);
+		const pending = pendingMessages.current;
+		pending.push({id: sequence.current++, kind, text});
+		if (pending.length !== 1) return;
+		// Previews can emit a synchronous burst. Merge it once instead of copying the
+		// growing message history for every file, while retaining every message.
+		queueMicrotask(() => {
+			pendingMessages.current = [];
+			setMessages(previous => [...previous, ...pending]);
+		});
 	};
 
-	const ask = <T,>(
-		create: (
-			resolve: (value: T) => void,
-			reject: (error: Error) => void,
-		) => Prompt,
-	): Promise<T> => {
-		if (!interactive) {
-			return Promise.reject(
-				new Error('This command requires an interactive terminal for input.'),
-			);
-		}
+	const ask = async <T,>(message: string, input: (answer: (value: T) => void) => React.JSX.Element): Promise<T> => {
+		const {signal} = cancellation.current;
+		signal.throwIfAborted();
+		if (!interactive) throw new Error('This command requires an interactive terminal for input.');
 		return new Promise<T>((resolve, reject) => {
-			setPrompt(create(resolve, reject));
+			// Cancellation owns the pending promise even before its prompt renders.
+			const onAbort = (): void => reject(signal.reason);
+			signal.addEventListener('abort', onAbort, {once: true});
+			const answer = (value: T): void => {
+				signal.removeEventListener('abort', onAbort);
+				setPrompt(undefined);
+				resolve(value);
+			};
+			setPrompt({id: sequence.current++, message, input: input(answer)});
 		});
 	};
 
 	const ui = useMemo<WorkflowUi>(
 		() => ({
-			text: async (message, defaultValue) =>
-				ask<string>((resolve, reject) => ({
-					id: sequence.current++,
-					type: 'text',
-					message,
-					...(defaultValue === undefined ? {} : {defaultValue}),
-					resolve,
-					reject,
-				})),
-			select: async (message, options) =>
-				ask<string>((resolve, reject) => ({
-					id: sequence.current++,
-					type: 'select',
-					message,
-					options,
-					resolve,
-					reject,
-				})),
-			confirm: async message =>
-				ask<boolean>((resolve, reject) => ({
-					id: sequence.current++,
-					type: 'confirm',
-					message,
-					resolve,
-					reject,
-				})),
+			signal: cancellation.current.signal,
+			text: (message, defaultValue) => ask<string>(message, answer =>
+				<TextInput {...(defaultValue === undefined ? {} : {defaultValue})} onSubmit={answer} />),
+			select: (message, options) => ask<string>(message, answer =>
+				<Select options={[...options]} visibleOptionCount={Math.min(7, options.length)} onChange={answer} />),
+			confirm: message => ask<boolean>(message, answer =>
+				<ConfirmInput defaultChoice="cancel" onConfirm={() => answer(true)} onCancel={() => answer(false)} />),
 			info: message => append('info', message),
 			warn: message => append('warning', message),
 			success: message => append('success', message),
 			busy: async <T,>(message: string, operation: () => Promise<T>) => {
+				cancellation.current.signal.throwIfAborted();
 				setBusyLabel(message);
 				try {
-					return await operation();
+					const result = await operation();
+					cancellation.current.signal.throwIfAborted();
+					return result;
 				} finally {
 					setBusyLabel(undefined);
 				}
@@ -142,26 +98,21 @@ export function WorkflowApp({
 			return;
 		}
 		started.current = true;
-		void workflow(ui).then(
-			() => {
-				setPrompt(undefined);
-				setBusyLabel(undefined);
-				setFinishedCode(0);
-			},
-			(error: unknown) => {
-				setPrompt(undefined);
-				setBusyLabel(undefined);
-				const code =
-					typeof error === 'object' &&
-					error !== null &&
-					'exitCode' in error &&
-					typeof error.exitCode === 'number'
-						? error.exitCode
-						: 1;
-				append(code === 130 ? 'warning' : 'error', errorMessage(error));
-				setFinishedCode(code);
-			},
-		);
+		async function run(): Promise<void> {
+			let code = 0;
+			try {
+				await workflow(ui);
+				cancellation.current.signal.throwIfAborted();
+			} catch (error) {
+				const failure = workflowFailure(error, cancellation.current.signal);
+				code = failure.code;
+				append(code === 130 ? 'warning' : 'error', failure.message);
+			}
+			setPrompt(undefined);
+			setBusyLabel(undefined);
+			setFinishedCode(code);
+		}
+		void run();
 	}, [ui, workflow]);
 
 	useEffect(() => {
@@ -177,21 +128,13 @@ export function WorkflowApp({
 	useInput(
 		(input, key) => {
 			if (key.ctrl && input === 'c') {
-				prompt?.reject(new CancelledError());
+				const error = new CancelledError('Cancelled; any completed changes remain.');
+				cancellation.current.abort(error);
 				setPrompt(undefined);
 			}
 		},
 		{isActive: interactive && finishedCode === undefined},
 	);
-
-	const answer = <T,>(value: T): void => {
-		const current = prompt;
-		if (current === undefined) {
-			return;
-		}
-		setPrompt(undefined);
-		(current.resolve as (answer: T) => void)(value);
-	};
 
 	return (
 		<Box flexDirection="column">
@@ -199,7 +142,7 @@ export function WorkflowApp({
 				repo-lib
 			</Text>
 			{messages.map(message => {
-				const style = marker(message.kind);
+				const style = messageStyle[message.kind];
 				return (
 					<Text key={message.id} color={style.color}>
 						{style.icon} {message.text}
@@ -208,30 +151,9 @@ export function WorkflowApp({
 			})}
 			{busyLabel === undefined ? null : <Spinner label={busyLabel} />}
 			{prompt === undefined ? null : (
-				<Box flexDirection="column" marginTop={1}>
+				<Box key={prompt.id} flexDirection="column" marginTop={1}>
 					<Text bold>{prompt.message}</Text>
-					{prompt.type === 'text' ? (
-						<TextInput
-							{...(prompt.defaultValue === undefined
-								? {}
-								: {defaultValue: prompt.defaultValue})}
-							onSubmit={value => answer(value)}
-						/>
-					) : null}
-					{prompt.type === 'select' ? (
-						<Select
-							options={[...prompt.options]}
-							visibleOptionCount={Math.min(7, prompt.options.length)}
-							onChange={value => answer(value)}
-						/>
-					) : null}
-					{prompt.type === 'confirm' ? (
-						<ConfirmInput
-							defaultChoice="cancel"
-							onConfirm={() => answer(true)}
-							onCancel={() => answer(false)}
-						/>
-					) : null}
+					{prompt.input}
 				</Box>
 			)}
 		</Box>

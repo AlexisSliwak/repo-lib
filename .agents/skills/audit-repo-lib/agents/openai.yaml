@@ -1,0 +1,4 @@
+interface:
+  display_name: "Audit repo-lib"
+  short_description: "Audit file safety and Git sync in repo-lib"
+  default_prompt: "Use $audit-repo-lib to audit this project and produce verified findings with prioritized fix groups."

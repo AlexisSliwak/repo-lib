@@ -1,12 +1,22 @@
 node_modules/
 dist/
 coverage/
+/desktop-out/
+/delivery/
 *.tsbuildinfo
 *.tgz
 
+# Local audits and private project data
+/.project-audit/
 .env
 .env.*
 !.env.example
+*.pem
+*.p12
+*.pfx
+*.key
+remote-repo.txt
+*.private
 
 .DS_Store
 Thumbs.db

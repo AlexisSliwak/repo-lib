@@ -1,15 +1,44 @@
 import {spawn} from 'node:child_process';
 import {readdir, realpath} from 'node:fs/promises';
 import path from 'node:path';
+import {assertValidPathBytes, createNestedProjectMatcher, decodePathBytes, fromPortablePath, isGitMetadataName, isReservedPayloadPath, payloadPathIdentity, sortPayloadPaths} from './path-policy.js';
+import {assertSafePath, crossesNestedGitWorktree, isGitAdministrativeDirectory} from './filesystem.js';
+import {validateRemoteUrl} from './remote-url.js';
+import {drainAll, mapConcurrent} from './concurrency.js';
 
 const DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
-const confirmedWorktreeRoots = new Set<string>();
 
-function rootCacheKey(directory: string): string {
-	const normalized = path.normalize(directory);
-	return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+// Repository-local variables reported by `git rev-parse --local-env-vars`.
+// A caller (including a Git hook) must not redirect our cwd-based repository,
+// index, or object lookup. Keep transport/authentication and global config env.
+const LOCAL_GIT_ENVIRONMENT = new Set([
+	'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG', 'GIT_CONFIG_PARAMETERS',
+	'GIT_CONFIG_COUNT', 'GIT_OBJECT_DIRECTORY', 'GIT_DIR', 'GIT_WORK_TREE',
+	'GIT_IMPLICIT_WORK_TREE', 'GIT_GRAFT_FILE', 'GIT_INDEX_FILE',
+	'GIT_NO_REPLACE_OBJECTS', 'GIT_REPLACE_REF_BASE', 'GIT_PREFIX',
+	'GIT_SHALLOW_FILE', 'GIT_COMMON_DIR',
+]);
+
+/** A directory can discover its repository. A selected worktree must keep its own index. */
+interface SelectedWorktree {
+	readonly gitRoot: string;
 }
+type GitLocation = string | SelectedWorktree;
 
+function gitEnvironment(location: GitLocation): NodeJS.ProcessEnv {
+	const env = {...process.env};
+	for (const key of Object.keys(env)) {
+		const normalized = process.platform === 'win32' ? key.toUpperCase() : key;
+		if (LOCAL_GIT_ENVIRONMENT.has(normalized)) delete env[key];
+	}
+	if (typeof location !== 'string') {
+		// Git resolves .git files for linked worktrees and separate Git directories.
+		// A missing marker must fail this command instead of discovering a parent.
+		env.GIT_DIR = path.resolve(location.gitRoot, '.git');
+		env.GIT_WORK_TREE = path.resolve(location.gitRoot);
+	}
+	return {...env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C'};
+}
 export interface GitCommandResult {
 	readonly stdout: Buffer;
 	readonly stderr: Buffer;
@@ -19,7 +48,8 @@ export interface GitCommandResult {
 export interface RunGitOptions {
 	readonly allowExitCodes?: readonly number[];
 	readonly maxOutputBytes?: number;
-	readonly signal?: AbortSignal;
+	readonly input?: Buffer;
+	readonly signal?: AbortSignal | undefined;
 }
 
 export interface GitRemote {
@@ -33,6 +63,7 @@ export interface PullPreflight {
 	readonly upstream: string;
 	readonly remoteName: string;
 	readonly remoteUrl: string;
+	readonly mergeRef: string;
 }
 
 export interface PullResult extends PullPreflight {
@@ -97,28 +128,26 @@ export class PullPreflightError extends Error {
  * callers can safely consume NUL-delimited plumbing output.
  */
 export async function runGit(
-	cwd: string,
+	location: GitLocation,
 	args: readonly string[],
 	options: RunGitOptions = {},
 ): Promise<GitCommandResult> {
+	const cwd = typeof location === 'string' ? location : location.gitRoot;
 	const allowedExitCodes = new Set(options.allowExitCodes ?? [0]);
 	const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
 
 	if (!Number.isSafeInteger(maxOutputBytes) || maxOutputBytes <= 0) {
 		throw new RangeError('maxOutputBytes must be a positive safe integer');
 	}
+	options.signal?.throwIfAborted();
 
 	return new Promise<GitCommandResult>((resolve, reject) => {
 		const child = spawn('git', [...args], {
 			cwd,
-			env: {
-				...process.env,
-				GIT_TERMINAL_PROMPT: '0',
-				LC_ALL: 'C',
-			},
+			env: gitEnvironment(location),
 			shell: false,
 			signal: options.signal,
-			stdio: ['ignore', 'pipe', 'pipe'],
+			stdio: [options.input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
 			windowsHide: true,
 		});
 
@@ -126,6 +155,11 @@ export async function runGit(
 		const stderrChunks: Buffer[] = [];
 		let outputBytes = 0;
 		let outputLimitError: Error | undefined;
+		let processError: Error | undefined;
+		if (options.input) {
+			child.stdin!.on('error', (error: Error) => {processError ??= error;});
+			child.stdin!.end(options.input);
+		}
 
 		const collect = (target: Buffer[]) => (chunk: Buffer) => {
 			outputBytes += chunk.length;
@@ -142,12 +176,18 @@ export async function runGit(
 			}
 		};
 
-		child.stdout.on('data', collect(stdoutChunks));
-		child.stderr.on('data', collect(stderrChunks));
-		child.once('error', reject);
+		child.stdout!.on('data', collect(stdoutChunks));
+		child.stderr!.on('data', collect(stderrChunks));
+		// Abort emits error before the process and its stdio have closed. Do not
+		// let callers start cleanup or replacement work while Git is still alive.
+		child.once('error', error => {processError = error;});
 		child.once('close', (code, signal) => {
 			if (outputLimitError !== undefined) {
 				reject(outputLimitError);
+				return;
+			}
+			if (processError !== undefined) {
+				reject(processError);
 				return;
 			}
 
@@ -168,19 +208,17 @@ export async function runGit(
 }
 
 async function canonicalDirectory(directory: string): Promise<string> {
-	return realpath(path.resolve(directory));
+	return decodePathBytes(await realpath(directory, {encoding: 'buffer'}));
 }
 
-function text(result: GitCommandResult): string {
-	return result.stdout.toString('utf8').trim();
+/** Remove Git's record terminator without trimming characters from a path. */
+function pathOutput(result: GitCommandResult): string {
+	const terminator = process.platform === 'win32' ? /\r?\n$/u : /\n$/u;
+	return decodePathBytes(result.stdout).replace(terminator, '');
 }
 
 function nulDelimited(buffer: Buffer): string[] {
-	const value = buffer.toString('utf8');
-	if (value.length === 0) {
-		return [];
-	}
-
+	const value = decodePathBytes(buffer);
 	const items = value.split('\0');
 	if (items.at(-1) === '') {
 		items.pop();
@@ -189,37 +227,32 @@ function nulDelimited(buffer: Buffer): string[] {
 	return items;
 }
 
-function compareGitPaths(left: string, right: string): number {
-	return Buffer.from(left).compare(Buffer.from(right));
-}
-
 /**
  * Resolve a path inside a worktree to the canonical top-level worktree path.
  */
-export async function findGitRoot(startPath: string): Promise<string> {
+export async function findGitRoot(startPath: string, signal?: AbortSignal): Promise<string> {
+	signal?.throwIfAborted();
 	const canonicalStart = await canonicalDirectory(startPath);
-	if (confirmedWorktreeRoots.has(rootCacheKey(canonicalStart))) {
-		return canonicalStart;
-	}
 	const result = await runGit(
 		canonicalStart,
 		['rev-parse', '--path-format=absolute', '--show-toplevel'],
-		{allowExitCodes: [0, 128]},
+		{allowExitCodes: [0, 128], signal},
 	);
 
-	if (result.exitCode !== 0 || text(result).length === 0) {
-		throw new GitRepositoryNotFoundError(canonicalStart);
-	}
+	const root = result.exitCode === 0 ? pathOutput(result) : '';
+	if (!root) throw new GitRepositoryNotFoundError(canonicalStart);
+	return canonicalDirectory(root);
+}
 
-	const root = await canonicalDirectory(text(result));
-	confirmedWorktreeRoots.add(rootCacheKey(root));
-	return root;
+async function resolveGitLocation(location: GitLocation, signal?: AbortSignal): Promise<SelectedWorktree> {
+	return typeof location === 'string' ? {gitRoot: await findGitRoot(location, signal)} : location;
 }
 
 /**
  * Return true only when `directory` is the root of a non-bare Git worktree.
  */
-export async function isGitWorkTree(directory: string): Promise<boolean> {
+export async function isGitWorkTree(directory: string, signal?: AbortSignal): Promise<boolean> {
+	signal?.throwIfAborted();
 	let canonical: string;
 	try {
 		canonical = await canonicalDirectory(directory);
@@ -230,22 +263,20 @@ export async function isGitWorkTree(directory: string): Promise<boolean> {
 	const result = await runGit(
 		canonical,
 		['rev-parse', '--is-inside-work-tree', '--show-toplevel'],
-		{allowExitCodes: [0, 128]},
+		{allowExitCodes: [0, 128], signal},
 	);
 	if (result.exitCode !== 0) {
 		return false;
 	}
 
-	const lines = text(result).split(/\r?\n/u);
-	if (lines[0] !== 'true' || lines[1] === undefined) {
+	const output = pathOutput(result);
+	const prefix = /^true\r?\n/u.exec(output);
+	if (prefix === null) {
 		return false;
 	}
 
 	const isRoot =
-		path.normalize(await canonicalDirectory(lines[1])) === path.normalize(canonical);
-	if (isRoot) {
-		confirmedWorktreeRoots.add(rootCacheKey(canonical));
-	}
+		path.relative(await canonicalDirectory(output.slice(prefix[0].length)), canonical) === '';
 	return isRoot;
 }
 
@@ -253,19 +284,24 @@ export async function isGitWorkTree(directory: string): Promise<boolean> {
  * Discover worktree roots beneath `searchRoot`. Symlinked/junction directories
  * and Git administrative directories are deliberately not traversed.
  */
-export async function discoverGitRepositories(searchRoot: string): Promise<string[]> {
+export async function discoverGitRepositories(searchRoot: string, signal?: AbortSignal): Promise<string[]> {
+	signal?.throwIfAborted();
 	const canonicalSearchRoot = await canonicalDirectory(searchRoot);
 	const repositories: string[] = [];
 
 	const visit = async (directory: string): Promise<void> => {
-		const entries = await readdir(directory, {withFileTypes: true});
-		const hasGitMarker = entries.some(entry => entry.name === '.git');
-		if (hasGitMarker && (await isGitWorkTree(directory))) {
+		signal?.throwIfAborted();
+		if (await isGitAdministrativeDirectory(directory)) return;
+		const entries = (await readdir(directory, {withFileTypes: true, encoding: 'buffer'}))
+			.map(entry => ({entry, name: decodePathBytes(entry.name)}));
+		signal?.throwIfAborted();
+		const hasGitMarker = entries.some(({name}) => isGitMetadataName(name));
+		if (hasGitMarker && (await isGitWorkTree(directory, signal))) {
 			repositories.push(await canonicalDirectory(directory));
 		}
 
 		const childDirectories = entries
-			.filter(entry => entry.name !== '.git' && entry.isDirectory() && !entry.isSymbolicLink())
+			.filter(({entry, name}) => !isGitMetadataName(name) && entry.isDirectory() && !entry.isSymbolicLink())
 			.sort((left, right) => left.name.localeCompare(right.name));
 
 		for (const entry of childDirectories) {
@@ -274,6 +310,7 @@ export async function discoverGitRepositories(searchRoot: string): Promise<strin
 	};
 
 	await visit(canonicalSearchRoot);
+	signal?.throwIfAborted();
 	return [...new Set(repositories)].sort((left, right) => left.localeCompare(right));
 }
 
@@ -281,76 +318,172 @@ export async function discoverGitRepositories(searchRoot: string): Promise<strin
  * List configured remote fetch URLs. A remote with multiple URLs yields one
  * entry per URL so callers can present every concrete repository choice.
  */
-export async function getRemotes(repoRoot: string): Promise<GitRemote[]> {
-	const root = await findGitRoot(repoRoot);
-	const namesResult = await runGit(root, ['remote']);
-	const names = text(namesResult)
+export async function getRemotes(repoRoot: GitLocation, signal?: AbortSignal): Promise<GitRemote[]> {
+	const root = await resolveGitLocation(repoRoot, signal);
+	signal?.throwIfAborted();
+	const namesResult = await runGit(root, ['remote'], {signal});
+	const names = pathOutput(namesResult)
 		.split(/\r?\n/u)
-		.map(name => name.trim())
 		.filter(Boolean)
 		.sort((left, right) => left.localeCompare(right));
-	const remoteGroups = await Promise.all(names.map(async name => {
-		const result = await runGit(root, ['remote', 'get-url', '--all', name], {
-			allowExitCodes: [0, 2, 128],
-		});
-		if (result.exitCode !== 0) {
-			return [];
-		}
-		return result.stdout
-			.toString('utf8')
-			.split(/\r?\n/u)
-			.filter(Boolean)
-			.map(url => ({name, url}));
-	}));
-
+	const remoteGroups = await mapConcurrent(names, 4, name => readRemoteUrls(root, name, signal), signal);
 	return remoteGroups.flat();
 }
 
-/**
- * Return every path currently in the Git index. Paths are repository-relative,
- * use Git's `/` separator, and are sorted bytewise for deterministic consumers.
- */
-export async function getTrackedFiles(repoRoot: string): Promise<string[]> {
-	const root = await findGitRoot(repoRoot);
-	const result = await runGit(root, ['ls-files', '--cached', '-z']);
-	return nulDelimited(result.stdout).sort(compareGitPaths);
+/** Validate both raw and expanded URLs for one remote at an already resolved root. */
+async function readRemoteUrls(root: GitLocation, name: string, signal?: AbortSignal): Promise<GitRemote[]> {
+	const result = await runGit(root, ['remote', 'get-url', '--all', '--', name], {
+		allowExitCodes: [0, 2, 128],
+		signal,
+	});
+	if (result.exitCode !== 0) {
+		return [];
+	}
+	// get-url expands insteadOf, but its line-delimited output cannot distinguish
+	// multiple URLs from one malformed value. Check the original NUL records too.
+	const configured = await runGit(root, ['config', '--null', '--get-all', `remote.${name}.url`], {
+		allowExitCodes: [0, 1],
+		signal,
+	});
+	const rawUrls = nulDelimited(configured.stdout).map(validateRemoteUrl);
+	// Git writes an LF terminator here on Windows too. A preceding CR belongs
+	// to the URL (possibly an insteadOf expansion) and must not be trimmed away.
+	const urls = decodePathBytes(result.stdout).replace(/\n$/u, '').split('\n').map(validateRemoteUrl);
+	if (rawUrls.length !== urls.length) {
+		throw new Error('Remote URL expansion must preserve one non-empty URL line per configured value.');
+	}
+	return urls.map(url => ({name, url}));
 }
 
-export async function getTrackedFileSet(repoRoot: string): Promise<ReadonlySet<string>> {
-	return new Set(await getTrackedFiles(repoRoot));
+/** Read the live index once without paying for ordering membership-only callers. */
+async function readTrackedPaths(repoRoot: GitLocation, signal?: AbortSignal): Promise<string[]> {
+	const root = await resolveGitLocation(repoRoot, signal);
+	const result = await runGit(root, ['ls-files', '--cached', '-z'], {signal});
+	return nulDelimited(result.stdout);
+}
+
+/** Return every indexed portable path, bytewise sorted for deterministic consumers. */
+export async function getTrackedFiles(repoRoot: string, signal?: AbortSignal): Promise<string[]> {
+	return sortPayloadPaths(await readTrackedPaths(repoRoot, signal));
+}
+
+export async function getTrackedFileSet(repoRoot: GitLocation, signal?: AbortSignal): Promise<ReadonlySet<string>> {
+	// Membership consumers do not need sorted keys; pruning orders its own output.
+	return new Set(await readTrackedPaths(repoRoot, signal));
+}
+
+/** Keep literal path arguments below Windows process command-line limits. */
+export async function getUntrackedNonIgnoredFileSet(root: GitLocation, files: readonly string[], signal?: AbortSignal) {
+	const found = new Set<string>();
+	const query = async (batch: string[]) => {
+		const result = await runGit(root, ['--literal-pathspecs', 'ls-files', '--others', '--exclude-standard', '-z', '--', ...batch], {signal});
+		for (const file of nulDelimited(result.stdout)) found.add(file);
+	};
+	let batch: string[] = [];
+	let length = 0;
+	for (const name of files) {
+		if (batch.length && length + name.length * 2 > 24_000) {
+			await query(batch);
+			batch = [];
+			length = 0;
+		}
+		batch.push(name);
+		length += name.length * 2 + 4;
+	}
+	if (batch.length) await query(batch);
+	return found;
+}
+
+interface DiscoveryScope {
+	libraryRoot: string;
+	isTracked(file: string): boolean;
+	isChild(target: string): boolean;
+	skipped: string[];
+}
+
+/** Inspect directories before giving Git pathspecs: ls-files otherwise recurses into bare repositories. */
+export async function getUntrackedNonIgnoredFiles(repoRoot: GitLocation, signal?: AbortSignal, scope?: DiscoveryScope): Promise<string[]> {
+	const root = await resolveGitLocation(repoRoot, signal);
+	const isTracked = scope?.isTracked ?? createTrackedPathMatcher(await getTrackedFileSet(root, signal));
+	const leaves: string[] = [];
+	let directories = [''];
+	while (directories.length) {
+		const next: string[] = [];
+		for (const directory of directories) {
+			signal?.throwIfAborted();
+			const absolute = path.join(root.gitRoot, fromPortablePath(directory));
+			if (directory && (scope?.isChild(absolute) || await crossesNestedGitWorktree(root.gitRoot, absolute) ||
+				(scope && await crossesNestedGitWorktree(scope.libraryRoot, path.join(scope.libraryRoot, fromPortablePath(directory)))))) {
+				scope?.skipped.push(`${directory} (nested-project)`);
+				continue;
+			}
+			await assertSafePath(root.gitRoot, absolute, {allowRoot: true, allowMissing: false});
+			for (const entry of await readdir(absolute, {withFileTypes: true, encoding: 'buffer'})) {
+				const name = decodePathBytes(entry.name);
+				const relative = directory ? directory + '/' + name : name;
+				if (isReservedPayloadPath(name) || isTracked(relative)) continue;
+				if (entry.isDirectory()) next.push('./' + relative);
+				else leaves.push(relative);
+			}
+		}
+		if (next.length === 0) break;
+		const result = await runGit(root, ['check-ignore', '-z', '--stdin'], {
+			signal, input: Buffer.from(next.join('\0') + '\0'), allowExitCodes: [0, 1],
+		});
+		const ignored = new Set(nulDelimited(result.stdout));
+		directories = next.filter(name => !ignored.has(name)).map(name => name.slice(2));
+	}
+	const files = await getUntrackedNonIgnoredFileSet(root, leaves, signal);
+	return sortPayloadPaths([...files]);
 }
 
 /**
  * Tracked cleanliness intentionally ignores untracked/ignored payload files.
  */
-export async function hasCleanTrackedWorktree(repoRoot: string): Promise<boolean> {
-	const root = await findGitRoot(repoRoot);
+export async function hasCleanTrackedWorktree(repoRoot: string, signal?: AbortSignal): Promise<boolean> {
+	return readCleanTrackedWorktree(await findGitRoot(repoRoot, signal), signal);
+}
+
+async function readCleanTrackedWorktree(root: GitLocation, signal?: AbortSignal): Promise<boolean> {
 	const result = await runGit(root, [
 		'status',
 		'--porcelain=v1',
 		'--untracked-files=no',
+		'--ignore-submodules=untracked',
 		'-z',
-	]);
+	], {signal});
 	return result.stdout.length === 0;
 }
 
-export async function getCurrentBranch(repoRoot: string): Promise<string | undefined> {
-	const root = await findGitRoot(repoRoot);
-	const result = await runGit(root, ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
-		allowExitCodes: [0, 1, 128],
-	});
-	const branch = text(result);
-	return result.exitCode === 0 && branch.length > 0 ? branch : undefined;
+export async function getCurrentBranch(repoRoot: string, signal?: AbortSignal): Promise<string | undefined> {
+	return readCurrentBranch(await findGitRoot(repoRoot, signal), signal);
 }
 
-export async function getUpstream(repoRoot: string): Promise<string | undefined> {
-	const root = await findGitRoot(repoRoot);
+async function readCurrentBranch(root: GitLocation, signal?: AbortSignal): Promise<string | undefined> {
+	const result = await runGit(root, ['symbolic-ref', '--quiet', 'HEAD'], {
+		allowExitCodes: [0, 1, 128],
+		signal,
+	});
+	// --short disambiguates against tags and other refs, so a tag named main
+	// changes its output to heads/main. Configuration keys need the exact branch.
+	const ref = pathOutput(result);
+	const prefix = 'refs/heads/';
+	return result.exitCode === 0 && ref.startsWith(prefix) && ref.length > prefix.length
+		? ref.slice(prefix.length)
+		: undefined;
+}
+
+export async function getUpstream(repoRoot: string, signal?: AbortSignal): Promise<string | undefined> {
+	return readUpstream(await findGitRoot(repoRoot, signal), signal);
+}
+
+async function readUpstream(root: GitLocation, signal?: AbortSignal): Promise<string | undefined> {
 	const result = await runGit(
 		root,
 		['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'],
-		{allowExitCodes: [0, 128]},
+		{allowExitCodes: [0, 128], signal},
 	);
-	const upstream = text(result);
+	const upstream = pathOutput(result);
 	return result.exitCode === 0 && upstream.length > 0 ? upstream : undefined;
 }
 
@@ -358,16 +491,18 @@ export async function getUpstream(repoRoot: string): Promise<string | undefined>
  * Validate every condition that must hold before a remote-backed pull.
  */
 export async function inspectPullPreflight(
-	repoRoot: string,
+	repoRoot: GitLocation,
 	expectedRemoteUrl: string,
+	signal?: AbortSignal,
 ): Promise<PullPreflight> {
-	const root = await findGitRoot(repoRoot);
+	const root = await resolveGitLocation(repoRoot, signal);
 
-	const [isClean, branch, upstream] = await Promise.all([
-		hasCleanTrackedWorktree(root),
-		getCurrentBranch(root),
-		getUpstream(root),
-	]);
+	const [isClean, branch, upstream] = await drainAll([
+		readCleanTrackedWorktree(root, signal),
+		readCurrentBranch(root, signal),
+		readUpstream(root, signal),
+	] as const);
+	signal?.throwIfAborted();
 
 	if (!isClean) {
 		throw new PullPreflightError(
@@ -390,14 +525,16 @@ export async function inspectPullPreflight(
 		);
 	}
 
-	const [remoteResult, remotes] = await Promise.all([
-		runGit(root, ['config', '--get', `branch.${branch}.remote`], {
+	const [remoteResult, mergeResult] = await drainAll([
+		runGit(root, ['config', '--null', '--get', `branch.${branch}.remote`], {
 			allowExitCodes: [0, 1],
+			signal,
 		}),
-		getRemotes(root),
-	]);
-	const remoteName = text(remoteResult);
-	if (remoteResult.exitCode !== 0 || remoteName.length === 0) {
+		runGit(root, ['config', '--null', '--get-all', `branch.${branch}.merge`], {allowExitCodes: [0, 1], signal}),
+	] as const);
+	signal?.throwIfAborted();
+	const [remoteName] = nulDelimited(remoteResult.stdout);
+	if (!remoteName) {
 		throw new PullPreflightError(
 			'missing-upstream-remote',
 			`Branch ${branch} has no configured upstream remote`,
@@ -410,9 +547,9 @@ export async function inspectPullPreflight(
 		);
 	}
 
-	const matchingRemoteUrls = remotes
-		.filter(remote => remote.name === remoteName)
-		.map(remote => remote.url);
+	// Other remotes are not used by this pull. Keep validation proportional to
+	// the selected remote, retaining raw-value and insteadOf expansion checks.
+	const matchingRemoteUrls = (await readRemoteUrls(root, remoteName, signal)).map(remote => remote.url);
 	if (matchingRemoteUrls.length === 0) {
 		throw new PullPreflightError(
 			'missing-upstream-remote',
@@ -427,8 +564,25 @@ export async function inspectPullPreflight(
 		);
 	}
 
+	// Fetch interprets its repository argument again: a remote name or another
+	// insteadOf rule can redirect even an already-expanded, marker-matched URL.
+	const transport = await runGit(root, ['ls-remote', '--get-url', '--', expectedRemoteUrl], {signal});
+	signal?.throwIfAborted();
+	const transportUrl = decodePathBytes(transport.stdout).replace(/\n$/u, '');
+	if (transportUrl !== expectedRemoteUrl) {
+		throw new PullPreflightError(
+			'remote-url-mismatch',
+			'Git would reinterpret the selected remote URL before fetching. Use an unambiguous URL (an absolute path for local repositories) and remove chained insteadOf rewrites before retrying.',
+		);
+	}
+
+	const mergeRefs = nulDelimited(mergeResult.stdout);
+	if (mergeRefs.length !== 1 || !mergeRefs[0]!.startsWith('refs/heads/')) {
+		throw new PullPreflightError('missing-upstream', 'Exactly one upstream branch ref is required before pulling');
+	}
 	return {
-		root,
+		mergeRef: mergeRefs[0]!,
+		root: root.gitRoot,
 		branch,
 		upstream,
 		remoteName,
@@ -438,28 +592,166 @@ export async function inspectPullPreflight(
 
 export const assertPullReady = inspectPullPreflight;
 
+export async function readBranchTracking(root: SelectedWorktree, signal?: AbortSignal) {
+	const [branch, upstream] = await drainAll([readCurrentBranch(root, signal), readUpstream(root, signal)] as const);
+	// A fetch can resolve an already configured upstream without changing these settings.
+	const setting = async (key: string) => branch
+		? (await runGit(root, ['config', '--null', '--get-all', 'branch.' + branch + '.' + key], {allowExitCodes: [0, 1], signal})).stdout.toString('utf8')
+		: '';
+	const [remoteConfig, mergeConfig] = await drainAll([setting('remote'), setting('merge')]);
+	return {branch, upstream, remoteConfig, mergeConfig};
+}
+
+export async function effectiveAddress(cwd: GitLocation, address: string, signal?: AbortSignal) {
+	return decodePathBytes((await runGit(cwd, ['ls-remote', '--get-url', '--', address], {signal})).stdout).replace(/\n$/u, '');
+}
+
+export async function fetchTrackingBranch(root: SelectedWorktree, remote: GitRemote, branch: string, signal?: AbortSignal) {
+	const tracking = `refs/remotes/${remote.name}/${branch}`;
+	const valid = await runGit(root, ['check-ref-format', 'refs/heads/' + branch], {allowExitCodes: [0, 1], signal});
+	if (valid.exitCode || branch === 'HEAD' || branch.startsWith('-')) throw new Error('Enter a valid remote branch name.');
+	const specs = await runGit(root, ['config', '--null', '--get-all', `remote.${remote.name}.fetch`], {allowExitCodes: [0, 1], signal});
+	const fetchSpecs = nulDelimited(specs.stdout);
+	if (fetchSpecs.length !== 1 || fetchSpecs[0]!.replace(/^\+/u, '') !== `refs/heads/*:refs/remotes/${remote.name}/*`) {
+		throw new Error('This remote uses custom fetch mappings. Configure its branch upstream with Git.');
+	}
+	const symbolic = await runGit(root, ['symbolic-ref', '--quiet', tracking], {allowExitCodes: [0, 1, 128], signal});
+	if (!symbolic.exitCode) throw new Error('Choose a branch instead of a symbolic tracking reference.');
+	await runGit(root, ['fetch', '--no-recurse-submodules', '--no-tags', '--refmap=', '--', remote.url,
+		`refs/heads/${branch}:${tracking}`], {signal});
+	return tracking;
+}
+
+/** Inspect tree records only. Git's own fast-forward can write files before the payload review. */
+async function checkIncomingProjectBoundaries(
+	root: SelectedWorktree, incoming: string, registeredChildren: readonly string[], signal?: AbortSignal,
+): Promise<void> {
+	const diff = await runGit(root, [
+		'diff', '--raw', '-z', '--no-renames', '--no-ext-diff', '--ignore-submodules=none', `HEAD...${incoming}`, '--',
+	], {signal});
+	const records = nulDelimited(diff.stdout);
+	const childRoots = [...registeredChildren];
+	const removedTrackedSymlinks = new Set<string>();
+	for (let i = 0; i < records.length; i += 2) {
+		const entry = records[i]!;
+		const target = path.join(root.gitRoot, fromPortablePath(records[i + 1]!));
+		if (entry.startsWith(':160000 ')) childRoots.push(target);
+		if (entry.startsWith(':120000 000000 ')) removedTrackedSymlinks.add(target);
+	}
+	const isNested = createNestedProjectMatcher(childRoots);
+	const ancestorsOfChildren = new Set<string>();
+	for (const child of childRoots) {
+		let parent = path.dirname(child);
+		while (parent !== root.gitRoot && parent !== path.dirname(parent)) {
+			ancestorsOfChildren.add(payloadPathIdentity(parent));
+			parent = path.dirname(parent);
+		}
+	}
+	for (let i = 0; i < records.length; i += 2) {
+		signal?.throwIfAborted();
+		const [oldMode, newMode] = records[i]!.slice(1).split(' ');
+		const relative = records[i + 1]!;
+		const target = path.join(root.gitRoot, fromPortablePath(relative));
+		// Updating the parent's gitlink changes an index entry. Ordinary files below
+		// that entry still belong to the child, including a deinitialized submodule.
+		const pointer = newMode === '160000' || (oldMode === '160000' && newMode === '000000');
+		const scope = pointer ? path.dirname(target) : target;
+		if (isNested(scope) || (newMode !== '000000' && ancestorsOfChildren.has(payloadPathIdentity(target))) ||
+			await crossesNestedGitWorktree(root.gitRoot, scope, removedTrackedSymlinks)) {
+			throw new Error(`Git update would change "${relative}" inside a nested project. The parent branch was not updated.`);
+		}
+	}
+}
+
 /**
- * Re-run the preflight immediately before invoking a non-interactive
- * fast-forward-only pull.
+ * Fetch and fast-forward separately because pull does not expose merge's
+ * --no-overwrite-ignore protection. Never sacrifice private ignored payload
+ * to an incoming tracked path before the workflow can inspect the new index.
  */
 export async function pullFastForward(
-	repoRoot: string,
+	repoRoot: GitLocation,
 	expectedRemoteUrl: string,
+	signal?: AbortSignal,
+	readRegisteredChildren?: () => Promise<readonly string[]>,
+	approved?: PullPreflight,
 ): Promise<PullResult> {
-	const preflight = await inspectPullPreflight(repoRoot, expectedRemoteUrl);
-	const upstreamPrefix = `${preflight.remoteName}/`;
-	const upstreamBranch = preflight.upstream.startsWith(upstreamPrefix)
-		? preflight.upstream.slice(upstreamPrefix.length)
-		: preflight.branch;
-	const result = await runGit(preflight.root, [
-		'pull',
-		'--ff-only',
+	const preflight = await inspectPullPreflight(repoRoot, expectedRemoteUrl, signal);
+	if (approved && (approved.root !== preflight.root || approved.branch !== preflight.branch ||
+		approved.remoteName !== preflight.remoteName || approved.mergeRef !== preflight.mergeRef)) {
+		throw new Error('The branch or upstream changed. Review the Git update again.');
+	}
+	signal?.throwIfAborted();
+	const root = {gitRoot: preflight.root};
+	const fetched = await runGit(root, [
+		'fetch',
+		'--no-recurse-submodules',
+		'--',
 		expectedRemoteUrl,
-		upstreamBranch,
-	]);
+		preflight.mergeRef,
+	], {signal});
+	signal?.throwIfAborted();
+	const incoming = pathOutput(await runGit(root, ['rev-parse', '--verify', 'FETCH_HEAD^{commit}'], {signal}));
+	await checkIncomingProjectBoundaries(root, incoming, await readRegisteredChildren?.() ?? [], signal);
+	if (await readCurrentBranch(root, signal) !== preflight.branch) {
+		throw new Error('The selected branch changed during fetch. Retry the pull from the intended branch.');
+	}
+	const result = await runGit(root, [
+		'-c', 'submodule.recurse=false',
+		'merge',
+		'--ff-only',
+		'--no-overwrite-ignore',
+		'--no-autostash',
+		'--no-squash',
+		'--',
+		incoming,
+	], {signal});
 	return {
 		...preflight,
-		stdout: result.stdout.toString('utf8'),
-		stderr: result.stderr.toString('utf8'),
+		stdout: Buffer.concat([fetched.stdout, result.stdout]).toString('utf8'),
+		stderr: Buffer.concat([fetched.stderr, result.stderr]).toString('utf8'),
 	};
+}
+
+/** Match exact entries and their descendants using this operation's read-only index snapshot. */
+export function createTrackedPathMatcher(paths: ReadonlySet<string>): (candidate: string) => boolean {
+	let indexed = paths;
+	if (process.platform === 'win32') {
+		const folded = new Set<string>();
+		for (const path of paths) folded.add(payloadPathIdentity(path));
+		indexed = folded;
+	}
+	return candidate => {
+		let prefix = payloadPathIdentity(candidate);
+		for (;;) {
+			if (indexed.has(prefix)) return true;
+			const separator = prefix.lastIndexOf('/');
+			if (separator === -1) return false;
+			prefix = prefix.slice(0, separator);
+		}
+	};
+}
+
+/** Indexed gitlinks remain project boundaries even before submodule initialization. */
+export async function getGitlinkPaths(repoRoot: GitLocation, signal?: AbortSignal): Promise<string[]> {
+	const result = await runGit(repoRoot, ['ls-files', '--stage', '-z'], {signal});
+	const records = result.stdout;
+	assertValidPathBytes(records);
+	const paths = new Set<string>();
+	// Stage records start with a mode and end in NUL. Skip ordinary files
+	// without decoding or retaining a string for every entry in the index.
+	const mode = Buffer.from('160000 ');
+	let offset = records.indexOf(mode);
+	while (offset !== -1) {
+		if (offset === 0 || records[offset - 1] === 0) {
+			const end = records.indexOf(0, offset + mode.length);
+			const tab = records.indexOf('\t', offset + mode.length);
+			if (tab < 0 || tab >= end) throw new Error('Git returned an incomplete staged index record.');
+			paths.add(records.toString('utf8', tab + 1, end));
+			offset = records.indexOf(mode, end + 1);
+		} else {
+			// A filename may itself contain the mode text.
+			offset = records.indexOf(mode, offset + mode.length);
+		}
+	}
+	return sortPayloadPaths([...paths]);
 }

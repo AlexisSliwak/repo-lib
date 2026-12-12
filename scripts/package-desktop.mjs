@@ -1,0 +1,36 @@
+import {mkdtemp, rm, readFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {packager} from '@electron/packager';
+import {stageDesktop, root, output} from './stage-desktop.mjs';
+import {packagedApp, verifyDesktop} from './verify-desktop.mjs';
+
+const platform = process.argv[2] ?? process.platform;
+const arch = process.argv[3] ?? process.arch;
+if (!['linux', 'darwin', 'win32'].includes(platform) || !['arm64', 'x64'].includes(arch)) {
+	throw new Error('Usage: pnpm desktop:package [win32|linux|darwin] [x64|arm64]');
+}
+const stage = await mkdtemp(path.join(tmpdir(), 'repo-lib-desktop-package-'));
+const {devDependencies} = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
+try {
+	await stageDesktop(stage);
+	const targets = await packager({
+		dir: stage,
+		out: path.join(output, 'releases'),
+		name: 'Repo Lib',
+		appBundleId: 'dev.repo-lib.desktop',
+		platform,
+		arch,
+		electronVersion: devDependencies.electron,
+		asar: false,
+		prune: false,
+		overwrite: true,
+		icon: platform === 'win32' ? path.join(root, 'desktop/assets/icon.ico') : undefined,
+	});
+	if (targets.length !== 1) throw new Error('Expected a single desktop application.');
+	const [target] = targets;
+	await verifyDesktop(stage, packagedApp(target, platform));
+	console.log(`Verified desktop application: ${target}`);
+} finally {
+	await rm(stage, {recursive: true, force: true});
+}

@@ -13,13 +13,19 @@
     "LICENSE"
   ],
   "scripts": {
+    "check": "pnpm run typecheck && pnpm test && pnpm run coverage && pnpm run build && pnpm run pack:verify && pnpm run desktop:build",
     "clean": "node scripts/clean.mjs",
     "build": "pnpm run clean && tsc -p tsconfig.build.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p desktop/tsconfig.json --noEmit",
     "test": "vitest run",
     "coverage": "vitest run --coverage",
     "pack:verify": "node scripts/verify-pack.mjs",
-    "prepack": "pnpm run build"
+    "prepack": "pnpm run build",
+    "desktop": "pnpm run desktop:build && electron desktop-out/app",
+    "desktop:build": "tsc -p desktop/tsconfig.json && node scripts/stage-desktop.mjs",
+    "desktop:package": "pnpm run desktop:build && node scripts/package-desktop.mjs",
+    "desktop:test": "pnpm run desktop:build && node scripts/test-desktop.mjs",
+    "desktop:test:packaged": "node scripts/test-desktop.mjs --packaged"
   },
   "engines": {
     "node": ">=22.12",
@@ -30,6 +36,7 @@
   },
   "keywords": [
     "cli",
+    "electron",
     "git",
     "ink",
     "secrets",
@@ -42,12 +49,14 @@
     "react": "^19.2.0"
   },
   "devDependencies": {
+    "@electron/packager": "20.3.1",
     "@types/node": "^24.10.0",
     "@types/react": "^19.2.0",
-    "@vitest/coverage-v8": "^4.1.10",
+    "@vitest/coverage-v8": "^4.1.12",
+    "electron": "45.6.2",
     "ink-testing-library": "^4.0.0",
     "typescript": "^7.0.2",
-    "vitest": "^4.1.10"
+    "vitest": "^4.1.12"
   },
   "repository": {
     "type": "git",

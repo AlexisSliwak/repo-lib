@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta
+			http-equiv="Content-Security-Policy"
+			content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
+		/>
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>Repo Lib</title>
+		<link rel="stylesheet" href="./styles.css" />
+		<script type="module" src="./renderer.js"></script>
+	</head>
+	<body>
+		<aside class="sidebar">
+			<div class="brand"><i data-icon="layers"></i><span>Repo Lib</span></div>
+			<div class="side-label">Workspace</div>
+			<nav aria-label="Workspace">
+				<button class="nav-item" data-view="library"><i data-icon="library"></i>Project library</button>
+				<button class="nav-item" data-view="activity"><i data-icon="activity"></i>Session activity</button>
+			</nav>
+			<nav id="project-nav" aria-label="Projects" hidden></nav>
+			<div class="side-bottom">
+				<button class="nav-item" data-view="settings"><i data-icon="settings"></i>Workspace details</button>
+				<div class="local"><i data-icon="drive"></i><span id="library-location">Local workspace</span></div>
+			</div>
+		</aside>
+		<div class="shell">
+			<header class="topbar">
+				<div class="crumb">
+					<i data-icon="layers"></i><span>Workspace</span><b>/</b
+					><strong id="breadcrumb">Project library</strong>
+				</div>
+				<button id="refresh" class="icon-button" aria-label="Reload workspace" title="Reload workspace">
+					<i data-icon="refresh"></i>
+				</button>
+			</header>
+			<main id="content" tabindex="-1" aria-label="Workspace content">
+				<p class="muted">Opening your library…</p>
+			</main>
+		</div>
+		<dialog id="operation" aria-labelledby="operation-title">
+			<div class="dialog-head">
+				<span class="dialog-icon" id="operation-icon"></span>
+				<div>
+					<div class="label" id="operation-project"></div>
+					<h2 id="operation-title"></h2>
+				</div>
+			</div>
+			<div class="dialog-body">
+				<div id="operation-state" role="status" aria-live="polite"></div>
+				<div id="operation-messages" role="log" aria-label="Operation details"></div>
+				<div id="operation-prompt"></div>
+			</div>
+			<footer class="dialog-actions" id="operation-actions"></footer>
+		</dialog>
+	</body>
+</html>
