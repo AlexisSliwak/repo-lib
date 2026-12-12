@@ -19,3 +19,17 @@ runs:
 
     - run: pnpm install --frozen-lockfile
       shell: bash
+
+    # Hosted Ubuntu restricts user namespaces. Use the runner's trusted helper
+    # for the test runtime only. Packager downloads a separate Electron archive.
+    - name: Prepare the Linux Electron sandbox
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        helper=/opt/google/chrome/chrome-sandbox
+        if [[ ! -x "$helper" || "$(stat -Lc '%u:%a' "$helper")" != 0:4755 ]]; then
+          echo "::error::The runner's Chrome sandbox helper is missing or misconfigured."
+          exit 1
+        fi
+        node -e "require('electron')"
+        ln -sfnT "$helper" node_modules/electron/dist/chrome-sandbox

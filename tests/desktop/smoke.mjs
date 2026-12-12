@@ -21,6 +21,7 @@ dialog.showOpenDialog = async () => ({canceled: !selection.length, filePaths: se
 async function smoke() {
 	await import(pathToFileURL(path.join(process.env.REPO_LIB_TEST_APP, 'desktop/main.js')).href);
 	await app.whenReady();
+	assert.equal(app.commandLine.hasSwitch('no-sandbox'), false, 'Desktop checks require the Chromium sandbox.');
 	let win;
 	for (let i = 0; !win && i < 100; i++) {
 		win = BrowserWindow.getAllWindows()[0];

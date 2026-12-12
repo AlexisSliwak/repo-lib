@@ -602,6 +602,11 @@ package. Extract the outer artifact, run `sha256sum -c SHA256SUMS` in its
 directory and check that every file reports `OK` before unpacking. Keep the
 whole application folder together. CI does not publish to npm or create releases.
 
+On Linux, a sandbox error at startup can mean the host restricts user namespaces.
+Follow [Chromium's Linux sandbox guidance](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)
+for your system. CI uses the hosted Ubuntu runner's Chrome sandbox helper
+only in its temporary test runtime. Portable builds retain the original Electron files.
+
 To reproduce a native package in a graphical session, run the following from
 the repository root. The first package build may download the Electron runtime.
 
