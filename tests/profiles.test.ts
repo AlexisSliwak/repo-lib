@@ -345,6 +345,41 @@ it('treats profile storage as reserved in a root checkout, inside selections, in
 	expect(await readText(await f.saved('QA'), 'unique')).toBe('qa');
 });
 
+it('names each library scope in one CLI removal decision and preserves every copy on refusal', async () => {
+	await using box = await createSandbox();
+	const f = await fixture(box);
+	await f.create('QA');
+	await f.local('config.env', 'private QA data');
+	await f.store('config.env', 'private shared data');
+	await f.customize('config.env');
+	await f.profile({action: 'duplicate', name: 'Previous'});
+	await f.profile({action: 'archive', target: 'Previous'});
+	await f.store('shared.env', 'stored');
+	await f.local('shared.env', 'local');
+	await git(f.project, 'add', 'config.env');
+	const ui = new FakeUi({confirm: [false]});
+	await expect(pullWorkflow(ui, f.options)).rejects.toThrow(/cancelled/i);
+	expect(ui.messagesOf('prompt:confirm')).toEqual([expect.stringMatching(/permanently remove 3 library copies/i)]);
+	const preview = ui.messagesOf('warning').join('\n');
+	for (const name of ['Shared', 'QA', 'Previous']) expect(preview).toContain('"config.env" · ' + name);
+	expect(preview).toContain('"config.env" · Previous (archived)');
+	expect(preview).toContain('"shared.env" · Shared');
+	expect(await readText(f.project, 'shared.env')).toBe('local');
+	expect(preview).not.toContain('private QA data');
+	expect(preview).not.toContain('private shared data');
+	expect(await readText(f.library, 'config.env')).toBe('private shared data');
+	for (const profile of ['QA', 'Previous'])
+		expect(await readText(await f.saved(profile), 'config.env')).toBe('private QA data');
+	const approved = new FakeUi({confirm: [true]});
+	expect((await pullWorkflow(approved, f.options)).removed.sort()).toEqual([
+		'config.env',
+		'config.env · Previous',
+		'config.env · QA',
+	]);
+	expect(await readText(f.project, 'config.env')).toBe('private QA data');
+	expect(await readText(f.project, 'shared.env')).toBe('stored');
+});
+
 it('reviews tracked cleanup independently for shared, active and archived profiles, keeping unchecked copies for next time', async () => {
 	await using box = await createSandbox();
 	const f = await fixture(box);

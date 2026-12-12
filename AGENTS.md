@@ -40,11 +40,12 @@ publish real library payload. See [README.md](README.md) for command semantics.
   matching upstream URL. Desktop Restore checks the live branch and requests
   Git approval only for a genuine incoming fast-forward. Preserve local-ahead
   commits. Divergence, unavailable remotes and failed Git updates stop overlay.
-  Re-read tracked paths after Git updates and remove newly tracked library
-  payload. Both `push` and `pull` prune tracked payload before copying. In
-  the desktop review, apply only checked copies and removals. An unchecked
-  tracked library copy remains eligible for cleanup on a later sync.
-  Preview differing destinations and confirm overwrites; reject type conflicts.
+  Re-read tracked paths after Git updates. Reject type conflicts and confirm
+  differing overwrites on `add`, `push` and `pull`. Review tracked removals
+  alongside overwrites on `push` and `pull`, even without profiles. Recheck the
+  index, files and project boundaries after approval. Prune approved tracked
+  copies before copying. Apply only checked desktop changes. Leave unchecked
+  library copies eligible for later cleanup.
   Cancellation after Git updates does not undo Git. Keep local-only warnings
   explicit about tracked source not being backed up or restored.
 - Desktop clone reserves a new checkout and mirrored library entry. Keep each

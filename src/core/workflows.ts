@@ -926,6 +926,8 @@ async function applyCopyPlan(
 	ui.signal?.throwIfAborted();
 	await active.checkOwner?.();
 	await assertCopyPlanBoundaries(ui, active.config, active.context, plan);
+	// Report a newly tracked payload by name before the broader clean-worktree check.
+	await active.verifyRestore?.();
 	for (const copy of plan) {
 		ui.signal?.throwIfAborted();
 		const {source, destination} = copyLocations(active, copy, restoring);
@@ -1047,6 +1049,50 @@ async function checkProfilePath(active: ActiveProject, file: string, layer: Libr
 	}
 }
 
+/** Ask once about the complete set of destructive changes, after checking every destination. */
+async function confirmCliSync(
+	ui: WorkflowUi,
+	active: ActiveProject,
+	restoring: boolean,
+	differing: readonly string[],
+	removals?: PendingCleanup['files'],
+) {
+	if (!differing.length && !removals?.size) return;
+	const label = (relative: string, {profile}: LibraryLayer) =>
+		`${JSON.stringify(relative)} · ${profile?.name ?? SHARED}${profile?.archived ? ' (archived)' : ''}`;
+	if (differing.length) {
+		const paths = differing.map(file =>
+			active.inventory ? label(file, layerFor(active, file)) : JSON.stringify(file).slice(1, -1),
+		);
+		const action = restoring ? 'Pull will overwrite' : 'Will overwrite';
+		const kind = restoring ? 'untracked' : 'library';
+		ui.warn(
+			`${action} ${differing.length} differing ${kind} ${differing.length === 1 ? 'file' : 'files'}:\n${paths.join('\n')}`,
+		);
+	}
+
+	let prompt = restoring
+		? 'Overwrite these worktree files with the library copies?'
+		: 'Overwrite these library files with the worktree copies?';
+	if (removals?.size) {
+		const paths = [...removals.values()].map(({relative, layer}) =>
+			active.inventory ? label(relative, layer) : JSON.stringify(relative),
+		);
+		ui.warn(
+			`Git tracks these paths. The library copies may contain different data. Repo Lib cannot undo removal.\n${paths.join('\n')}`,
+		);
+		const target = restoring ? 'worktree' : 'library';
+		const overwrite = differing.length ? ` and overwrite the listed ${target} files` : '';
+		prompt = `Permanently remove ${paths.length} library ${paths.length === 1 ? 'copy' : 'copies'}${overwrite}?`;
+	}
+	if (await ui.confirm(prompt)) return;
+	if (active.gitUpdated)
+		throw new CancelledError('Cancelled. Git was updated, but no private files were restored or removed.');
+	throw new CancelledError(
+		'Cancelled. No private files were copied or removed. Any completed registration stays in place.',
+	);
+}
+
 /** Drain read-only inspections in input order before prompting or publishing. */
 async function syncCopies(
 	ui: WorkflowUi,
@@ -1091,7 +1137,7 @@ async function syncCopies(
 			) {
 				if (restoring) return `${relativePath} (nested-project)`;
 				throw new RepoLibError(
-					`Cannot compare "${relativePath}" because a nested Git project appeared while preparing synchronization. No payload files were copied; completed registration and pruning remain.`,
+					`Cannot compare "${relativePath}" because a nested Git project appeared while preparing synchronization. No private files were copied or removed. Any completed registration stays in place.`,
 				);
 			}
 			// Approval and publication must use the same destination snapshot.
@@ -1154,35 +1200,18 @@ async function syncCopies(
 				selectedRemovals = new Set(removals);
 			}
 		}
-	} else if (differing.length > 0) {
-		const target = restoring ? 'Pull will overwrite' : 'Will overwrite';
-		const kind = restoring ? 'untracked' : 'library';
-		ui.warn(
-			`${target} ${differing.length} differing ${kind} ${differing.length === 1 ? 'file' : 'files'}:\n${differing.join('\n')}`,
-		);
-		const prompt = restoring
-			? 'Overwrite these worktree files with the library copies?'
-			: 'Overwrite these library files with the worktree copies?';
-		if (!(await ui.confirm(prompt))) {
-			if (!restoring)
-				throw new CancelledError('Cancelled; no payload files were copied. Completed registration and pruning remain.');
-			throw new CancelledError(
-				!active.gitUpdated
-					? 'Cancelled; no payload files were restored.'
-					: 'Cancelled; Git was updated, but no payload files were restored.',
-			);
-		}
+	} else if (!ui.reviewSync) {
+		await confirmCliSync(ui, active, restoring, differing, cleanup?.files);
 	}
 	if (!changed.length && !removals.length) return {copied: []};
 	await using _lock = await lockWorkspace(active.options);
 	const current = await currentProjectConfig(active);
 	const bulk = selection.direction === 'store' && selection.bulkAdditions?.size;
-	if (ui.reviewSync || active.inventory || differing.length || bulk) {
-		await active.verifyRestore?.();
-		const children =
-			ui.reviewSync || active.inventory
-				? await getProjectBoundaries(current, active.context.relativePath, ui.signal)
-				: getNestedProjects(current, active.context.relativePath);
+	const reviewBoundaries = Boolean(ui.reviewSync || active.inventory || removals.length);
+	if (reviewBoundaries || differing.length || bulk) {
+		const children = reviewBoundaries
+			? await getProjectBoundaries(current, active.context.relativePath, ui.signal)
+			: getNestedProjects(current, active.context.relativePath);
 		const isProtected = createNestedProjectMatcher(children.map(child => child.worktreePath));
 		for (const relative of [...changed.map(file => file.relativePath), ...removals]) {
 			const file = cleanup?.files.get(relative)?.relative ?? relative;
@@ -1226,9 +1255,6 @@ async function syncCopies(
 /** A tracked path can have multiple independent copies, each with its own review key. */
 async function scanForSync(ui: WorkflowUi, active: ActiveProject) {
 	const {context, config} = active;
-	// The legacy CLI can prune immediately. Reviewed removals take the lock after approval instead.
-	await using _lock = !ui.reviewSync && !active.inventory ? await lockWorkspace(active.options) : undefined;
-	if (_lock) await currentProjectConfig(active);
 	const tracked = await getTrackedFileSet(context, ui.signal);
 	ui.signal?.throwIfAborted();
 	await assertLibraryProjectPath(config, context.libraryPath);
@@ -1241,20 +1267,13 @@ async function scanForSync(ui: WorkflowUi, active: ActiveProject) {
 	const describe = (layer: LibraryLayer, file: string) => (layer.profile ? `${file} · ${layer.profile.name}` : file);
 	for (const layer of layers) {
 		if (layer.profile) await assertLayer(config, layer);
-		// Profile cleanups also need an explicit CLI decision before pruning other environments.
-		if (ui.reviewSync || active.inventory) {
-			const preview = await planTrackedLibraryCleanup(layer.root, tracked, ...args(layer));
-			for (const [relative, state] of preview.files)
-				filesForCleanup.set(removalKey(layer, relative), {state, relative, layer});
-			for (const entry of preview.skipped) skipped.push(`${describe(layer, entry.relativePath)} (${entry.reason})`);
-		} else {
-			const cleanup = await removeTrackedLibraryPaths(layer.root, tracked, ...args(layer));
-			removed.push(...cleanup.removed);
-			for (const entry of cleanup.skipped) skipped.push(`${entry.relativePath} (${entry.reason})`);
-		}
+		const preview = await planTrackedLibraryCleanup(layer.root, tracked, ...args(layer));
+		for (const [relative, state] of preview.files)
+			filesForCleanup.set(removalKey(layer, relative), {state, relative, layer});
+		for (const entry of preview.skipped) skipped.push(`${describe(layer, entry.relativePath)} (${entry.reason})`);
 	}
 	const pending: PendingCleanup | undefined =
-		ui.reviewSync || active.inventory
+		ui.reviewSync || active.inventory || filesForCleanup.size
 			? {
 					files: filesForCleanup,
 					async apply(selected) {
@@ -1291,12 +1310,6 @@ async function scanForSync(ui: WorkflowUi, active: ActiveProject) {
 					},
 				}
 			: undefined;
-	if (active.inventory && !ui.reviewSync && filesForCleanup.size) {
-		ui.warn(
-			`Git now tracks these stored copies:\n${[...filesForCleanup.values()].map(file => describe(file.layer, file.relative)).join('\n')}`,
-		);
-		if (!(await ui.confirm('Remove these tracked library copies before syncing?'))) throw new CancelledError();
-	}
 	const payload =
 		active.inventory ??
 		(await walkRegularFiles(
@@ -1306,7 +1319,7 @@ async function scanForSync(ui: WorkflowUi, active: ActiveProject) {
 		));
 	for (const item of payload.skipped) skipped.push(`${item.relativePath} (${item.reason})`);
 	const isTracked = createTrackedPathMatcher(tracked);
-	const files = pending ? payload.files.filter(file => !isTracked(file)) : payload.files;
+	const files = payload.files.filter(file => !isTracked(file));
 	return {isTracked, files, removed, skipped, pending};
 }
 
@@ -1739,11 +1752,11 @@ export async function pullWorkflow(ui: WorkflowUi, options: WorkflowOptions = {}
 			),
 		);
 		registered.gitUpdated = result.status === 'updated';
+		registered.verifyRestore = async () => {
+			await verifySource();
+			await assertPullSnapshot(result, result.head, ui.signal);
+		};
 		if (ui.reviewSync) {
-			registered.verifyRestore = async () => {
-				await verifySource();
-				await assertPullSnapshot(result, result.head, ui.signal);
-			};
 			ui.info(
 				result.status === 'updated'
 					? `Updated ${result.branch} to ${result.head.slice(0, 10)}. This Git update stays in place.`

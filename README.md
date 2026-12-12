@@ -502,13 +502,16 @@ npx @alexissliwak/repo-lib push
 npx @alexissliwak/repo-lib push --all
 ```
 
-With profiles configured for this project, the CLI asks before pruning tracked
-copies across all profiles. Desktop file reviews allow individual selections.
-Before copying, both forms remove approved library payload that has become tracked and
-prune empty parent directories. `push` reads index membership after remote
-selection and local-only approval, acquiring indexed child-project boundaries
-after these choices too. Only exact indexed file names are removed:
-if an indexed file has a directory at the matching library path, cleanup stops
+If Git now tracks a stored path, the library copy may contain different data.
+The CLI lists every proposed removal, including shared and archived copies,
+and asks for approval even on projects without profiles. It shows differing
+destinations in the same review. Desktop reviews allow individual selections.
+After approval, both forms recheck the index and stored files, remove only the
+approved copies and prune empty parent directories before copying.
+
+`push` reads index membership and identifies indexed child projects after
+remote selection and local-only approval. Only exact indexed files are removed.
+If an indexed file has a directory at the matching library path, cleanup stops
 with a type-conflict error and preserves that directory. Its descendants can be
 the only remaining copies of untracked files; they are never recursively deleted.
 Move the conflicting library directory to a safe location before retrying.
@@ -530,9 +533,9 @@ Cleanup skips absent library subtrees using directory listings collected within
 the current operation. Paths that might contain payload retain live safety checks
 before removal; listings are not reused by later commands.
 
-Before copying, `push` checks all eligible destinations for type conflicts and
-asks before overwriting differing library files. Declining leaves payload copies
-unchanged; completed registration and tracked-payload pruning remain in place.
+`push` checks all eligible destinations for type conflicts before asking to
+overwrite files or remove tracked copies. Declining leaves all payload intact.
+Any completed project registration stays in place.
 
 `--all` additionally previews and asks before copying new, non-ignored,
 untracked files. The preview lists eligible file names and their total size;
@@ -547,9 +550,8 @@ directory belongs to a child project, its name can appear as a skipped directory
 Identical library files are left untouched and are not counted as copied.
 On Windows, bulk discovery recognizes existing payload regardless of filename
 casing, so case variants do not appear as new additions or duplicate copies.
-Ambiguous case collisions between distinct names stop `push` before payload
-copying instead of silently dropping a candidate. Earlier tracked-file pruning
-can still have completed.
+Ambiguous case collisions between distinct names stop `push` before removing
+or copying any payload.
 
 For a local-only project, `push` warns that tracked source is not backed up and
 asks for confirmation. If remotes have since been added, it creates a marker
@@ -606,14 +608,16 @@ would change a nested checkout or cover a registered child directory. A
 collision stops the parent branch update and the private-file restore. A parent
 can update its submodule pointer while the child stays at its current checkout.
 
-Differing untracked destination files are previewed and require one
-confirmation. Existing files are compared once while planning the overlay;
-identical files keep their contents and timestamps and are not counted as restored.
-File/directory type conflicts and linked ancestors are checked
-before any payload is copied. Unregistered nested Git worktrees are excluded
-from the overlay as well. If that confirmation is cancelled after Git updated,
-the Git update remains but no
-library payload is copied.
+The CLI previews differing untracked destinations and any library copies
+that Git now tracks. One confirmation covers both overwrites and permanent
+removals, even when the only change is a removal. Declining leaves private
+files intact. A completed Git update stays in place. After approval, Repo Lib
+checks the branch, index and file state again before applying changes.
+
+Existing files are compared once while planning the overlay. Identical files
+keep their contents and timestamps and are not counted as restored. Repo Lib
+checks file and directory conflicts and linked ancestors before copying.
+Unregistered nested Git worktrees are excluded from the overlay as well.
 
 For a local-only project, no Git pull is attempted. The command warns that
 tracked source cannot be restored and offers the same payload overlay flow.

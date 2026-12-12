@@ -109,6 +109,24 @@ try {
 	if (!skipped.stdout.includes('tracked.txt (tracked)')) {
 		throw new Error('Packaged CLI did not explain the skipped tracked file.');
 	}
+	// A staged path may be the last copy of private data. A redirected sync must not delete it.
+	const privateCopy = path.join(libraryProject, 'tracked.txt');
+	await writeFile(privateCopy, 'private library copy');
+	const cleanup = run(
+		pnpmCommand(),
+		['exec', 'repo-lib', 'pull'],
+		projectRoot,
+		{...smokeEnv, REPO_LIB_CONFIG: configPath},
+		1,
+	);
+	if (
+		!cleanup.stdout.includes('requires an interactive terminal') ||
+		!cleanup.stdout.includes('"tracked.txt"') ||
+		cleanup.stdout.includes('private library copy') ||
+		(await readFile(privateCopy, 'utf8')) !== 'private library copy' ||
+		existsSync(path.join(projectRoot, '.env'))
+	)
+		throw new Error('Packaged CLI did not stop before an unapproved library cleanup and restore.');
 	const cli = (...args) =>
 		run(pnpmCommand(), ['exec', 'repo-lib', ...args], projectRoot, {
 			...smokeEnv,

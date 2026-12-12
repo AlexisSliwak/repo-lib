@@ -413,6 +413,67 @@ describe('command workflows', () => {
 		);
 	});
 
+	it.each(['push', 'pull'] as const)(
+		'%s asks before deleting the only library copy of a staged file missing on disk',
+		async command => {
+			const project = await configuredProject();
+			await writeFile(path.join(project, 'staged.env'), 'Git version');
+			await git(project, 'add', 'staged.env');
+			await rm(path.join(project, 'staged.env'));
+			await writeFile(path.join(libraryProject, 'staged.env'), 'only private copy');
+			const run = (ui: FakeUi) => runSync(command, ui, sandbox.options(project), []);
+			const initial = command === 'push' ? [true] : [];
+
+			const decline = new FakeUi({confirm: [...initial, false]});
+			await expect(run(decline)).rejects.toBeInstanceOf(CancelledError);
+			expect(decline.messagesOf('warning').join('\n')).toContain('"staged.env"');
+			expect(decline.messagesOf('prompt:confirm').at(-1)).toMatch(/permanently remove 1 library copy/i);
+			expect(JSON.stringify(decline.messages)).not.toContain('only private copy');
+			expect(await readText(libraryProject, 'staged.env')).toBe('only private copy');
+
+			const approve = new FakeUi({confirm: [...initial, true]});
+			expect(await run(approve)).toMatchObject({copied: [], removed: ['staged.env']});
+			await expect(readText(libraryProject, 'staged.env')).rejects.toMatchObject({code: 'ENOENT'});
+			await expect(readText(project, 'staged.env')).rejects.toMatchObject({code: 'ENOENT'});
+			expect(await git(project, 'show', ':staged.env')).toBe('Git version');
+
+			const again = new FakeUi({confirm: initial});
+			expect(await run(again)).toMatchObject({copied: [], removed: []});
+			expect(again.messagesOf('prompt:confirm')).toHaveLength(initial.length);
+		},
+	);
+
+	it.each(['file', 'index', 'newly tracked copy', 'child registration'])(
+		'preserves the entire cleanup and overlay if the %s changes during CLI approval',
+		async change => {
+			const project = await configuredProject();
+			await mkdir(path.join(project, 'sub'));
+			await mkdir(path.join(libraryProject, 'sub'));
+			await writeFile(path.join(project, 'sub/file'), 'in Git');
+			await git(project, 'add', 'sub/file');
+			await writeFile(path.join(libraryProject, 'sub/file'), 'keep');
+			await writeFile(path.join(libraryProject, 'tracked.txt'), 'also keep');
+			await writeFile(path.join(libraryProject, 'private'), 'do not restore yet');
+			const ui = new FakeUi();
+			ui.confirm = async () => {
+				if (change === 'file') await writeFile(path.join(libraryProject, 'sub/file'), 'external edit');
+				if (change === 'index') await git(project, 'rm', '--cached', 'sub/file');
+				if (change === 'newly tracked copy') {
+					await writeFile(path.join(project, 'other'), 'new index entry');
+					await git(project, 'add', 'other');
+					await writeFile(path.join(libraryProject, 'other'), 'new copy');
+				}
+				if (change === 'child registration') await registerProjects(sandbox, ['project', 'project/sub']);
+				return true;
+			};
+			await expect(pullWorkflow(ui, sandbox.options(project))).rejects.toThrow(/changed|nested project/i);
+			expect(await readText(libraryProject, 'sub/file')).toBe(change === 'file' ? 'external edit' : 'keep');
+			expect(await readText(libraryProject, 'tracked.txt')).toBe('also keep');
+			if (change === 'newly tracked copy') expect(await readText(libraryProject, 'other')).toBe('new copy');
+			await expect(readText(project, 'private')).rejects.toMatchObject({code: 'ENOENT'});
+		},
+	);
+
 	it('push updates known payload, retains missing payload, prunes tracked data, and --all adds only non-ignored files', async () => {
 		const project = await configuredProject();
 		await writeFile(path.join(project, '.gitignore'), 'ignored.log\n');
@@ -551,6 +612,9 @@ describe('command workflows', () => {
 		const result = await pullWorkflow(ui, sandbox.options(project));
 		expect(result.copied).toEqual(['.env']);
 		expect(result.removed).toEqual(['tracked.txt']);
+		expect(ui.messagesOf('prompt:confirm')).toEqual([
+			expect.stringMatching(/remove 1 library copy.*overwrite.*worktree/i),
+		]);
 		expect(await readText(project, '.env')).toBe('library');
 		expect(ui.messages.some(message => message.message.includes('no remote'))).toBe(true);
 	});
@@ -569,7 +633,11 @@ describe('command workflows', () => {
 		const project = await configuredProject();
 		await mkdir(path.join(project, '.env'));
 		await writeFile(path.join(libraryProject, '.env'), 'library');
-		await expect(pullWorkflow(new FakeUi(), sandbox.options(project))).rejects.toThrow('destination is a directory');
+		await writeFile(path.join(libraryProject, 'tracked.txt'), 'preserve before review');
+		const ui = new FakeUi();
+		await expect(pullWorkflow(ui, sandbox.options(project))).rejects.toThrow('destination is a directory');
+		expect(ui.messagesOf('prompt:confirm')).toEqual([]);
+		expect(await readText(libraryProject, 'tracked.txt')).toBe('preserve before review');
 	});
 
 	it('does not rewrite identical local-only payload', async () => {
@@ -579,6 +647,43 @@ describe('command workflows', () => {
 		const result = await pullWorkflow(new FakeUi(), sandbox.options(project));
 		expect(result.copied).toEqual([]);
 	});
+
+	it('rechecks the remote restore snapshot before approving a cleanup-only CLI pull', async () => {
+		const {project} = await createProjectPair(sandbox);
+		await registerProjects(sandbox, ['project']);
+		await writeRemoteMarker(libraryProject, await publishToBareRemote(sandbox, project));
+		await writeFile(path.join(libraryProject, 'tracked.txt'), 'only library version');
+		const ui = new FakeUi();
+		ui.confirm = async () => {
+			await git(project, 'commit', '--allow-empty', '-m', 'concurrent update');
+			return true;
+		};
+		await expect(pullWorkflow(ui, sandbox.options(project))).rejects.toThrow(/commit or upstream changed/i);
+		expect(await readText(libraryProject, 'tracked.txt')).toBe('only library version');
+	});
+
+	it.runIf(process.platform !== 'win32')(
+		'keeps control characters in removal and overwrite paths out of CLI prompts',
+		async () => {
+			const project = await configuredProject();
+			const tracked = 'remove\nline.env';
+			const privateFile = 'replace\tline.env';
+			await writeFile(path.join(project, tracked), 'index version');
+			await git(project, 'add', tracked);
+			await writeFile(path.join(libraryProject, tracked), 'preserve');
+			await writeFile(path.join(project, privateFile), 'current');
+			await writeFile(path.join(libraryProject, privateFile), 'other');
+			const ui = new FakeUi({confirm: [false]});
+			await expect(pullWorkflow(ui, sandbox.options(project))).rejects.toBeInstanceOf(CancelledError);
+			const preview = ui.messagesOf('warning').join('\n');
+			expect(preview).toContain('remove\\nline.env');
+			expect(preview).toContain('replace\\tline.env');
+			expect(preview).not.toContain(tracked);
+			expect(preview).not.toContain(privateFile);
+			expect(await readText(libraryProject, tracked)).toBe('preserve');
+			expect(await readText(project, privateFile)).toBe('current');
+		},
+	);
 
 	it('fast-forwards from the associated remote before restoring payload', async () => {
 		const source = path.join(sandbox.root, 'source');
@@ -620,7 +725,11 @@ describe('command workflows', () => {
 		await git(source, 'add', '.env');
 		await git(source, 'commit', '-m', 'track environment');
 		await git(source, 'push');
-		const trackingResult = await pullWorkflow(new FakeUi(), sandbox.options(project));
+		const decline = new FakeUi({confirm: [false]});
+		await expect(pullWorkflow(decline, sandbox.options(project))).rejects.toThrow(/Git was updated/);
+		expect(await readText(project, '.env')).toBe('now remote tracked');
+		expect(await readText(libraryProject, '.env')).toBe('library second');
+		const trackingResult = await pullWorkflow(new FakeUi({confirm: [true]}), sandbox.options(project));
 		expect(await readText(project, '.env')).toBe('now remote tracked');
 		expect(trackingResult.removed).toContain('.env');
 		await expect(stat(path.join(libraryProject, '.env'))).rejects.toMatchObject({code: 'ENOENT'});
@@ -1066,7 +1175,7 @@ describe('command workflows', () => {
 		await mkdir(path.join(libraryProject, 'src'));
 		await writeFile(path.join(libraryProject, 'src', 'tracked'), 'old tracked');
 		await writeFile(path.join(libraryProject, 'src', 'private'), 'preserve');
-		const result = await pushWorkflow(new FakeUi({confirm: [true]}), false, sandbox.options(project));
+		const result = await pushWorkflow(new FakeUi({confirm: [true, true]}), false, sandbox.options(project));
 		expect(result.removed).toEqual(['src/tracked']);
 		expect(await readText(libraryProject, 'src', 'private')).toBe('preserve');
 		expect(await readText(project, 'src')).toBe('replacement file');
@@ -1088,9 +1197,12 @@ describe('command workflows', () => {
 		expect(await readText(stored, 'z-existing')).toBe('preserve');
 		await expect(stat(path.join(stored, 'a-new'))).rejects.toMatchObject({code: 'ENOENT'});
 		expect(ui.messages.some(item => item.kind === 'warning' && item.message.includes('z-existing'))).toBe(true);
-		if (command === 'push')
-			await expect(stat(path.join(stored, 'tracked.txt'))).rejects.toMatchObject({code: 'ENOENT'});
-		else expect(await readText(stored, 'tracked.txt')).toBe('old tracked payload');
+		if (command === 'push') {
+			expect(ui.messagesOf('prompt:confirm')).toHaveLength(2);
+			expect(ui.messagesOf('prompt:confirm').at(-1)).toMatch(/remove 1 library copy.*overwrite/i);
+			expect(ui.messagesOf('warning').join('\n')).toContain('"tracked.txt"');
+		}
+		expect(await readText(stored, 'tracked.txt')).toBe('old tracked payload');
 	});
 
 	it.each(['add', 'push'])('%s validates all library destinations before copying', async command => {

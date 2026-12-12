@@ -45,7 +45,7 @@ it.each(['push', 'pull'])('%s stops pruning after cancellation between tracked e
 	await registerProjects(sandbox, ['project']);
 	interruption.controller = new AbortController();
 	interruption.removedPath = path.join(stored, 'a-tracked');
-	const ui = new FakeUi({confirm: [true], signal: interruption.controller.signal});
+	const ui = new FakeUi({confirm: command === 'push' ? [true, true] : [true], signal: interruption.controller.signal});
 	const options = sandbox.options(project);
 	await expect(
 		command === 'push' ? pushWorkflow(ui, false, options) : pullWorkflow(ui, options),
