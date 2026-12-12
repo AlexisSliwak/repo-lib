@@ -1,5 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
+import {prepareTransfer, applyTransfer} from './backups.js';
 import {
 	applyProfileSwitch,
 	inspectProfileFile,
@@ -31,6 +32,8 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {
 	type ConfigPathOptions,
+	getConfigPath,
+	ConfigError,
 	type RepoLibConfig,
 	type ProjectProfile,
 	normalizeProfileName,
@@ -124,6 +127,8 @@ export interface WorkflowUi {
 	info(message: string): void;
 	warn(message: string): void;
 	success(message: string): void;
+	/** Replace a busy message without logging filenames or retaining progress history. */
+	progress?(message: string): void;
 	busy<T>(message: string, operation: () => Promise<T>): Promise<T>;
 }
 
@@ -2283,6 +2288,105 @@ export async function profileWorkflow(ui: WorkflowUi, request: ProfileRequest, o
 			config,
 		);
 	}
+}
+
+/** Backups are always new, private directories. Import creates a separate
+ * library and publishes its configuration only after explicit approval. */
+export async function transferWorkflow(
+	ui: WorkflowUi,
+	mode: 'export' | 'import',
+	options: WorkflowOptions = {},
+	expected?: Pick<RepoLibConfig, 'libraryRoot' | 'worktreeRoot'> | null,
+) {
+	const importing = mode === 'import';
+	let previous: RepoLibConfig | null;
+	try {
+		previous = await loadConfig(options);
+	} catch (error) {
+		if (!(error instanceof ConfigError && error.code === 'CONFIG_NOT_FOUND' && importing)) throw error;
+		previous = null;
+	}
+	if (
+		expected !== undefined &&
+		(previous?.libraryRoot !== expected?.libraryRoot || previous?.worktreeRoot !== expected?.worktreeRoot)
+	)
+		throw new RepoLibError('The workspace changed. Reload before transferring data.');
+	const cwd = await withCwd(options);
+	const choose = async (label: string) => {
+		const input = await ui.text(label);
+		if (!input.trim()) throw new RepoLibError('Choose an existing folder.');
+		return path.resolve(cwd, expandHome(input));
+	};
+	const backup = importing
+		? {
+				root: await choose('Repo Lib backup folder'),
+				worktree: await choose('Existing worktree with matching Git checkouts'),
+			}
+		: undefined;
+	const parent = await choose(
+		importing ? 'Parent folder for the new private library' : 'Private folder to receive the backup',
+	);
+	const destination = path.join(
+		parent,
+		`Repo Lib ${importing ? 'import' : 'backup'} ${new Date().toISOString().slice(0, 10)}-${randomUUID().slice(0, 8)}`,
+	);
+	const plan = await ui.busy('Verifying registered projects, Git indexes and saved files', () =>
+		prepareTransfer(previous, destination, backup, ui.signal),
+	);
+	const {config, entries, sources} = plan.source;
+	const configPath = getConfigPath(options);
+	await assertSafePath(path.dirname(configPath), configPath);
+	if (isPathInside(destination, configPath) || (backup && isPathInside(backup.root, configPath)))
+		throw new RepoLibError('Keep the configuration outside the transfer folders.');
+	await assertConfigOutsideRoots(config, options);
+	const count = entries.length;
+	const label = importing ? 'Import workspace' : 'Export backup';
+	const projectList = config.projects.map(project => JSON.stringify(project)).join(', ');
+	const message = [
+		importing
+			? `Use the backup from “${backup!.root}” with “${config.worktreeRoot}”? Only import backups you trust.`
+			: `Export the registered projects from “${config.libraryRoot}”?`,
+		`New private folder: ${destination}`,
+		`${count} saved files · ${formatBytes(entries.reduce((total, e) => total + Number(e.state.size), 0))} · ${config.profiles?.length ?? 0} profiles including archives.`,
+		`Projects: ${projectList || 'None'}`,
+		...sources.map(([id, url]) => `Restore source for ${JSON.stringify(id)}: ${displayRemoteAddress(url)}`),
+		'Files and restore addresses are plaintext. Keep the folder private. Unregistered files, Git source and unsaved worktree changes are excluded.',
+		...(importing
+			? [
+					'This also selects the backed-up profiles. Review local edits before you restore or refresh files.',
+					`Activate the new library in ${configPath}. No checkout files or Git settings will change.`,
+					...(previous
+						? [
+								`Your existing library stays intact. Its configuration will be saved to ${path.join(destination, 'previous-config.json')}.`,
+							]
+						: []),
+					...(config.schemaVersion === 2
+						? ['This workspace uses version 2. Repo Lib 0.2.0 and earlier cannot open it.']
+						: []),
+				]
+			: []),
+	].join('\n');
+	if (!(await ui.confirm(message, label))) throw new CancelledError('Transfer cancelled before creating any files.');
+	ui.signal?.throwIfAborted();
+	await mkdir(path.dirname(configPath), {recursive: true, mode: 0o700});
+	await using _lock = await lockWorkspace(options);
+	let last = -1;
+	await ui.busy(ui.progress ? 'Rechecking your choices' : 'Copying and verifying private files', () =>
+		applyTransfer(plan, options, ui.signal, done => {
+			const percent = Math.floor((done * 100) / count);
+			if (percent === last) return;
+			last = percent;
+			ui.progress?.(
+				done === count ? 'Verifying the saved copies and Git indexes…' : `Copied ${done} of ${count} files…`,
+			);
+		}),
+	);
+	ui.success(
+		importing
+			? `Imported ${count} files in a new library at “${destination}”. Use Restore to review any worktree changes.`
+			: `Backup verified at “${destination}”. Keep this plaintext folder private.`,
+	);
+	return destination;
 }
 
 export function formatBytes(bytes: number): string {

@@ -1,6 +1,8 @@
 import type {ProfileRequest} from '../src/core/profiles.js';
 import {button, group, icon, node, type Icon} from './elements.js';
-import {reviewPanel, type ReviewPreferences} from './review.js';
+import {reviewPanel} from './review.js';
+import {projectKey, reviewFor, resumeProject, shortcutFor, type SavedSession} from './preferences.js';
+import {Settings, bindingFor} from './settings.js';
 import type {Answer, Command, Outcome, Progress, Prompt, Workspace} from './contracts.js';
 
 const api = window.repoLib;
@@ -16,6 +18,9 @@ if (version.includes('-nightly-')) {
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const titles: Record<Command, string> = {
 	init: 'Set up library',
+	installUpdate: 'Install portable update',
+	exportWorkspace: 'Export workspace',
+	importWorkspace: 'Import workspace',
 	register: 'Add project',
 	clone: 'Clone repository',
 	repository: 'Repository settings',
@@ -42,12 +47,32 @@ let files: string[] = [];
 let profile: Outcome['profile'];
 let feedback: {project: string; title: string; detail: string} | undefined;
 let repository: Outcome['repository'];
-const preferences: ReviewPreferences = {layout: 'Unified', selectAll: true};
-try {
-	preferences.layout = localStorage.getItem('review-layout') === 'Split' ? 'Split' : 'Unified';
-	preferences.selectAll = localStorage.getItem('review-selection') !== 'none';
-} catch {
-	/* Settings still apply to this window when profile storage is unavailable. */
+const settings = new Settings(
+	version,
+	command => launch(command),
+	() => route('settings'),
+);
+let descending = false;
+let pageIndex = 0;
+let lastSession = '';
+function saveSession() {
+	if (!workspace || !settings.preferences.restoreSession || syncing || listing || workspaceError || loadError) return;
+	const projectView = view === 'project' || view === 'remotes';
+	const key = projectView ? projectKey(workspace, project) : '';
+	if (key === undefined) return;
+	const session: SavedSession = {
+		workspace: workspace.key,
+		view: view === 'project' || view === 'remotes' ? view : 'library',
+		project: key,
+		descending,
+		page: pageIndex,
+	};
+	const identity = JSON.stringify(session);
+	if (identity === lastSession) return;
+	lastSession = identity;
+	void api.saveSession(session).catch(() => {
+		lastSession = '';
+	});
 }
 let loadError = '';
 let workspaceError = '';
@@ -88,6 +113,11 @@ function headerBar(title: string, total?: number) {
 	return group('section-head', label);
 }
 function route(next: View) {
+	// A completed dialog refreshes its workspace before closing. It can
+	// discover that another process removed or replaced the open project.
+	if (listing || syncing || active) return;
+	descending = false;
+	pageIndex = 0;
 	view = next;
 	loadError = '';
 	generation++;
@@ -95,17 +125,31 @@ function route(next: View) {
 	render();
 	content.focus({preventScroll: true});
 }
-async function reload() {
+async function reload(resume = false) {
 	if (syncing || listing) return;
 	const ticket = ++generation;
 	try {
 		const next = await api.workspace();
 		if (ticket !== generation) return;
+		const switched = workspace !== null && workspace.key !== next?.key;
+		if (workspace?.key !== next?.key) {
+			pageIndex = 0;
+			descending = false;
+			feedback = undefined;
+		}
 		workspace = next;
 		workspaceError = '';
 		loadError = '';
+		const saved =
+			resume && settings.preferences.restoreSession ? resumeProject(workspace, settings.state.session) : undefined;
+		if (saved) {
+			view = saved.view;
+			project = saved.project;
+			pageIndex = saved.page;
+			descending = saved.descending;
+		}
 		if (view === 'project' || view === 'remotes') {
-			if (!next?.projects.includes(project)) route('library');
+			if (switched || !next?.projects.includes(project)) route('library');
 			else await openProject(project, view);
 		} else render();
 	} catch (error) {
@@ -118,6 +162,10 @@ async function reload() {
 async function openProject(id: string, page: 'project' | 'remotes' = 'project') {
 	if (listing || syncing) return;
 	if (project !== id || page !== 'project') feedback = undefined;
+	if (project !== id || view !== page) {
+		descending = false;
+		pageIndex = 0;
+	}
 	project = id;
 	view = page;
 	profile = undefined;
@@ -164,7 +212,11 @@ function setupPanel() {
 			'muted',
 			'Choose the worktree that holds your Git projects and a separate directory for your private files.',
 		),
-		button('Set up library', () => launch('init'), 'primary', 'plus'),
+		group(
+			'tool-actions',
+			button('Set up library', () => launch('init'), 'primary', 'plus'),
+			button('Import backup…', () => launch('importWorkspace')),
+		),
 	);
 }
 function libraryView() {
@@ -222,11 +274,16 @@ function searchable(title: string, values: string[], item: (s: string) => HTMLEl
 	input.type = 'search';
 	input.placeholder = grid ? 'Find a project' : 'Find a file';
 	input.setAttribute('aria-label', input.placeholder);
-	const search = group('search', icon('search'), input, node('kbd', '', '/'));
-	let reverse = false,
-		page = 0;
+	const search = group(
+		'search',
+		icon('search'),
+		input,
+		node('kbd', '', settings.preferences.shortcuts.find === 'Mod+F' ? '/' : settings.keyLabel('find')),
+	);
+	let reverse = descending,
+		page = pageIndex;
 	const sort = button(
-		'A–Z',
+		reverse ? 'Z–A' : 'A–Z',
 		() => {
 			reverse = !reverse;
 			sort.lastChild!.textContent = reverse ? 'Z–A' : 'A–Z';
@@ -245,6 +302,10 @@ function searchable(title: string, values: string[], item: (s: string) => HTMLEl
 	let matches = ordered;
 	function update() {
 		const size = grid ? 36 : 60;
+		page = Math.max(0, Math.min(page, Math.ceil(matches.length / size) - 1));
+		descending = reverse;
+		pageIndex = input.value ? 0 : page;
+		saveSession();
 		const start = page * size;
 		const visible = reverse
 			? matches.slice(Math.max(0, matches.length - start - size), matches.length - start).reverse()
@@ -396,7 +457,14 @@ function projectView() {
 		heading(
 			projectName(project),
 			location ?? '',
-			button('Repository settings', () => void openProject(project, 'remotes'), '', 'settings'),
+			group(
+				'tool-actions',
+				button('Review defaults', () => {
+					settings.go('general', project);
+					route('settings');
+				}),
+				button('Repository settings', () => void openProject(project, 'remotes'), '', 'settings'),
+			),
 		),
 	);
 	if (listing) {
@@ -509,96 +577,10 @@ function repositoryView() {
 
 function settingsView() {
 	content.append(
-		heading(
-			'Workspace details',
-			'Repo Lib ' + version + ' · The library and worktree used by the desktop app and CLI.',
-		),
+		heading('Workspace details', '', settings.identity()),
+		settings.render(workspace, !workspace && !workspaceError ? setupPanel() : undefined),
 	);
-	const saveStatus = node('p', 'muted preference-status');
-	saveStatus.setAttribute('role', 'status');
-	const preference = (
-		id: string,
-		label: string,
-		choices: string[][],
-		current: string,
-		update: (value: string) => void,
-	) => {
-		const select = node('select');
-		select.id = id;
-		for (const [key, title] of choices) {
-			const option = node('option', '', title!);
-			option.value = key!;
-			select.append(option);
-		}
-		select.value = current;
-		select.onchange = () => {
-			update(select.value);
-			try {
-				localStorage.setItem(id, select.value);
-				saveStatus.textContent = 'Preferences saved.';
-			} catch {
-				saveStatus.textContent = 'Applied for this window. Profile storage is unavailable.';
-			}
-		};
-		const name = node('label', '', label);
-		name.htmlFor = id;
-		return group('detail-line', name, select);
-	};
-	content.append(
-		headerBar('File review defaults'),
-		group(
-			'panel review-settings',
-			preference(
-				'review-layout',
-				'Diff layout',
-				[
-					['Unified', 'Unified'],
-					['Split', 'Side by side'],
-				],
-				preferences.layout,
-				value => {
-					preferences.layout = value === 'Split' ? 'Split' : 'Unified';
-				},
-			),
-			preference(
-				'review-selection',
-				'Initial selection',
-				[
-					['all', 'All files checked'],
-					['none', 'Choose files individually'],
-				],
-				preferences.selectAll ? 'all' : 'none',
-				value => {
-					preferences.selectAll = value === 'all';
-				},
-			),
-			saveStatus,
-		),
-	);
-	if (workspaceError) {
-		problem(workspaceError);
-		return;
-	}
-	if (!workspace) {
-		content.append(setupPanel());
-		return;
-	}
-	content.append(
-		group(
-			'panel',
-			group('detail-line', node('strong', '', 'Library directory'), node('span', 'path', workspace.libraryRoot)),
-			group('detail-line', node('strong', '', 'Worktree directory'), node('span', 'path', workspace.worktreeRoot)),
-			group('detail-line', node('strong', '', 'Projects'), node('span', '', String(workspace.projects.length))),
-		),
-	);
-	content.append(
-		headerBar('Storage'),
-		node(
-			'p',
-			'muted',
-			'The library holds plaintext copies of selected files. Keep its directory private and outside Git.',
-		),
-	);
+	if (workspaceError) problem(workspaceError);
 }
 function messageLine(message: Message) {
 	return node('div', 'message ' + message.level, message.message);
@@ -696,6 +678,12 @@ function render() {
 	else if (view === 'remotes') repositoryView();
 	else if (view === 'settings') settingsView();
 	else activityView();
+	if (listing)
+		for (const action of content.querySelectorAll<HTMLButtonElement>('.page-head button,.back')) action.disabled = true;
+	const notice = $<HTMLButtonElement>('update-notice');
+	notice.disabled = listing || syncing;
+	$('refresh').title = 'Reload workspace · ' + settings.keyLabel('reload');
+	saveSession();
 }
 
 function launch(command: Command, request?: ProfileRequest) {
@@ -792,8 +780,51 @@ async function execute(command: Command, request?: ProfileRequest) {
 	);
 	$('operation-prompt').replaceChildren(counts(outcome));
 	if (outcome.message) $('operation-prompt').append(node('p', 'message', outcome.message));
+	if (outcome.status === 'failed' && !outcome.retryRemote) {
+		const step =
+			command === 'installUpdate'
+				? 'Return to Updates to check again or download the archive from GitHub Releases.'
+				: command === 'pull'
+					? 'Check Repository settings and review any completed Git changes before trying again.'
+					: command === 'importWorkspace' || command === 'exportWorkspace'
+						? 'Check the private folders and matching Git checkouts before retrying.'
+						: 'Review any completed changes, then reload the workspace before trying again.';
+		$('operation-prompt').append(node('p', 'muted help-copy', step));
+	}
 	const done = button('Done', () => void dismiss(), 'primary');
-	$('operation-actions').replaceChildren(done);
+	const actions = $('operation-actions');
+	actions.replaceChildren(done);
+	if (outcome.retryRemote && (command === 'pull' || command === 'clone')) {
+		const retry = button(command === 'pull' ? 'Retry Restore' : 'Start clone again', async () => {
+			retry.disabled = true;
+			const original = workspace?.key;
+			await dismiss();
+			if (
+				workspace?.key === original &&
+				!workspaceError &&
+				!loadError &&
+				(command === 'clone' || (view === 'project' && project === running.project))
+			)
+				launch(command);
+		});
+		actions.prepend(retry);
+	}
+	if (outcome.installed) {
+		const open = async (relaunch: boolean) => {
+			try {
+				await api.openInstalled(relaunch);
+			} catch (error) {
+				$('operation-state').textContent = errorText(error);
+			}
+		};
+		actions.prepend(button('Show in folder', () => void open(false)));
+		if (outcome.installed.compatible)
+			actions.append(button('Open new version and quit', () => void open(true), 'primary'));
+		else
+			$('operation-prompt').append(
+				node('p', 'pending', 'Use a separate workspace for this older version. Your current workspace uses profiles.'),
+			);
+	}
 	done.focus();
 }
 async function dismiss() {
@@ -858,7 +889,7 @@ function showQuestion(prompt: Prompt) {
 				}
 				apply.disabled = selected === 0;
 			},
-			preferences,
+			reviewFor(settings.preferences, projectKey(workspace, active?.project ?? '')),
 		);
 		field.append(review.panel);
 		actions.replaceChildren(selection, cancel, apply);
@@ -944,18 +975,53 @@ modal.addEventListener('cancel', event => {
 	else if (active) void api.cancel();
 });
 document.querySelectorAll<HTMLButtonElement>('[data-view]').forEach(el => {
-	el.onclick = () => route(el.dataset.view as View);
+	el.onclick = () => {
+		if (el.dataset.view === 'settings') settings.go('general');
+		route(el.dataset.view as View);
+	};
 });
 $('refresh').onclick = () => void reload();
+function connection() {
+	const el = $('connection');
+	el.textContent = navigator.onLine ? 'Online' : 'Offline';
+	el.classList.toggle('offline', !navigator.onLine);
+	el.title = navigator.onLine
+		? 'Network connected. Git checks each remote when needed.'
+		: 'No network detected. Local files and local Git remotes remain available.';
+}
+window.addEventListener('online', connection);
+window.addEventListener('offline', connection);
+connection();
 document.addEventListener('keydown', event => {
-	if (modal.open || !['/', 'f'].includes(event.key) || (event.key === 'f' && !event.ctrlKey && !event.metaKey)) return;
-	const target = event.target as HTMLElement;
-	if (event.key === '/' && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
-	const input = content.querySelector<HTMLInputElement>('input[type="search"]');
-	if (input) {
-		event.preventDefault();
-		input.focus();
-		input.select();
+	if (
+		event.defaultPrevented ||
+		event.repeat ||
+		modal.open ||
+		syncing ||
+		listing ||
+		$<HTMLButtonElement>('refresh').disabled
+	)
+		return;
+	const binding = bindingFor(event, settings.state.mac);
+	if (!binding) return;
+	const action = shortcutFor(binding, settings.preferences);
+	if (!action) return;
+	const editing = ['INPUT', 'TEXTAREA', 'SELECT'].includes((event.target as HTMLElement)?.tagName);
+	if (editing && (binding === '/' || action !== 'find')) return;
+	if (action === 'find') {
+		const input = content.querySelector<HTMLInputElement>('input[type="search"]');
+		if (input) {
+			event.preventDefault();
+			input.focus();
+			input.select();
+		}
+		return;
 	}
+	event.preventDefault();
+	if (action === 'reload') void reload();
+	else if (action === 'settings' || action === 'activity' || action === 'library') {
+		if (action === 'settings') settings.go('general');
+		route(action);
+	} else if (view === 'project' && !loadError && !workspaceError && profile) launch(action);
 });
-void reload();
+void settings.start().then(() => reload(true));

@@ -19,6 +19,7 @@ export async function stageDesktop(target) {
 	const compiledFiles = [
 		...[
 			'atomic-file',
+			'backups',
 			'concurrency',
 			'config',
 			'errors',
@@ -37,6 +38,13 @@ export async function stageDesktop(target) {
 		'desktop/preload.cjs',
 		'desktop/contracts.js',
 		'desktop/operations.js',
+		'desktop/preferences.js',
+		'desktop/state.js',
+		'desktop/installer.js',
+		'desktop/releases.js',
+		'desktop/updater.js',
+		'desktop/services.js',
+		'desktop/settings.js',
 		'desktop/diff.js',
 		'desktop/elements.js',
 		'desktop/review.js',

@@ -9,6 +9,12 @@ describe('CLI argument parsing', () => {
 		expect(HELP_TEXT).toContain('repo-lib push [--all]');
 	});
 
+	it.each(['import', 'export'])('requires an interactive workspace %s without arguments or flags', name => {
+		expect(HELP_TEXT).toContain('repo-lib ' + name);
+		expect(parseCliArguments([name])).toEqual({name});
+		expect(() => parseCliArguments([name, 'somewhere'])).toThrow(/positional/);
+		expect(() => parseCliArguments([name, '--all'])).toThrow(/only/);
+	});
 	it('parses version before the empty-command help fallback', () => {
 		expect(parseCliArguments(['--version'])).toEqual({name: 'version'});
 		expect(parseCliArguments(['-v'])).toEqual({name: 'version'});

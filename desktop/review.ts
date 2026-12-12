@@ -3,11 +3,8 @@ import type {Preview} from './contracts.js';
 import {diffText, splitRows, type DiffLine, type TextDiff} from './diff.js';
 import {button, group, icon, node} from './elements.js';
 
-type Layout = 'Unified' | 'Split';
-export interface ReviewPreferences {
-	layout: Layout;
-	selectAll: boolean;
-}
+import type {ReviewPreferences} from './preferences.js';
+type Layout = ReviewPreferences['layout'];
 type Action = 'create' | 'replace' | 'remove';
 const statuses = {create: 'Added', replace: 'Modified', remove: 'Deleted'};
 const escapeControl = (char: string) => '\\u{' + char.codePointAt(0)!.toString(16) + '}';

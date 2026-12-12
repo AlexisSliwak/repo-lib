@@ -6,7 +6,7 @@ Keep local files such as `.env` alongside your Git projects, even after a fresh
 clone. Repo Lib stores the untracked files you select in a separate **library**
 and restores them to the matching project in your **worktree**.
 
-[Stable](https://github.com/AlexisSliwak/repo-lib/releases/latest) · [Nightlies](https://github.com/AlexisSliwak/repo-lib/releases) · [Desktop](#desktop-app) · [Profiles](#environment-profiles) · [CLI quick start](#quick-start) · [Development](#development) · [Builds](#continuous-integration-and-builds)
+[Stable](https://github.com/AlexisSliwak/repo-lib/releases/latest) · [Nightlies](https://github.com/AlexisSliwak/repo-lib/releases) · [Desktop](#desktop-app) · [Profiles](#environment-profiles) · [Backups](#private-workspace-backups) · [CLI quick start](#quick-start) · [Development](#development) · [Builds](#continuous-integration-and-builds)
 
 > [!WARNING]
 > The library is plain, unencrypted storage and may contain passwords, API keys,
@@ -24,7 +24,8 @@ Open the [latest stable release](https://github.com/AlexisSliwak/repo-lib/releas
 or choose a **Nightly** prerelease from [all releases](https://github.com/AlexisSliwak/repo-lib/releases).
 Profiles, change-aware Restore and the new discovery behavior require the nightly
 or a build from current source. The **Nightly** badge identifies prereleases.
-**Workspace details** shows the full version.
+**Workspace details** shows the running version and channel. If your copy has no
+**Updates** tab, download a newer build from Releases to get the in-app updater.
 
 Choose a portable desktop archive under **Assets**. Choose `x64` for Intel
 or AMD processors and `arm64` for Apple silicon or other 64-bit Arm processors.
@@ -45,9 +46,9 @@ Apple notarization. Your system may warn or block launch. You can also
 [build from source](#development). See [Linux sandbox guidance](#continuous-integration-and-builds)
 if the app reports a sandbox error.
 
-An existing CLI library appears on startup. On first use, select **Set up
-library**, choose whether to discover
-existing Git projects, and enter or browse to the library and worktree directories.
+An existing CLI library appears on startup. On first use, choose **Import
+backup** or **Set up library**. Setup asks whether to discover existing Git
+projects and lets you browse to the library and worktree directories.
 
 - **Project library** lists registered Git checkouts. Use **Add project** to
   register an existing checkout. **Clone repository** shows the source and destination
@@ -84,12 +85,98 @@ existing Git projects, and enter or browse to the library and worktree directori
   cancel the private-file review.
 - When a check needs no action, the project shows the result inline.
 - **Session activity** keeps the last 30 operation results in memory for this
-  window. **Workspace details** shows both roots and saves desktop review defaults.
-  Choose a unified or side-by-side diff, and whether to start with all files
-  checked or select them individually. These preferences apply to future reviews on this device.
+  window. Results can include local filenames. The separate diagnostic log
+  omits paths and content.
+- The connection indicator shows the device's network status. Local tools and
+  local Git remotes still work offline. If a remote is unavailable, restore
+  stops before overlaying private files. Check the address, connection or Git
+  credentials. **Retry Restore** rereads the project and requests fresh approval
+  for changes. A failed clone can be started again after checking its destination.
 - Cancelling or closing the window during work asks the current operation to
   stop and waits for cleanup. Once application of an approved plan starts,
   completed removals and copies remain. Expand a result count to see its paths.
+
+### Settings and recovery
+
+Open **Workspace details** in the sidebar.
+
+- **Preferences** sets the diff layout and initial file selection. Choose
+  **All projects** or a project in the drop-down. A project can inherit either
+  setting independently. **Review defaults** inside a project opens its overrides.
+- **Shortcuts** lets you select an action and press a key combination. Press
+  Esc to cancel. Remapping Find replaces its `/` alias. Shortcuts use the same
+  reviews as the buttons.
+- **Resume the last view** reopens the library or selected project with its
+  sort order and page. Searches, file previews, pending approvals and unfinished
+  operations stay closed. Window size, position and maximization follow the
+  available displays.
+- **Restore defaults** asks for confirmation before resetting shortcuts, review
+  settings, project overrides and startup and update preferences. Your projects,
+  profiles, private files and backups stay intact.
+
+Desktop preferences, window state, project identifiers and up to 100 diagnostic
+events live in `repo-lib-desktop.json` in Electron's user data directory.
+Keep `REPO_LIB_CONFIG` separate. On first launch, existing desktop review
+defaults carry over. **Help & logs** lets you read, copy or clear local
+diagnostics and open GitHub to report a bug or suggest an improvement.
+The log contains timestamps, operation names, outcomes and general failure
+categories. Copying it includes the version, OS and architecture. Review anything
+you post. No diagnostics or crash reports are sent automatically.
+
+### Updating the portable app
+
+1. Open **Workspace details → Updates**. Choose **Stable** (the default)
+   or **Nightly** and select **Check now**. A pending switch leaves the
+   running build unchanged. Switching back can offer an older Stable version.
+2. Select **Install in new folder**. Choose a private parent folder outside
+   Git, the workspace, app and app data directories. Review the version,
+   location and any compatibility warning before approving the download.
+3. Choose **Open new version and quit** after verification, or **Show in
+   folder** to open it later. Keep the new folder together and repin any
+   shortcuts. Your previous copy stays in place. Repo Lib blocks relaunch
+   into 0.2.0 with a version 2 workspace.
+
+**Check automatically** is off by default. Enabling it contacts GitHub at
+startup and every six hours while the app runs. **Show update notices**
+controls the in-app indicator independently. A manual check always works
+with both switches off. Each installation requires approval.
+
+Repo Lib selects the release for the running platform and architecture and
+checks the GitHub asset digests and `SHA256SUMS` before extracting. Extraction
+uses the system `tar` on Windows and Linux. macOS also uses `ditto` and
+`codesign`. If verification fails, check the connection and free space, then
+try again or use the [manual download](#desktop-app). Inspect any reported
+unfinished folder before removing it.
+
+### Private workspace backups
+
+> [!WARNING]
+> Backup folders contain plaintext files and restore addresses. Store them
+> privately outside Git. A checksum can detect damage. Only import backups
+> from a source you trust.
+
+1. Choose **Workspace details → Backups → Export backup** and select an
+   existing private folder. Review the projects, restore addresses, file count
+   and destination. Export creates a new dated folder with `repo-lib-backup.json`
+   and `library/`. Keep them together, including hidden files.
+2. Have each registered Git project checked out at its original relative
+   path under the worktree you want to use. Export and import both check every
+   project's index. Resolve tracked copies, missing checkouts or unsafe paths
+   before retrying.
+3. Choose **Import backup**, the dated folder, the worktree and an existing
+   parent for the new private library. Review and approve the change. Repo Lib
+   verifies the copies and switches the active configuration last. The
+   selected profiles come from the backup. **Restore** separately reviews
+   changes to the checkout.
+
+Backups include registered projects, shared files, private overrides, active
+and archived profiles and restore addresses. They exclude unregistered files,
+Git source, unsaved worktree edits, desktop preferences and diagnostics.
+The old library stays in place. When replacing a configuration, import saves
+`previous-config.json` beside the new `library/`. To reopen the former
+workspace, close Repo Lib and point `REPO_LIB_CONFIG` to that file. A failed
+transfer can leave an incomplete private folder. Check the reported location
+before deleting anything.
 
 ### Environment profiles
 
@@ -99,7 +186,7 @@ and desktop use the same active selection. Switching affects private files in
 the current checkout and leaves the Git branch alone.
 
 > [!IMPORTANT]
-> Back up the configuration **and** library together before creating a profile.
+> [Export a workspace backup](#private-workspace-backups) before creating a profile.
 > Confirming the first profile upgrades the whole workspace to configuration
 > version 2. Repo Lib 0.2.0 and older clients cannot open it. To try a nightly in
 > isolation, close the desktop app and choose a separate `REPO_LIB_CONFIG`,
@@ -235,7 +322,7 @@ staging the update. Changed, removed, or unreadable configuration stops the
 command before payload synchronization; newer contents are preserved. Retry
 after other writers have stopped. A remote marker already created remains.
 The desktop and CLI share a short write lock beside the configuration during
-registration, Git fast-forwards, sync writes and profile updates. An interrupted operation can
+registration, Git fast-forwards, sync writes, profile updates and backup transfers. An interrupted operation can
 leave an empty `.sync-lock` directory. Close other instances, inspect the
 worktree, active profile and saved copies, then remove only that empty
 directory if no writer is running. Git clients and external editors do not use
@@ -331,6 +418,22 @@ If configuration saving fails after the library directory is created, that
 directory and its contents are preserved. The command reports its location and
 fails; inspect the preserved files before retrying. A non-empty library still
 cannot be used as an initialization destination.
+
+### `repo-lib export` and `repo-lib import`
+
+These interactive commands cover the whole workspace. Run either from any
+directory in a terminal. Both use the same [backup checks and confirmation](#private-workspace-backups)
+as the desktop. Provide directories at the prompts.
+
+```sh
+repo-lib export
+repo-lib import
+```
+
+Export asks for an existing destination parent. Import asks for the backup,
+an existing worktree with matching checkouts and a parent for the new library.
+You can import before setup. To try a backup without changing your usual
+configuration, use a new `REPO_LIB_CONFIG` path outside the managed roots.
 
 ### `repo-lib add <path...>`
 
@@ -706,9 +809,13 @@ display on Linux (`xvfb-run -a pnpm run desktop:test`). Native file pickers are 
 this check. It exercises clone and remote switching against local bare repositories,
 review preferences across reload, partial approval of private-file changes,
 current and incoming Git revisions, and profile switching with shared files.
+It also tests both update channels with a simulated GitHub feed, redacted
+logs, retry after a failed remote check, a backup round trip and reopening
+the project in a second Electron process.
 
 Package verification installs the tarball once in a temporary project with the
-same pnpm pin, then exercises help, listing and skipped-file output there.
+same pnpm pin, then exercises help, listing, profiles, skipped-file output
+and rejection of redirected backup prompts there.
 It may need registry access. The failure-cleanup test disables Corepack downloads.
 On Windows, verification invokes the active pnpm launcher or Corepack directly
 so shell expansion cannot change filenames. Without either launcher, run the
@@ -729,7 +836,9 @@ dependency advisories. After all four checks pass, six native packaging jobs
 build x64 and arm64 on Windows, macOS and Linux. Each compares the packaged
 code with a fresh staging directory and exercises the desktop workflow. On
 macOS, CI also extracts the ZIP, verifies the signature and architecture,
-and launches the bundled executable with a disposable profile.
+and launches the bundled executable with a disposable profile. Before upload,
+each native job passes its release archive through the portable updater offline,
+verifies the installed resources and checks that a changed app cannot relaunch.
 
 For a development build, open a successful `main` run and download the artifact
 for your platform. Artifacts expire after seven days. The Linux x64 artifact
@@ -761,11 +870,15 @@ reports, private files and local configuration out of Git.
 - `desktop/main.ts` owns the native window, file dialogs and IPC.
   `desktop/preload.cts` exposes the desktop API to a sandboxed renderer.
   `desktop/operations.ts` adapts workflow prompts and cancellation.
+  `desktop/services.ts` connects local preferences, diagnostics and help to the
+  renderer. `desktop/updater.ts` manages checks and offers. `desktop/installer.ts`
+  extracts verified downloads into a new portable app directory.
   `scripts/stage-desktop.mjs` lists the runtime files included in desktop builds.
 
 - `src/cli.tsx` dispatches commands. `src/ui/` owns interactive rendering,
   prompts, and line output for listings and redirected commands.
 - `src/core/workflows.ts` owns command decisions through `WorkflowUi`.
+- `src/core/backups.ts` verifies and transfers private workspaces.
 - `src/core/profiles.ts` resolves shared and profile-specific files.
   `src/core/profile-files.ts` checks snapshots and recovers interrupted switches.
 - `src/core/git.ts` owns Git subprocesses and parsing, including tracked and

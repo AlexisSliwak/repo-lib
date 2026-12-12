@@ -6,6 +6,7 @@ export type CliCommand =
 	| {name: 'help'}
 	| {name: 'version'}
 	| {name: 'init'}
+	| {name: 'export' | 'import'}
 	| {name: 'push'; all: boolean}
 	| {name: 'pull'}
 	| {name: 'add'; paths: string[]}
@@ -47,6 +48,8 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 
 	switch (name) {
 		case 'init':
+		case 'export':
+		case 'import':
 		case 'pull':
 		case 'list': {
 			if (positionals.length > 0) {
@@ -91,6 +94,8 @@ export const HELP_TEXT = `repo-lib — keep untracked project files in a local l
 
 Usage:
   repo-lib init
+  repo-lib export
+  repo-lib import
   repo-lib add <path...>
   repo-lib push [--all]
   repo-lib pull
@@ -107,6 +112,8 @@ Usage:
 
 Commands:
   init          Configure the library/worktree pair
+  export        Create a private backup of registered projects and profiles
+  import        Verify a backup and activate it in a separate library
   add           Add explicit untracked files or directories
   push          Update payload paths already present in the library
   push --all    Also add new, non-ignored untracked files

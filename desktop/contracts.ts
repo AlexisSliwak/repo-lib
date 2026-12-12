@@ -1,8 +1,13 @@
+import type {DesktopState, Preferences, SavedSession} from './preferences.js';
+import type {UpdateStatus} from './updater.js';
 import type {ProfileRequest, ProfileView} from '../src/core/profiles.js';
 import type {RepositoryInfo, ReviewContents, SelectOption, SyncReview, SyncSummary} from '../src/core/workflows.js';
 
 export const commands = [
 	'init',
+	'installUpdate',
+	'exportWorkspace',
+	'importWorkspace',
 	'register',
 	'clone',
 	'repository',
@@ -22,6 +27,9 @@ export interface Workspace {
 	libraryRoot: string;
 	worktreeRoot: string;
 	projects: string[];
+	key: string;
+	projectKeys: string[];
+	usesProfiles: boolean;
 }
 export type Question =
 	| {kind: 'text'; message: string; placeholder: string; initial?: string}
@@ -35,16 +43,43 @@ export type Progress =
 	| {kind: 'message'; level: 'info' | 'warn' | 'success'; message: string}
 	| {kind: 'busy'; message: string}
 	| {kind: 'prompt'; prompt: Prompt};
+// Closed vocabulary for diagnostics. Never record raw causes or user input.
+export const failureReasons = [
+	'network or ref',
+	'authentication',
+	'git',
+	'diverged',
+	'disk full',
+	'permissions',
+	'missing Git',
+	'partial output',
+] as const;
+export type FailureReason = (typeof failureReasons)[number];
 export interface Outcome {
+	reason?: FailureReason;
 	status: 'completed' | 'cancelled' | 'failed';
 	message?: string;
+	retryRemote?: boolean;
 	files?: string[];
 	profile?: ProfileView;
 	project?: string;
 	summary?: SyncSummary;
 	repository?: RepositoryInfo;
+	installed?: {version: string; directory: string; compatible: boolean};
 }
+export type SupportPage = 'report' | 'suggest' | 'guide' | 'releases';
 export interface DesktopApi {
+	settings(layout?: string | null, selection?: string | null): Promise<DesktopState>;
+	savePreferences(preferences: Preferences): Promise<DesktopState>;
+	resetPreferences(): Promise<DesktopState | null>;
+	saveSession(session: SavedSession): Promise<void>;
+	updateStatus(): Promise<UpdateStatus>;
+	checkUpdates(): Promise<void>;
+	dismissUpdate(): Promise<void>;
+	openInstalled(relaunch: boolean): Promise<void>;
+	onUpdate(listener: (state: UpdateStatus) => void): () => void;
+	support(page: SupportPage): Promise<void>;
+	diagnostics(action: 'read' | 'copy' | 'clear'): Promise<string>;
 	workspace(): Promise<Workspace | null>;
 	run(command: Command, project?: string, request?: ProfileRequest): Promise<Outcome>;
 	answer(id: number, value: Answer): Promise<boolean>;

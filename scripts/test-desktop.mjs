@@ -29,21 +29,25 @@ try {
 	await writeFile(path.join(project, '.gitignore'), '*.env\n');
 	await writeFile(path.join(project, 'notes.env'), 'original test data\n');
 	execFileSync('git', ['add', '.gitignore'], {cwd: project, env});
-	const child = spawn(
-		electron,
-		[`--user-data-dir=${path.join(scratch, 'profile')}`, path.join(root, 'tests/desktop/smoke.mjs')],
-		{
-			stdio: 'inherit',
-			env,
-			windowsHide: true,
-		},
-	);
-	const timer = setTimeout(() => child.kill(), 90_000);
-	try {
-		const [status] = await once(child, 'exit');
-		if (status !== 0) throw new Error(`Desktop smoke test exited with status ${status}.`);
-	} finally {
-		clearTimeout(timer);
+	// The second process verifies shutdown flushing, window recovery and
+	// session restoration from the same isolated profile.
+	for (const mode of ['first', 'resume']) {
+		const child = spawn(
+			electron,
+			[`--user-data-dir=${path.join(scratch, 'profile')}`, path.join(root, 'tests/desktop/smoke.mjs')],
+			{
+				stdio: 'inherit',
+				env: {...env, REPO_LIB_TEST_MODE: mode},
+				windowsHide: true,
+			},
+		);
+		const timer = setTimeout(() => child.kill(), 90_000);
+		try {
+			const [status] = await once(child, 'exit');
+			if (status !== 0) throw new Error(`Desktop smoke test exited with status ${status}.`);
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 } finally {
 	await rm(scratch, {recursive: true, force: true, maxRetries: 5, retryDelay: 150});

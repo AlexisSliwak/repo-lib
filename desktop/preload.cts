@@ -2,6 +2,21 @@ import type {DesktopApi} from './contracts.js';
 // Sandboxed preloads can require Electron but cannot import local runtime modules.
 const {contextBridge, ipcRenderer} = require('electron') as typeof import('electron');
 const api: DesktopApi = {
+	settings: (layout, selection) => ipcRenderer.invoke('repo:settings', layout, selection),
+	savePreferences: preferences => ipcRenderer.invoke('repo:savePreferences', preferences),
+	resetPreferences: () => ipcRenderer.invoke('repo:resetPreferences'),
+	saveSession: value => ipcRenderer.invoke('repo:session', value),
+	updateStatus: () => ipcRenderer.invoke('repo:updateStatus'),
+	checkUpdates: () => ipcRenderer.invoke('repo:checkUpdates'),
+	dismissUpdate: () => ipcRenderer.invoke('repo:dismissUpdate'),
+	openInstalled: relaunch => ipcRenderer.invoke('repo:openInstalled', relaunch),
+	onUpdate: listener => {
+		const receive = (_event: Electron.IpcRendererEvent, value: Parameters<typeof listener>[0]) => listener(value);
+		ipcRenderer.on('repo:update', receive);
+		return () => ipcRenderer.removeListener('repo:update', receive);
+	},
+	support: page => ipcRenderer.invoke('repo:support', page),
+	diagnostics: action => ipcRenderer.invoke('repo:diagnostics', action),
 	workspace: () => ipcRenderer.invoke('repo:workspace'),
 	run: (command, project, request) => ipcRenderer.invoke('repo:run', command, project, request),
 	answer: (id, value) => ipcRenderer.invoke('repo:answer', id, value),

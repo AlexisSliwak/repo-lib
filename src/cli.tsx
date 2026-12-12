@@ -30,11 +30,14 @@ async function main(args: readonly string[]): Promise<number> {
 	}
 
 	const workflow = async (ui: WorkflowUi) => {
-		const {addWorkflow, initWorkflow, listWorkflow, profileWorkflow, pullWorkflow, pushWorkflow} =
+		const {addWorkflow, initWorkflow, transferWorkflow, listWorkflow, profileWorkflow, pullWorkflow, pushWorkflow} =
 			await import('./core/workflows.js');
 		switch (command.name) {
 			case 'init':
 				return initWorkflow(ui);
+			case 'export':
+			case 'import':
+				return transferWorkflow(ui, command.name);
 			case 'add':
 				return addWorkflow(ui, command.paths);
 			case 'push':

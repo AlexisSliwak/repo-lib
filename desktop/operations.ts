@@ -1,5 +1,6 @@
 import {isReviewSelection, type ReadReviewFile, type WorkflowUi} from '../src/core/workflows.js';
-import {CancelledError} from '../src/core/errors.js';
+import {GitCommandError} from '../src/core/git.js';
+import {CancelledError, RecoveryRequiredError} from '../src/core/errors.js';
 import {workflowFailure} from '../src/ui/workflow-failure.js';
 import type {Answer, Outcome, Preview, Progress, Prompt, Question} from './contracts.js';
 
@@ -105,6 +106,7 @@ export class Operations {
 			},
 			warn: message => this.emit({kind: 'message', level: 'warn', message}),
 			success: message => this.emit({kind: 'message', level: 'success', message}),
+			progress: message => this.emit({kind: 'busy', message}),
 			busy: async (message, operation) => {
 				signal.throwIfAborted();
 				this.emit({kind: 'busy', message});
@@ -122,8 +124,61 @@ export class Operations {
 				signal.throwIfAborted();
 				return {status: 'completed', ...data};
 			} catch (error) {
+				if (!signal.aborted && error instanceof GitCommandError) {
+					// stderr can include credential-bearing URLs and untrusted remote output.
+					// Only these commands fail before an approved worktree update.
+					if (['ls-remote', 'fetch', 'clone'].includes(error.args[0] ?? '')) {
+						const auth = /authenticat|permission denied|could not read username|publickey/iu.test(
+							error.stderr.toString(),
+						);
+						return {
+							status: 'failed',
+							retryRemote: true,
+							reason: auth ? 'authentication' : 'network or ref',
+							message: auth
+								? 'Git could not sign in. Check your SSH agent or Git credential helper, then try again.'
+								: 'Git could not reach the requested branch. Check your connection, the address and branch, then try again.',
+						};
+					}
+					if (error.args[0] === 'rev-list' && error.message.startsWith('The local and upstream branches have diverged'))
+						return {
+							status: 'failed',
+							reason: 'diverged',
+							message: 'The branches have diverged. Resolve them in Git, then retry Restore.',
+						};
+					return {
+						status: 'failed',
+						reason: 'git',
+						message:
+							'Git could not complete the operation. Check the repository status and your permissions, then reload the project.',
+					};
+				}
+				if (!signal.aborted && error instanceof Error && 'code' in error) {
+					if (error.code === 'ENOSPC')
+						return {
+							status: 'failed',
+							reason: 'disk full',
+							message: 'Storage is full. Free some space and review any completed changes before retrying.',
+						};
+					if (error.code === 'EACCES' || error.code === 'EPERM')
+						return {
+							status: 'failed',
+							reason: 'permissions',
+							message: 'Access was denied. Check folder permissions and close apps using the files before retrying.',
+						};
+					if (error.code === 'ENOENT' && error.message.includes('spawn git'))
+						return {
+							status: 'failed',
+							reason: 'missing Git',
+							message: 'Git is unavailable. Install Git, make sure it is on PATH and reopen Repo Lib.',
+						};
+				}
 				const failure = workflowFailure(error, signal);
-				return {status: failure.code === 130 ? 'cancelled' : 'failed', message: failure.message};
+				return {
+					status: failure.code === 130 ? 'cancelled' : 'failed',
+					message: failure.message,
+					...(error instanceof RecoveryRequiredError && {reason: 'partial output' as const}),
+				};
 			} finally {
 				this.previewController?.abort();
 				await this.previewFinished;

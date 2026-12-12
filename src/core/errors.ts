@@ -8,6 +8,9 @@ export class RepoLibError extends Error {
 	}
 }
 
+/** A cancelled operation may leave a partial output the user must know about. */
+export class RecoveryRequiredError extends RepoLibError {}
+
 export class UsageError extends RepoLibError {
 	constructor(message: string, options?: ErrorOptions) {
 		super(message, 2, options);

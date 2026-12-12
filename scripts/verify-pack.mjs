@@ -60,7 +60,7 @@ try {
 	await writeFile(path.join(projectRoot, 'package.json'), smokeManifest, 'utf8');
 	run(pnpmCommand(), ['add', '--ignore-scripts', tarballPath], projectRoot);
 	const smoke = run(pnpmCommand(), ['exec', 'repo-lib', '--help'], projectRoot, smokeEnv);
-	if (!smoke.stdout.includes('repo-lib')) {
+	if (!['repo-lib export', 'repo-lib import', 'repo-lib push'].every(line => smoke.stdout.includes(line))) {
 		throw new Error('Packaged CLI help did not run successfully.');
 	}
 	await writeFile(path.join(libraryProject, '.env'), 'PACKAGED_SMOKE=1\n', 'utf8');
@@ -131,6 +131,18 @@ try {
 	const active = cli('list');
 	if (!active.includes('• .env') || !active.includes('• staging-only') || active.includes('PACKAGED_PROFILE'))
 		throw new Error('Packaged CLI did not list the expected shared and private file names.');
+	// Redirected input must never supply implicit approval for a transfer.
+	for (const mode of ['export', 'import']) {
+		const blocked = run(
+			pnpmCommand(),
+			['exec', 'repo-lib', mode],
+			projectRoot,
+			{...smokeEnv, REPO_LIB_CONFIG: configPath},
+			1,
+		);
+		if (!blocked.stdout.includes('requires an interactive terminal'))
+			throw new Error('Packaged CLI failed to request explicit transfer approval.');
+	}
 	// Deliver exactly the archive installed above. Never replace a previous build.
 	if (destination) await copyFile(tarballPath, destination, constants.COPYFILE_EXCL);
 	process.stdout.write(`Verified ${report.filename} (${report.files.length} files).\n`);
@@ -138,7 +150,7 @@ try {
 	await rm(temporaryRoot, {force: true, recursive: true});
 }
 
-function run(command, args, cwd, env = smokeEnv) {
+function run(command, args, cwd, env = smokeEnv, expectedStatus = 0) {
 	const result = spawnSync(command.executable, [...command.prefix, ...args], {
 		cwd,
 		encoding: 'utf8',
@@ -149,7 +161,7 @@ function run(command, args, cwd, env = smokeEnv) {
 	if (result.error) {
 		throw result.error;
 	}
-	if (result.status !== 0) {
+	if (result.status !== expectedStatus) {
 		throw new Error(`${command.label} ${args.join(' ')} failed.\n${result.stdout ?? ''}${result.stderr ?? ''}`);
 	}
 	return result;

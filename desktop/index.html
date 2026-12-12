@@ -17,12 +17,12 @@
 			<div class="brand"><i data-icon="layers"></i><span>Repo Lib</span></div>
 			<div class="side-label">Workspace</div>
 			<nav aria-label="Workspace">
-				<button class="nav-item" data-view="library"><i data-icon="library"></i>Project library</button>
-				<button class="nav-item" data-view="activity"><i data-icon="activity"></i>Session activity</button>
+				<button disabled class="nav-item" data-view="library"><i data-icon="library"></i>Project library</button>
+				<button disabled class="nav-item" data-view="activity"><i data-icon="activity"></i>Session activity</button>
 			</nav>
 			<nav id="project-nav" aria-label="Projects" hidden></nav>
 			<div class="side-bottom">
-				<button class="nav-item" data-view="settings"><i data-icon="settings"></i>Workspace details</button>
+				<button disabled class="nav-item" data-view="settings"><i data-icon="settings"></i>Workspace details</button>
 				<div class="local"><i data-icon="drive"></i><span id="library-location">Local workspace</span></div>
 			</div>
 		</aside>
@@ -31,9 +31,13 @@
 				<div class="crumb">
 					<i data-icon="layers"></i><span>Workspace</span><b>/</b><strong id="breadcrumb">Project library</strong>
 				</div>
-				<button id="refresh" class="icon-button" aria-label="Reload workspace" title="Reload workspace">
-					<i data-icon="refresh"></i>
-				</button>
+				<div class="top-tools">
+					<button disabled type="button" id="update-notice" class="button small" hidden>Update available</button>
+					<span id="connection" role="status"></span>
+					<button disabled id="refresh" class="icon-button" aria-label="Reload workspace" title="Reload workspace">
+						<i data-icon="refresh"></i>
+					</button>
+				</div>
 			</header>
 			<main id="content" tabindex="-1" aria-label="Workspace content">
 				<p class="muted">Opening your library…</p>

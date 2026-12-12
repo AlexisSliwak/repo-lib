@@ -1,4 +1,4 @@
-import {app, BrowserWindow, dialog, ipcMain, Menu, session} from 'electron';
+import {app, BrowserWindow, dialog, ipcMain, Menu, screen, session} from 'electron';
 import path from 'node:path';
 import {homedir} from 'node:os';
 import {fileURLToPath, pathToFileURL} from 'node:url';
@@ -9,6 +9,7 @@ import {isProfileRequest} from '../src/core/profiles.js';
 import {projectPaths} from '../src/core/projects.js';
 import {
 	addWorkflow,
+	transferWorkflow,
 	initWorkflow,
 	projectFilesWorkflow,
 	profileWorkflow,
@@ -20,23 +21,28 @@ import {
 	configureRemoteWorkflow,
 	repositoryInfoWorkflow,
 } from '../src/core/workflows.js';
-import {commands, type Command, type Workspace} from './contracts.js';
+import {commands, type Command, type Progress, type Workspace} from './contracts.js';
 import {Operations} from './operations.js';
+import {windowFrame, workspaceWithKeys} from './state.js';
+import {startServices} from './services.js';
 
 // Payload may itself be an .asar file. Use native filesystem semantics for the unpacked app.
 process.noAsar = true;
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const page = pathToFileURL(path.join(directory, 'index.html')).href;
 let window: BrowserWindow | undefined;
+let quitting = false;
 let displayed: Workspace | null = null;
-const operations = new Operations(event => {
+let services: Awaited<ReturnType<typeof startServices>>;
+function send(event: Progress) {
 	if (window && !window.webContents.isDestroyed()) window.webContents.send('repo:progress', event);
-});
+}
+const operations = new Operations(send);
 
 async function readWorkspace(): Promise<Workspace | null> {
 	try {
-		const {worktreeRoot, libraryRoot, projects} = await loadConfig();
-		return {worktreeRoot, libraryRoot, projects};
+		const config = await loadConfig();
+		return workspaceWithKeys(config, config.schemaVersion === 2);
 	} catch (error) {
 		if (error instanceof ConfigError && error.code === 'CONFIG_NOT_FOUND') return null;
 		throw error;
@@ -48,6 +54,12 @@ async function run(command: Command, project: unknown, request: unknown) {
 	const owner = window!;
 	return operations.run(
 		async ui => {
+			if (command === 'installUpdate') return services.install(ui);
+			if (command === 'exportWorkspace' || command === 'importWorkspace') {
+				await transferWorkflow(ui, command === 'exportWorkspace' ? 'export' : 'import', {cwd: homedir()}, displayed);
+				if (command === 'importWorkspace') displayedProfiles.clear();
+				return {};
+			}
 			const current = await readWorkspace();
 			if (command === 'init') {
 				if (current) throw new Error('A library is already configured. Reload the workspace.');
@@ -153,12 +165,14 @@ function trusted(event: Electron.IpcMainInvokeEvent) {
 }
 
 function createWindow() {
+	const {store} = services;
+	const areas = () => [
+		screen.getPrimaryDisplay().workArea,
+		...screen.getAllDisplays().map(display => display.workArea),
+	];
 	const win = new BrowserWindow({
 		title: 'Repo Lib',
-		width: 1220,
-		height: 820,
-		minWidth: 840,
-		minHeight: 580,
+		...windowFrame(store.frame, areas()),
 		backgroundColor: '#17181c',
 		show: false,
 		autoHideMenuBar: true,
@@ -176,25 +190,62 @@ function createWindow() {
 	win.webContents.on('will-navigate', event => event.preventDefault());
 	win.webContents.on('will-attach-webview', event => event.preventDefault());
 	win.webContents.on('render-process-gone', () => {
+		void store.note('renderer', 'failed');
 		void operations.cancel();
 	});
-	let closing = false;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const remember = () => {
+		clearTimeout(timer);
+		if (!win.isDestroyed() && !win.isMinimized() && !win.isFullScreen())
+			void store.frameChanged({...win.getNormalBounds(), maximized: win.isMaximized()});
+	};
+	const schedule = () => {
+		clearTimeout(timer);
+		timer = setTimeout(remember, 300);
+	};
+	win.on('resize', schedule);
+	win.on('move', schedule);
+	win.on('maximize', schedule);
+	win.on('unmaximize', schedule);
+	const fit = () => {
+		if (win.isDestroyed() || win.isFullScreen()) return;
+		const {minWidth, minHeight, ...bounds} = windowFrame(
+			{...win.getNormalBounds(), maximized: win.isMaximized()},
+			areas(),
+		);
+		win.setMinimumSize(minWidth, minHeight);
+		if (!win.isMaximized()) win.setBounds(bounds);
+	};
+	screen.on('display-removed', fit);
+	screen.on('display-metrics-changed', fit);
+	let closing = false,
+		readyToClose = false;
 	win.on('close', event => {
-		if (operations.running) {
-			event.preventDefault();
-			if (!closing) {
-				closing = true;
-				void operations.cancel()?.finally(() => {
-					if (!win.isDestroyed()) win.close();
-				});
-			}
-		}
+		if (readyToClose) return;
+		event.preventDefault();
+		if (closing) return;
+		closing = true;
+		remember();
+		void (async () => {
+			await operations.cancel();
+			await store.flush();
+			readyToClose = true;
+			if (quitting) app.quit();
+			else if (!win.isDestroyed()) win.close();
+		})();
 	});
 	win.on('closed', () => {
+		clearTimeout(timer);
+		screen.removeListener('display-removed', fit);
+		screen.removeListener('display-metrics-changed', fit);
 		window = undefined;
 		displayed = null;
+		displayedProfiles.clear();
 	});
-	win.once('ready-to-show', () => win.show());
+	win.once('ready-to-show', () => {
+		if (store.frame?.maximized) win.maximize();
+		win.show();
+	});
 	void win.loadURL(page);
 }
 
@@ -202,11 +253,21 @@ app.setName('Repo Lib');
 if (!app.requestSingleInstanceLock()) {
 	app.quit();
 } else {
+	app.on('before-quit', () => {
+		quitting = true;
+	});
 	app.on('second-instance', () => {
 		if (window?.isMinimized()) window.restore();
 		window?.focus();
 	});
-	app.whenReady().then(() => {
+	app.whenReady().then(async () => {
+		services = await startServices(
+			trusted,
+			() => window,
+			() => displayed,
+			() => operations.running,
+			send,
+		);
 		session.defaultSession.setPermissionRequestHandler((_wc, _permission, respond) => respond(false));
 		session.defaultSession.setPermissionCheckHandler(() => false);
 		Menu.setApplicationMenu(
@@ -222,7 +283,10 @@ if (!app.requestSingleInstanceLock()) {
 		ipcMain.handle('repo:run', (event, command, project, request) => {
 			trusted(event);
 			if (!commands.includes(command)) throw new Error('Unknown desktop command.');
-			return run(command, project, request);
+			return run(command, project, request).then(result => {
+				void services.store.note(command, result.status, result.reason);
+				return result;
+			});
 		});
 		ipcMain.handle('repo:answer', (event, id, value) => {
 			trusted(event);

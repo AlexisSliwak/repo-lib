@@ -1,0 +1,59 @@
+// Exercise the actual updater on each native runner without networking,
+// launching a second instance or pointing it at a real workspace.
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {createReadStream} from 'node:fs';
+import {appendFile, mkdtemp, realpath, rm, stat} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {Readable} from 'node:stream';
+import {installRelease} from '../desktop-out/app/desktop/installer.js';
+import {platformAsset, releaseChannel} from '../desktop-out/app/desktop/releases.js';
+import {output} from './stage-desktop.mjs';
+import {verifyDesktop} from './verify-desktop.mjs';
+
+const [archive, version] = process.argv.slice(2);
+const name = platformAsset(version, process.platform, process.arch);
+if (path.basename(archive) !== name) throw new Error('Updater verification needs the native portable archive.');
+const root = await realpath(await mkdtemp(path.join(tmpdir(), 'repo-lib-updater-')));
+try {
+	const hash = createHash('sha256');
+	for await (const chunk of createReadStream(archive)) hash.update(chunk);
+	const digest = hash.digest('hex');
+	const manifest = digest + ' *' + name + '\n';
+	const metadata = {
+		version,
+		channel: releaseChannel(version),
+		archive: {name, url: 'archive', size: (await stat(archive)).size, digest},
+		sums: {
+			url: 'sums',
+			name: 'SHA256SUMS',
+			size: manifest.length,
+			digest: createHash('sha256').update(manifest).digest('hex'),
+		},
+	};
+	const installed = await installRelease(
+		metadata,
+		root,
+		[],
+		AbortSignal.timeout(180000),
+		() => {},
+		async url => {
+			if (url === 'sums') return new Response(manifest);
+			if (url !== 'archive') throw new Error('Unexpected update request.');
+			return new Response(Readable.toWeb(createReadStream(archive)));
+		},
+	);
+	const binary = await installed.executable();
+	const resources =
+		process.platform === 'darwin'
+			? path.join(path.dirname(binary), '..', 'Resources', 'app')
+			: path.join(path.dirname(binary), 'resources', 'app');
+	await verifyDesktop(path.join(output, 'app'), resources);
+	// Modifying only the disposable installation must also block relaunch.
+	await appendFile(path.join(resources, 'desktop', 'renderer.js'), '\n');
+	await assert.rejects(installed.executable(), /installed files changed/u);
+	console.log(`Verified installation from ${name}.`);
+} finally {
+	await rm(root, {force: true, recursive: true, maxRetries: 5, retryDelay: 100});
+}

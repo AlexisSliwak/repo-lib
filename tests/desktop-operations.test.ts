@@ -4,6 +4,7 @@ import {expect, it} from 'vitest';
 import {Operations} from '../desktop/operations.js';
 import type {Progress, Prompt} from '../desktop/contracts.js';
 import {registerWorkflow, pushWorkflow, listWorkflow} from '../src/core/workflows.js';
+import {GitCommandError} from '../src/core/git.js';
 import {AtomicCleanupError} from '../src/core/atomic-file.js';
 import {createSandbox, FakeUi, initRepository} from './helpers.js';
 import {registerProjects} from './workflow-fixture.js';
@@ -152,3 +153,41 @@ it.each(['register', 'list', 'push'] as const)(
 		await expect(stat(path.join(sandbox.library, 'child'))).rejects.toMatchObject({code: 'ENOENT'});
 	},
 );
+
+it.each([
+	['ls-remote', 'authentication failed', /SSH agent/u, true],
+	['fetch', 'unknown host', /connection/u, true],
+	['clone', 'permission denied', /credential helper/u, true],
+	['-c', 'local conflict', /repository status/u, false],
+	['config', 'cannot lock', /repository status/u, false],
+] as const)('redacts Git details and only suggests safe retries after %s', async (command, reason, action, retry) => {
+	const {operations, messages} = session();
+	const secret = 'https://user:secret@example.invalid/private';
+	const result = await operations.run(async () => {
+		throw new GitCommandError('/private', [command, secret], {
+			exitCode: 128,
+			stdout: Buffer.from(secret),
+			stderr: Buffer.from(reason + ' ' + secret),
+		});
+	});
+	expect(result.status).toBe('failed');
+	expect(result.message).toMatch(action);
+	expect(Boolean(result.retryRemote)).toBe(retry);
+	expect(JSON.stringify([messages, result])).not.toMatch(/private|secret|example\.invalid/u);
+});
+
+it.each([
+	['ENOSPC', 'write', /free some space/iu],
+	['EACCES', 'read', /permissions/u],
+	['EPERM', 'rename', /permissions/u],
+	['ENOENT', 'spawn git', /install Git/iu],
+] as const)('gives actionable recovery for %s and avoids leaking error paths', async (code, action, advice) => {
+	const {operations} = session();
+	const result = await operations.run(async () => {
+		throw Object.assign(new Error(action + ' /private/.env'), {code});
+	});
+	expect(result.status).toBe('failed');
+	expect(result.message).toMatch(advice);
+	expect(result.message).not.toContain('private');
+	expect(result.retryRemote).toBeUndefined();
+});

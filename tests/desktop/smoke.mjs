@@ -5,6 +5,7 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {app, BrowserWindow, dialog} from 'electron';
+import {checkDesktopControls} from './controls.mjs';
 
 // The parent owns this temporary synthetic configuration. Never launch the harness against a user workspace.
 const scratch = process.env.REPO_LIB_TEST_ROOT;
@@ -52,6 +53,22 @@ async function smoke() {
 			`{const e=document.querySelector('#question-value'); e.value=${JSON.stringify(value)}; e.dispatchEvent(new Event('input'));}`,
 		);
 		await click('Continue', 'dialog button');
+	}
+	if (process.env.REPO_LIB_TEST_MODE === 'resume') {
+		await until(
+			"document.querySelector('main h1')?.textContent==='field-notes' && document.querySelector('.profile-select')?.value==='Preview'",
+		);
+		assert.equal(await run("!!document.querySelector('dialog[open]')"), false);
+		const saved = JSON.parse(await readFile(path.join(scratch, 'bounds.json'), 'utf8'));
+		const {width, height} = win.getNormalBounds();
+		assert.ok(
+			Math.abs(saved.width - width) < 3 && Math.abs(saved.height - height) < 3,
+			'Restore the previous normal window size',
+		);
+		assert.equal(await readFile(filename, 'utf8'), 'STAGE=staging\n');
+		console.log('Desktop restart verified with the saved project, profile and window size.');
+		app.quit();
+		return;
 	}
 	await until(
 		"document.querySelector('main h1')?.textContent === 'Project library' && !!document.querySelector('.setup-panel')",
@@ -472,10 +489,26 @@ async function smoke() {
 	);
 	await click('Session activity');
 	assert.equal(await run("document.querySelector('main').innerText.includes('STAGE=staging')"), false);
+	await checkDesktopControls({
+		win,
+		scratch,
+		run,
+		until,
+		click,
+		input,
+		version,
+		backup,
+		selectFolder: folder => {
+			selection = [folder];
+		},
+	});
+	win.setSize(900, 620);
+	await until('window.innerWidth <= 905');
+	await writeFile(path.join(scratch, 'bounds.json'), JSON.stringify(win.getNormalBounds()));
 	console.log(
 		'Electron window verified: profiles, shared and private files, protected switching, current branch, reviewed fast-forward, clone, multiple remotes, upstream switching, saved review defaults, registration, nested isolation, unified and split diffs, partial approval, filtered and paginated selections, cancellation, restore, no-op, history, search and sort.',
 	);
-	app.exit(0);
+	app.quit();
 }
 async function expectMissing(file) {
 	await assert.rejects(readFile(file), {code: 'ENOENT'});

@@ -1,4 +1,7 @@
 const paths = {
+	keys: 'M3 5h18v14H3z M6 9h.1 M10 9h.1 M14 9h.1 M18 9h.1 M6 12h.1 M10 12h.1 M14 12h.1 M18 12h.1 M8 15h8',
+	help: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M9 9a3 3 0 1 1 4 2.8c-1 .4-1 1-1 2 M12 17h.1',
+	external: 'M14 4h6v6 M20 4l-9 9 M10 5H4v15h15v-6',
 	library: 'M3 7h6l2 2h10v10H3z M4 7V5h6l2 2h7v2',
 	layers: 'm3 8 9-4 9 4-9 4z M3 12l9 4 9-4 M3 16l9 4 9-4',
 	activity: 'M3 12h4l3-7 4 14 3-7h4',

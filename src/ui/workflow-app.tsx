@@ -84,6 +84,7 @@ export function WorkflowApp({
 			info: message => append('info', message),
 			warn: message => append('warning', message),
 			success: message => append('success', message),
+			progress: setBusyLabel,
 			busy: async <T,>(message: string, operation: () => Promise<T>) => {
 				cancellation.current.signal.throwIfAborted();
 				setBusyLabel(message);

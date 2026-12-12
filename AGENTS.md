@@ -31,6 +31,11 @@ publish real library payload. See [README.md](README.md) for command semantics.
   A switch is a single reviewed change. Protect unsaved edits, check the index
   and saved versions again, update the selection last and report failed recovery.
   Review tracked cleanup by scope, including inactive and archived copies.
+- A backup contains plaintext. Review the projects, restore addresses and
+  destination. Include shared, inactive and archived copies. Check the matching
+  Git indexes and verify contents before activating a separate imported library.
+  Preserve the former configuration and library. Never restore into a checkout
+  as a side effect of import. Report private folders left by interrupted work.
 - Remote-backed `pull` requires clean tracked state, an attached branch, and a
   matching upstream URL. Desktop Restore checks the live branch and requests
   Git approval only for a genuine incoming fast-forward. Preserve local-ahead
@@ -45,6 +50,18 @@ publish real library payload. See [README.md](README.md) for command semantics.
 - Desktop clone reserves a new checkout and mirrored library entry. Keep each
   project's approved restore URL independent of its named Git remotes. Changing
   a branch upstream requires a separate confirmation and must preserve HEAD.
+- Keep desktop preferences separate from workspace data. Reset must preserve
+  projects, profiles and payload. Scope overrides to the workspace and project.
+  Reopen only an existing view within the available displays. Shortcuts, retries
+  and session recovery must never replay approvals or bypass a fresh review.
+- Keep diagnostic events local and allowlisted. Exclude paths, URLs, file contents,
+  input and raw errors. Require opt-in for any telemetry or crash reporting and
+  stop sending when permission is withdrawn.
+- Default update checks to Stable. Keep background checks opt-in, notifications
+  independent and manual checks available. Show the running build until a
+  switch completes. Resolve trusted release assets in the main process, verify
+  checksums and require approval before installing in a fresh directory.
+  Preserve the running copy and block an incompatible workspace relaunch.
 - Keep Git execution shell-free and file replacement in the shared safety
   helpers. Preserve portable path handling and Windows behavior. Keep workflow
   decisions in [src/core/workflows.ts](src/core/workflows.ts), behind `WorkflowUi`,
@@ -102,8 +119,9 @@ license, and package metadata. Preserve [package verification](scripts/verify-pa
 Keep desktop files on the [staging allowlist](scripts/stage-desktop.mjs) and
 verify packaged resources with [the desktop verifier](scripts/verify-desktop.mjs).
 For packaging changes, run `pnpm run desktop:package` and
-`pnpm run desktop:test:packaged` with a real or virtual display. Keep the Windows,
-macOS and Linux x64/arm64 packaging jobs. Windows builds are unsigned and
+`pnpm run desktop:test:packaged` with a real or virtual display. Exercise both
+channels and the [offline installation check](scripts/verify-update.mjs) when
+update delivery changes. Keep the Windows, macOS and Linux x64/arm64 packaging jobs. Windows builds are unsigned and
 macOS builds use ad hoc signing without notarization. The manual
 [draft workflow](.github/workflows/release.yml) promotes checked stable artifacts
 for the same `main` commit. Review assets before publishing a stable version.

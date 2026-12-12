@@ -39,6 +39,29 @@ Ubuntu CI AppArmor profile is scoped to the exact test executable and that
 neither the packaged app nor the smoke test disables Chromium sandboxing.
 The npm CLI has its own package allowlist.
 
+Trace `desktop/settings.ts` through `desktop/services.ts` and `desktop/state.ts`.
+Use `tests/desktop-state.test.ts` and `tests/desktop/controls.mjs` to check
+legacy settings, project-specific review defaults, rebinding, corrupt preferences,
+reset and a fresh process on a changed display. Can reopening a session expose
+previews, replay an approval or select a project from another workspace? Check
+offline Git failures, credential redaction and a fresh preflight on retry.
+
+Follow a channel change through `desktop/updater.ts`, `desktop/releases.ts`
+and `desktop/installer.ts`. Check Stable defaults, automatic checks disabled
+on first use, independent notices, stale responses and actual native download
+selection. Verify metadata, redirects, checksums and archive paths before
+extraction. Exercise cancellation, directory replacement, incompatible profiles
+and changes before relaunch. Use `tests/desktop-updates.test.ts` and the offline
+archive install in `scripts/verify-update.mjs`. Keep all test installs isolated.
+
+Trace `transferWorkflow` into `src/core/backups.ts` using `tests/backups.test.ts`.
+Can a manifest redirect the library, a nested checkout cross ownership, or a
+changed index admit tracked bytes? Compare shared, private and archived data,
+empty projects, binary files and restore sources through a round trip. Change
+a source after approval and cancel during copying. Verify the old configuration
+and library survive, no checkout is written, and any partial private folder is
+reported even when cancellation owns the exit code.
+
 | Area | Source and contract | Investigation and evidence |
 | --- | --- | --- |
 | Initialization and registration | `src/core/workflows.ts`: `initWorkflow`, `activeProject`; `src/core/markers.ts`; `src/core/git.ts`: `discoverGitRepositories` | Follow plaintext warning, empty destination validation, discovery, remote selection/local-only choice, existing-directory publication or new-directory staging rename, config save, and cleanup on failure. Does cancellation or save failure preserve pre-existing state? No payload should be imported. Compare lazy registration in add/push/pull's `activeProject` with strict resolution in list and README's registration claims. Use `tests/workflows.test.ts` initialization/registration cases and `tests/markers.test.ts`. |
@@ -453,7 +476,9 @@ with a dash; terminate get-url options before the name in discovery and pull
 preflight. `tests/git-remote-name-options.test.ts` covers real fast-forwards
 with names such as `--push` and `--all`. Exercise exact remote, branch and merge-ref names with significant Unicode spaces.
 
-There is no dedicated telemetry exporter or logging pipeline. Operational messages flow through `WorkflowUi`. Prompt-capable commands use `WorkflowApp` and Ink when stdin and stdout are both terminals. All listings and commands with either stream redirected use `runLineWorkflow`. Check that each filename is written once, a redirected confirmation exits with a visible error, and a closed output pipe reports to stderr after cleanup. Exercise the final write and cancellation with `tests/line-workflow.test.ts`. Both use the same workflow failure and cancellation status mapping. Usage and bootstrap errors go to stderr in `src/cli.tsx`. Check a narrow captured output with the installed CLI. Follow filesystem/Git exceptions through `errorMessage` and error classes. `GitCommandError` retains stdout/stderr and uses stderr in its message; verify whether URLs, private paths, or payload could appear in diagnostics before exporting evidence.
+No telemetry is sent. Compare the desktop's in-memory activity with the bounded, local diagnostic log. Trace `DesktopStore.note` through storage, display, copy and confirmed clearing. Inject synthetic errors and malformed saved entries. Verify that raw text, paths, addresses, profile names and file contents cannot reach diagnostics or support links.
+
+Operational messages flow through `WorkflowUi`. Prompt-capable commands use `WorkflowApp` and Ink when stdin and stdout are both terminals. All listings and commands with either stream redirected use `runLineWorkflow`. Check that each filename is written once, a redirected confirmation exits with a visible error, and a closed output pipe reports to stderr after cleanup. Exercise the final write and cancellation with `tests/line-workflow.test.ts`. Both use the same workflow failure and cancellation status mapping. Usage and bootstrap errors go to stderr in `src/cli.tsx`. Check a narrow captured output with the installed CLI. Follow filesystem/Git exceptions through `errorMessage` and error classes. `GitCommandError` retains stdout/stderr and uses stderr in its message; verify whether URLs, private paths, or payload could appear in diagnostics before exporting evidence.
 
 Check busy-label cleanup in `finally`, duplicate workflow prevention, cancellation without an active prompt, and whether `WorkflowUi.signal` reaches Git pulls and filesystem checkpoints. Verify the final visible result corresponds to completed work; absent messages do not prove no files changed. FakeUi checks establish core decisions, while rendered frames and packaged process checks cover different boundaries. If interactive timing or another OS cannot be tested, name that gap.
 
@@ -463,7 +488,7 @@ Commands run from the repository root. Source of truth: package.json scripts, RE
 
 For focused evidence, select relevant existing test files through the test script, for example `pnpm test tests/workflows.test.ts tests/git.test.ts` or `pnpm test tests/filesystem.test.ts tests/config-projects.test.ts`. The script runs Vitest; these selections are identified commands, not prior execution evidence.
 
-`pnpm run check` runs the project gates from AGENTS.md and CI. It runs `pnpm run format:check`, `pnpm run lint`, `pnpm run typecheck`, `pnpm test`, `pnpm run coverage`, `pnpm run build`, `pnpm run pack:verify` and `pnpm run desktop:build`. Use the read-only formatting check during audits. Build recreates dist and prepack also builds. Package verification packs into a temporary directory, installs the tarball, and runs version, help, listing, profile and skipped-file smoke checks with synthetic config. CI also runs `pnpm audit --audit-level high` on Ubuntu with Node 24. Inspect security overrides in pnpm-workspace.yaml and revalidate advisory reachability before calling an affected development package an exploitable application defect. Installation and dependency audits can need registry access even though Git workflow tests use local remotes. Report environmental failures separately from product defects.
+`pnpm run check` runs the project gates from AGENTS.md and CI. It runs `pnpm run format:check`, `pnpm run lint`, `pnpm run typecheck`, `pnpm test`, `pnpm run coverage`, `pnpm run build`, `pnpm run pack:verify` and `pnpm run desktop:build`. Use the read-only formatting check during audits. Build recreates dist and prepack also builds. Package verification packs into a temporary directory, installs the tarball, and runs version, help, listing, profile, skipped-file and non-interactive transfer checks with synthetic config. CI also runs `pnpm audit --audit-level high` on Ubuntu with Node 24. Inspect security overrides in pnpm-workspace.yaml and revalidate advisory reachability before calling an affected development package an exploitable application defect. Installation and dependency audits can need registry access even though Git workflow tests use local remotes. Report environmental failures separately from product defects.
 
 Trace the frozen install through `.github/actions/setup/action.yml` and CI. Verify that Windows, macOS and Linux x64/arm64 packaging waits for the complete test matrix. Check native targets and archive contents in `scripts/archive-desktop.sh`, including ad hoc signature verification and launch of the extracted Mac app. Only main uploads development archives and checksums. Check that `pnpm run pack:verify --output <archive.tgz>` exports only a verified tarball and preserves an existing destination.
 

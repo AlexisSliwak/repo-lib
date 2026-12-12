@@ -70,6 +70,8 @@ case "$platform" in
     ;;
 esac
 
+node scripts/verify-update.mjs "$archive" "$version"
+
 cd delivery
 if [[ "$platform" == darwin ]]; then
   shasum -a 256 -b repo-lib-* > SHA256SUMS
