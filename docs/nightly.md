@@ -1,5 +1,6 @@
 ## In this nightly
 
+- **Desktop installers** add Repo Lib to Start, Applications or the Linux applications menu. Quit the app and run a newer installer to update that copy.
 - **Check projects** finds differences locally. Pin projects, filter by **Needs review** or use **Ctrl/Cmd+K** to search projects, checked filenames and actions.
 - **Stored files** shows the active profile, scope and local status of each file. Choose **Compare** or **View saved** to inspect a file privately, then start a fresh review for it. The review counts checked files hidden by a filter or on other pages.
 - Choose **Dark**, **Light** or **System** under **Workspace details → Preferences**. The sidebar keeps common actions accessible in small windows.
@@ -13,4 +14,4 @@
 
 **Before creating your first profile**, export a workspace backup and keep the entire folder private. Creating a profile upgrades the configuration to version 2 for the whole workspace. Repo Lib 0.2.0 and older clients cannot open it. You can try this build with a separate `REPO_LIB_CONFIG`, worktree and library.
 
-Windows builds are unsigned. macOS 13 or later is required. The Mac apps are ad hoc signed and have no notarization. Only run builds from a source you trust.
+macOS 13 or later is required. Only run builds from a source you trust.

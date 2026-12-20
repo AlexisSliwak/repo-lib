@@ -5,12 +5,7 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {isDeepStrictEqual} from 'node:util';
 import {isNightly} from './nightly.mjs';
-
-const platforms = [
-	['linux', 'linux', 'tar.gz'],
-	['win32', 'windows', 'zip'],
-	['darwin', 'macos', 'zip'],
-];
+import {releaseFiles} from './release-assets.mjs';
 
 async function assertEntries(directory, names, type) {
 	const entries = await readdir(directory, {withFileTypes: true});
@@ -26,13 +21,7 @@ export async function prepareRelease(builds, destination, sha, version) {
 		throw new Error('Expected a full commit SHA and a stable or matching nightly release version.');
 	}
 	const artifacts = new Map();
-	for (const [platform, label, extension] of platforms) {
-		for (const arch of ['x64', 'arm64']) {
-			const files = [`repo-lib-${version}-${label}-${arch}.${extension}`];
-			if (platform === 'linux' && arch === 'x64') files.push(`repo-lib-${version}-cli.tgz`);
-			artifacts.set(`repo-lib-${platform}-${arch}-${sha}`, files);
-		}
-	}
+	for (const [target, files] of releaseFiles(version)) artifacts.set(`repo-lib-${target}-${sha}`, files);
 	await assertEntries(builds, artifacts.keys(), 'isDirectory');
 	const verified = new Map();
 	for (const [artifact, names] of artifacts) {

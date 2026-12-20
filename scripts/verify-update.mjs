@@ -3,24 +3,29 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {createReadStream} from 'node:fs';
-import {appendFile, mkdtemp, realpath, rm, stat} from 'node:fs/promises';
+import {appendFile, mkdtemp, readFile, readdir, realpath, rm, stat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {Readable} from 'node:stream';
 import {installRelease} from '../desktop-out/app/desktop/installer.js';
 import {platformAsset, releaseChannel} from '../desktop-out/app/desktop/releases.js';
+import {releaseFiles} from './release-assets.mjs';
 import {output} from './stage-desktop.mjs';
 import {verifyDesktop} from './verify-desktop.mjs';
 
 const [archive, version] = process.argv.slice(2);
 const name = platformAsset(version, process.platform, process.arch);
 if (path.basename(archive) !== name) throw new Error('Updater verification needs the native portable archive.');
+// Check the native job's actual downloads and multi-file checksum list before upload.
+const directory = path.dirname(archive);
+const files = releaseFiles(version).get(`${process.platform}-${process.arch}`);
+assert.deepEqual((await readdir(directory)).sort(), [...files, 'SHA256SUMS'].sort());
+const manifest = await readFile(path.join(directory, 'SHA256SUMS'));
 const root = await realpath(await mkdtemp(path.join(tmpdir(), 'repo-lib-updater-')));
 try {
 	const hash = createHash('sha256');
 	for await (const chunk of createReadStream(archive)) hash.update(chunk);
 	const digest = hash.digest('hex');
-	const manifest = digest + ' *' + name + '\n';
 	const metadata = {
 		version,
 		channel: releaseChannel(version),

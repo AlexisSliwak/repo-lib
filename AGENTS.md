@@ -130,8 +130,11 @@ verify packaged resources with [the desktop verifier](scripts/verify-desktop.mjs
 For packaging changes, run `pnpm run desktop:package` and
 `pnpm run desktop:test:packaged` with a real or virtual display. Exercise both
 channels and the [offline installation check](scripts/verify-update.mjs) when
-update delivery changes. Keep the Windows, macOS and Linux x64/arm64 packaging jobs. Windows builds are unsigned and
-macOS builds use ad hoc signing without notarization. The manual
+update delivery changes. Keep the Windows, macOS and Linux x64/arm64 packaging jobs.
+Verify native installers and the portable archives used by existing updaters.
+Keep both channels' installer links and expected files in
+[the release asset list](scripts/release-assets.mjs). Windows and macOS installers
+are unsigned. Mac apps use ad hoc signing without notarization. The manual
 [draft workflow](.github/workflows/release.yml) promotes checked stable artifacts
 for the same `main` commit. Review assets before publishing a stable version.
 The [nightly workflow](.github/workflows/nightly.yml) checks every 30 minutes
@@ -142,7 +145,7 @@ and repeat eligibility checks before publishing. Keep checks and packaging read-
 Require a current commit, the complete matrix and verified uploads before
 publishing a nightly. Preserve the stable Latest link and keep
 [the release notes](docs/nightly.md) current. Keep local audits, private payload
-and generated archives out of the index.
+and generated installers and archives out of the index.
 
 ## PR communication
 

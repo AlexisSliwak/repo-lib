@@ -70,6 +70,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          node scripts/release-assets.mjs "$VERSION" > "$RUNNER_TEMP/release-notes.md"
           gh release create "v$VERSION" "$RUNNER_TEMP/release/"* \
             --target "$GITHUB_SHA" --draft --title "Repo Lib $VERSION" \
-            --notes "[Downloads and setup]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/v$VERSION/README.md#desktop-app)"
+            --notes-file "$RUNNER_TEMP/release-notes.md"

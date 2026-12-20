@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Repo Lib
+Comment=Manage private files alongside Git projects
+Exec="/opt/repo-lib/Repo Lib"
+Icon=/opt/repo-lib/resources/app/desktop/assets/icon.png
+Terminal=false
+Categories=Development;RevisionControl;

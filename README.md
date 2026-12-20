@@ -28,22 +28,30 @@ badge identifies prereleases.
 **Workspace details** shows the running version and channel. If your copy has no
 **Updates** tab, download a newer build from Releases to get the in-app updater.
 
-Choose a portable desktop archive under **Assets**. Choose `x64` for Intel
-or AMD processors and `arm64` for Apple silicon or other 64-bit Arm processors.
+Choose your installer in the release's **Desktop installers** table. Use
+`x64` for Intel or AMD processors and `arm64` for Apple silicon or other
+64-bit Arm processors. Older releases may only have portable archives.
 
-| System | Filename ending | After extraction |
+| System | Filename ending | Install and open |
 | --- | --- | --- |
-| Windows | `windows-x64.zip` or `windows-arm64.zip` | Keep the folder together and run `Repo Lib.exe`. |
-| macOS | `macos-arm64.zip` or `macos-x64.zip` | Move `Repo Lib.app` to Applications and open it. |
-| Linux | `linux-x64.tar.gz` or `linux-arm64.tar.gz` | Preserve executable permissions and run `./"Repo Lib"` inside the extracted folder. |
+| Windows | `windows-x64.exe` or `windows-arm64.exe` | Run Setup for your account, then open **Repo Lib** from Start. |
+| macOS | `macos-arm64.pkg` or `macos-x64.pkg` | Open the package, follow Installer and launch **Repo Lib** from Applications. |
+| Debian / Ubuntu | `linux-x64.deb` or `linux-arm64.deb` | Open the package in your software installer, then launch **Repo Lib** from the applications menu. |
+| Fedora | `linux-x64.rpm` or `linux-arm64.rpm` | Open the package in Software, then launch **Repo Lib** from the applications menu. |
 
-Before extracting, compare the archive's SHA-256 digest to its line in the
+Before running the installer, compare its SHA-256 digest with its line in the
 release's `SHA256SUMS`. Use `sha256sum` on Linux or in Git Bash, or `shasum -a 256`
-on macOS, followed by the downloaded filename. The `cli.tgz` asset is for
-the command line. GitHub's source archives require a build.
+on macOS, followed by the downloaded filename. The ZIP and tar.gz files under
+**Assets** support portable installations and in-app updates. The `cli.tgz`
+asset is for the command line. GitHub's source archives require a build.
 
-Windows builds are unsigned. The Mac app requires macOS 13 or later, has an ad hoc signature and lacks
-Apple notarization. Your system may warn or block launch. You can also
+For a portable copy or an older release, extract the matching ZIP or tar.gz
+and keep the folder together. Open `Repo Lib.exe` on Windows, `Repo Lib.app`
+on macOS or `./"Repo Lib"` inside the extracted Linux folder.
+
+The Windows and macOS installers are unsigned. The Mac app requires macOS 13
+or later, has an ad hoc signature and lacks Apple notarization. Your system
+may warn or block installation or launch. You can also
 [build from source](#development). See [Linux sandbox guidance](#continuous-integration-and-builds)
 if the app reports a sandbox error.
 
@@ -166,7 +174,14 @@ The log contains timestamps, operation names, outcomes and general failure
 categories. Copying it includes the version, OS and architecture. Review anything
 you post. No diagnostics or crash reports are sent automatically.
 
-### Updating the portable app
+### Updating the app
+
+To update the copy in your system's application menu, quit Repo Lib and run
+the new installer for your platform. Stable and Nightly use the same install
+location. Your workspace and desktop preferences are stored separately.
+
+To keep the running copy and try another build in a separate folder, use
+the in-app updater. It handles the download and extraction for you.
 
 1. Open **Workspace details → Updates**. Choose **Stable** (the default)
    or **Nightly** and select **Check now**. A pending switch leaves the
@@ -884,10 +899,12 @@ with Node.js 22 and 24. Each job also exercises the Electron window. Ubuntu
 on Node.js 24 runs `pnpm audit --audit-level high` to catch high and critical
 dependency advisories. After all four checks pass, six native packaging jobs
 build x64 and arm64 on Windows, macOS and Linux. Each compares the packaged
-code with a fresh staging directory and exercises the desktop workflow. On
-macOS, CI also extracts the ZIP, verifies the signature and architecture,
-and launches the bundled executable with a disposable profile. Before upload,
-each native job passes its release archive through the portable updater offline,
+code with a fresh staging directory and exercises the desktop workflow.
+Windows CI runs Setup in a temporary directory, compares the installed files
+and uninstalls the app. macOS CI expands the package, checks the app signature
+and architecture, and launches the bundled executable with a disposable profile.
+Linux CI checks both package formats, the launcher and the installed files.
+Before upload, each job passes its portable archive through the updater offline,
 verifies the installed resources and checks that a changed app cannot relaunch.
 
 For a development build, open a successful `main` run and download the artifact
@@ -896,8 +913,10 @@ also contains the verified CLI package. Extract the outer artifact and run
 `sha256sum -c SHA256SUMS` or `shasum -a 256 -c SHA256SUMS` in its directory.
 Check that every file reports `OK`. Ordinary CI runs never publish releases.
 
-On Linux, a sandbox error at startup can mean the host restricts user namespaces.
-Follow [Chromium's Linux sandbox guidance](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)
+The Linux packages install to `/opt/repo-lib`. They include Electron's root-owned
+setuid `chrome-sandbox` helper for hosts that restrict user namespaces. The
+portable archive keeps the helper unprivileged. If the app reports a sandbox error,
+follow [Chromium's Linux sandbox guidance](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)
 for your system. CI loads an AppArmor profile for the exact Electron test
 executable on each temporary Ubuntu runner. It leaves the system-wide setting
 and the portable application's files unchanged.
@@ -910,7 +929,18 @@ pnpm run desktop:package
 pnpm run desktop:test:packaged
 ```
 
-The output is under `desktop-out/releases/`. You can also specify a platform
+The output is under `desktop-out/releases/`. To build the installers, updater
+archive and checksums for the host, run the following in Bash after the steps
+above. It requires a fresh `delivery/` path. Windows uses Inno Setup 6.3+ and
+7-Zip, macOS uses `pkgbuild` and `pkgutil`, and Ubuntu uses `dpkg-deb`, `rpm`,
+`rpm2cpio`, `cpio` and `desktop-file-utils`. Linux x64 also verifies and
+exports the CLI package.
+
+```sh
+bash scripts/archive-desktop.sh "$(node -p process.platform)" "$(node -p process.arch)"
+```
+
+For an unpacked build, you can also specify a platform
 and architecture, for example `pnpm run desktop:package win32 x64`. The smoke
 test uses the host platform and architecture. Keep build products, audit
 reports, private files and local configuration out of Git.
@@ -983,8 +1013,9 @@ including forced runs.
 The workflow stamps `<version>-nightly-<UTC date and time>-g<short commit>`
 into disposable build checkouts and reuses the full CI matrix. Only the final
 publication job can write releases. It checks the current `main` revision,
-verifies the six native builds and CLI, uploads a draft, and compares all eight
-file sizes and SHA-256 digests with GitHub before publishing a prerelease.
+verifies the eight installers, six updater archives and CLI, uploads a draft,
+and compares all 16 file sizes and SHA-256 digests with GitHub before publishing
+a prerelease.
 The stable **Latest** link and npm stay unchanged. If publication stops after an
 upload, inspect the draft and run logs before retrying. Keep
 [the nightly notes](docs/nightly.md) current for the next set of downloads.
@@ -996,9 +1027,10 @@ upload, inspect the draft and run logs before retrying. Keep
 2. Open [Draft release](https://github.com/AlexisSliwak/repo-lib/actions/workflows/release.yml),
    choose **Run workflow** on `main` and enter that ID. The workflow accepts only
    successful CI builds of the same commit from this repository. If the artifacts
-   have expired, run CI again. It verifies all six archives and the CLI package
-   before creating a draft for `v<version>` with a combined `SHA256SUMS`.
-3. Review the draft's target, eight assets, checksums and release notes. Include
+   have expired, run CI again. It verifies all eight installers, six updater
+   archives and the CLI package before creating a draft for `v<version>` with
+   a combined `SHA256SUMS`.
+3. Review the draft's target, 16 assets, checksums and installer links. Include
    the signing limitations and any compatibility changes. Select **Publish release**
    when ready. This leaves npm unchanged.
 
