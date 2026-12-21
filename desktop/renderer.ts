@@ -1,7 +1,15 @@
 import type {ProfileRequest} from '../src/core/profiles.js';
-import {button, group, icon, node, iconButton, visiblePath, type Icon} from './elements.js';
+import {button, group, icon, node, iconButton, syncButton, visiblePath, type Icon} from './elements.js';
 import {reviewPanel, openComparison, type ReviewTarget} from './review.js';
-import {fileBrowser, initialPage, listView, projectIcon} from './catalog.js';
+import {
+	fileBrowser,
+	filterTabs,
+	initialPage,
+	listView,
+	projectIcon,
+	projectStatus,
+	type FilterOption,
+} from './catalog.js';
 import {quickSwitcher, type Choice} from './switcher.js';
 import {projectKey, reviewFor, resumeProject, shortcutFor, type SavedSession} from './preferences.js';
 import {Settings, bindingFor} from './settings.js';
@@ -61,6 +69,7 @@ let inspection: Outcome['inspection'];
 const checks = new Map<string, ProjectCheck | null>();
 let lastScan = '';
 let browserPage = initialPage();
+let projectLayout: 'grid' | 'list' = 'grid';
 let profile: Outcome['profile'];
 let feedback: {project: string; title: string; detail: string} | undefined;
 let repository: Outcome['repository'];
@@ -118,9 +127,9 @@ const errorText = (e: unknown) =>
 const base = (value: string) => value.split(/[\\/]/).filter(Boolean).at(-1) ?? value;
 const projectName = (id: string) => (id === '.' ? base(workspace?.worktreeRoot ?? '.') : base(id));
 
-function heading(title: string, lead: string, action?: HTMLElement) {
-	const text = group('', node('h1', '', title));
-	if (lead) text.append(node('p', 'lead', lead));
+function heading(title: string | HTMLElement, lead: string | HTMLElement, action?: HTMLElement) {
+	const text = group('', typeof title === 'string' ? node('h1', '', title) : title);
+	if (lead) text.append(typeof lead === 'string' ? node('p', 'lead', lead) : lead);
 	const el = group('page-head', text);
 	if (action) el.append(action);
 	return el;
@@ -205,13 +214,18 @@ async function reload(resume = false) {
 		render();
 	}
 }
-async function openProject(id: string, page: 'project' | 'remotes' = 'project', query?: string, full = false) {
+async function openProject(
+	id: string,
+	page: 'project' | 'remotes' = 'project',
+	{query, full, attention}: {query?: string; full?: boolean; attention?: boolean} = {},
+) {
 	if (listing || syncing) return;
 	if (project !== id || page !== 'project') feedback = undefined;
 	++generation;
-	if (project !== id || view !== page || query !== undefined) {
+	if (project !== id || view !== page || query !== undefined || attention) {
 		browserPage = initialPage();
 		browserPage.query = query ?? '';
+		if (attention) browserPage.filter = 'attention';
 	}
 	project = id;
 	view = page;
@@ -247,31 +261,41 @@ function setupPanel() {
 	const logo = node('img', 'archive-art');
 	logo.src = './assets/archive.png';
 	logo.alt = '';
-	const text = group(
-		'setup-copy',
-		node('span', 'eyebrow', 'Local file library'),
-		node('h2', '', 'Keep the files Git leaves out.'),
-		node(
-			'p',
-			'muted',
-			'Save files like .env and local settings in a separate folder. Bring them back after a fresh clone, or switch versions with profiles.',
-		),
-		group(
-			'tool-actions',
-			button('Set up library', () => launch('init'), 'primary', 'plus'),
-			button('Import backup…', () => launch('importWorkspace')),
-		),
-	);
-	const tip = (glyph: Icon, title: string, description: string) =>
-		group('setup-step', icon(glyph), group('', node('strong', '', title), node('p', 'muted', description)));
+	const choice = (label: string, help: string, command: 'init' | 'importWorkspace', glyph: Icon) => {
+		const control = button('', () => launch(command), 'setup-choice');
+		control.append(
+			group('tile-icon', icon(glyph)),
+			group('', node('strong', '', label), node('span', '', help)),
+			icon('right'),
+		);
+		control.setAttribute('aria-label', label);
+		control.setAttribute('aria-description', help);
+		return control;
+	};
 	return group(
 		'setup-panel',
-		group('setup-intro', text, logo),
+		group('setup-art', logo),
+		node(view === 'library' ? 'h1' : 'h2', '', 'Keep the files Git leaves out.'),
+		node('p', 'muted', 'Save .env files and local settings outside Git so you can restore them after a fresh clone.'),
 		group(
-			'setup-steps',
-			tip('archive', 'Choose a private library', 'Use a folder outside Git. Copies are stored unencrypted.'),
-			tip('folder', 'Choose a worktree', 'The folder that holds your Git projects.'),
-			tip('checkCircle', 'Review your files', 'Setup only registers projects. You choose what to save.'),
+			'setup-choices',
+			choice(
+				'Set up library',
+				'Choose your projects folder and a library. You’ll add files after setup.',
+				'init',
+				'plus',
+			),
+			choice(
+				'Import backup…',
+				'Open a workspace backup as a new library. Your checkouts stay untouched.',
+				'importWorkspace',
+				'archive',
+			),
+		),
+		group(
+			'setup-warning',
+			icon('alert'),
+			'Files are stored unencrypted. Keep your library private and outside every Git checkout.',
 		),
 	);
 }
@@ -311,7 +335,9 @@ function pinButton(id: string, pinned: boolean, update?: () => void) {
 				if (update) update();
 				else control.replaceWith(pinButton(id, !pinned));
 				const next = Array.from(content.querySelectorAll<HTMLButtonElement>('.pin')).find(el => el.dataset.key === key);
-				next?.focus({preventScroll: true});
+				(next ?? content.querySelector<HTMLButtonElement>('.condition-tab[aria-pressed=true]'))?.focus({
+					preventScroll: true,
+				});
 				announce(settings.state.warning || (pinned ? 'Project unpinned' : 'Project pinned'));
 			});
 		},
@@ -326,21 +352,10 @@ function clearFilters() {
 	render();
 	content.querySelector<HTMLInputElement>('input[type="search"]')?.focus();
 }
+
 function libraryView() {
-	content.append(
-		heading(
-			'Project library',
-			workspace ? 'Private files for your Git projects, stored on this device.' : '',
-			workspace
-				? group(
-						'tool-actions',
-						button('Clone repository', () => launch('clone'), '', 'restore'),
-						button('Add project', () => launch('register'), 'primary', 'plus'),
-					)
-				: undefined,
-		),
-	);
 	if (workspaceError) {
+		content.append(heading('Project library', ''));
 		problem(workspaceError);
 		return;
 	}
@@ -348,8 +363,14 @@ function libraryView() {
 		content.append(setupPanel());
 		return;
 	}
+	const actions = group(
+		'tool-actions',
+		button('Clone repository', () => launch('clone'), 'link', 'git'),
+		button('Add project', () => launch('register'), workspace.projects.length ? '' : 'primary', 'plus'),
+	);
 	if (!workspace.projects.length) {
 		content.append(
+			heading('Project library', '', actions),
 			note(
 				'Add your first project',
 				'Choose a Git project inside your worktree. Registering it leaves your files untouched.',
@@ -358,38 +379,35 @@ function libraryView() {
 		return;
 	}
 	const {projects, activeProfiles} = workspace;
-	const names = new Map(projects.map((id, i) => [id, activeProfiles[i]!]));
-	const checked = projects.filter(id => checks.has(id));
-	const attention = new Set(checked.filter(id => checks.get(id)?.attention || checks.get(id) === null));
-	if (!checked.length && browserPage.filter === 'attention') browserPage.filter = 'all';
-	const scan = button('Check projects', () => void checkProjects(), 'small', 'scan');
+	const profiles = new Map(projects.map((id, i) => [id, activeProfiles[i]!]));
+	const pinned = pinnedProjects();
+	const attention = new Set<string>();
+	const inSync = new Set<string>();
+	let unavailable = 0;
+	for (const [id, check] of checks) {
+		if (check === null) unavailable++;
+		if (check === null || check.attention) attention.add(id);
+		else if (check.files.length) inSync.add(id);
+	}
+	const scanned = checks.size - unavailable;
+	const unchecked = projects.length - checks.size;
+	const scan = button('Check projects', () => void checkProjects(), 'primary', 'scan');
 	scan.title = 'Compare saved files with local worktrees. No downloads or file changes.';
-	const status = checked.length
-		? checked.length +
-			' of ' +
-			projects.length +
-			' checked · ' +
-			attention.size +
-			(attention.size === 1 ? ' needs review' : ' need review')
-		: 'Check for local changes';
-	const copy = checked.length
-		? (lastScan || 'This session') + ' · Search checked files by name or open a project to check again.'
-		: 'Compare saved files with your worktrees without changing files or contacting remotes.';
-	content.append(
-		group(
-			'library-check',
-			group('scan-mark', icon('scan')),
-			group('scan-copy', node('strong', '', status), node('p', 'muted', copy)),
-			scan,
-		),
-	);
-	let pinned = pinnedProjects();
-	const lookup = checked.length
-		? {
-				matchedFile: (id: string, term: string) =>
-					checks.get(id)?.files.find(file => visiblePath(file).toLocaleLowerCase().includes(term)),
-			}
-		: {};
+	actions.append(scan);
+	const status = checks.size
+		? [
+				scanned + ' of ' + projects.length + ' checked',
+				...(unavailable ? [unavailable + ' unavailable'] : []),
+				lastScan || 'This session',
+			].join(' · ')
+		: 'Check saved files against local worktrees. No downloads or file changes.';
+	const filters: FilterOption[] = [['all', 'All projects', projects.length]];
+	if (checks.size) {
+		filters.push(['attention', 'Needs review', attention.size], ['same', 'In sync', inSync.size]);
+		if (unchecked) filters.push(['unchecked', 'Not checked', unchecked]);
+	}
+	filters.push(['pinned', 'Pinned', pinned.size]);
+	if (!filters.some(([id]) => id === browserPage.filter)) browserPage.filter = 'all';
 	const browse = listView({
 		files: false,
 		state: browserPage,
@@ -397,70 +415,85 @@ function libraryView() {
 		items: projects,
 		clearFilters,
 		save: saveSession,
-		...lookup,
+		...(scanned
+			? {
+					matchedFile: (id: string, term: string) =>
+						checks.get(id)?.files.find(file => visiblePath(file).toLocaleLowerCase().includes(term)),
+				}
+			: {}),
 		sortPinned: id => pinned.has(id),
-		filter: id =>
-			browserPage.filter === 'all' || (browserPage.filter === 'pinned' ? pinned.has(id) : attention.has(id)),
+		filter: id => {
+			switch (browserPage.filter) {
+				case 'pinned':
+					return pinned.has(id);
+				case 'attention':
+					return attention.has(id);
+				case 'same':
+					return inSync.has(id);
+				case 'unchecked':
+					return !checks.has(id);
+				default:
+					return true;
+			}
+		},
 		render: (id, match) => {
 			const item = node('button', 'project');
 			item.type = 'button';
-			item.onclick = () => void openProject(id, 'project', match ? browserPage.query : undefined);
+			item.onclick = () => void openProject(id, 'project', match ? {query: browserPage.query} : {});
 			const summary = checks.get(id);
 			const name = group('project-copy', node('h3', '', visiblePath(projectName(id))));
 			if (id.includes('/')) name.append(node('span', 'path', visiblePath(id)));
-			if (match) name.append(group('file-match', icon('file'), node('span', 'path', visiblePath(match))));
-			const active = summary?.profile ?? names.get(id)!;
+			const active = summary?.profile ?? profiles.get(id)!;
 			const profileName = node('span', 'library-profile', active);
 			profileName.title = active === 'Shared' ? 'Shared files' : active + ' profile';
-			item.append(projectIcon(id), name, group('library-scope', icon('layers'), profileName));
-			if (checked.length) {
-				const result = node('span', 'project-result');
-				if (summary === null) {
-					result.textContent = 'Unavailable';
-					result.classList.add('blocked');
-				} else if (!summary) result.textContent = 'Not checked';
-				else {
-					result.title = summary.files.length + ' saved · Checked at ' + localTime(summary.checkedAt);
-					result.textContent = !summary.files.length
-						? 'No stored files'
-						: summary.attention
-							? summary.attention + ' to review'
-							: summary.files.length + ' in sync';
-					result.classList.add(!summary.files.length ? 'empty-result' : summary.attention ? 'different' : 'same');
-				}
-				item.append(result);
+			const {kind, label, glyph} = projectStatus(summary);
+			const result =
+				kind === 'different'
+					? button(label, () => void openProject(id, 'project', {attention: true}), 'project-result different', glyph)
+					: group('project-result ' + kind, icon(glyph), label);
+			if (summary) result.title = 'Checked locally at ' + localTime(summary.checkedAt);
+			result.append(icon(kind === 'different' ? 'arrow' : 'right'));
+			const meta = group('project-meta', icon('layers'), profileName);
+			if (summary) {
+				const n = summary.files.length;
+				meta.append(node('span', 'saved-count', n + (n === 1 ? ' file' : ' files')));
 			}
-			item.append(icon('right'));
-			return group(
-				'project-entry',
-				pinButton(id, pinned.has(id), () => {
-					pinned = pinnedProjects();
-					browse.update();
-				}),
-				item,
-			);
+			item.append(projectIcon(id), name, meta);
+			if (match) item.append(group('file-match', icon('file'), node('span', 'path', visiblePath(match))));
+			const entry = group('project-entry', item, pinButton(id, pinned.has(id), render));
+			// A cached difference only opens a fresh, filtered inspection. It cannot approve or reveal a file.
+			if (kind === 'different') {
+				const hint = 'Check again and show files that need review.';
+				result.setAttribute('aria-label', label + ' in ' + visiblePath(id));
+				result.setAttribute('aria-description', hint);
+				result.title = hint + ' ' + result.title;
+				entry.append(result);
+			} else item.append(result);
+			return entry;
 		},
 	});
-	const filter = node('select', 'project-filter');
-	filter.setAttribute('aria-label', 'Filter projects');
-	for (const [value, title] of [
-		['all', 'All projects'],
-		['pinned', 'Pinned'],
-		['attention', 'Needs review'],
-	] as const) {
-		const option = node('option', '', title);
-		option.value = value;
-		if (value === 'attention' && !checked.length) option.disabled = true;
-		filter.append(option);
+	const layouts = group('layouts');
+	layouts.setAttribute('role', 'group');
+	layouts.setAttribute('aria-label', 'Project layout');
+	for (const layout of ['grid', 'list'] as const) {
+		const toggle = iconButton(layout === 'grid' ? 'Grid view' : 'List view', layout, () => {
+			projectLayout = layout;
+			browse.list.dataset.layout = layout;
+			for (const control of layouts.querySelectorAll('button'))
+				control.setAttribute('aria-pressed', String(control === toggle));
+		});
+		toggle.setAttribute('aria-pressed', String(layout === projectLayout));
+		layouts.append(toggle);
 	}
-	filter.value = browserPage.filter;
-	filter.onchange = () => {
-		browserPage.filter = filter.value;
-		browse.reset();
-	};
-	browse.controls.prepend(filter);
+	browse.list.dataset.layout = projectLayout;
+	browse.controls.append(layouts);
 	content.append(
-		group('section-head', group('section-title', node('h2', '', 'Projects'), browse.count), browse.controls),
+		heading(
+			group('section-title', node('h1', '', 'Project library'), browse.count),
+			group('lead check-status', icon(checks.size ? 'clock' : 'drive'), status),
+			actions,
+		),
+		group('library-tools', filterTabs(browserPage, 'Filter projects', filters, browse.reset), browse.controls),
 		browse.list,
 		browse.pager,
 	);
@@ -515,7 +548,7 @@ async function checkProjects() {
 			checks.set(id, result.check ?? null);
 			progress.value = i + 1;
 		}
-		lastScan = (stopped ? 'Stopped at ' : 'Checked at ') + localTime(new Date());
+		lastScan = (stopped ? 'Stopped at ' : 'Last scan at ') + localTime(new Date());
 		if (stopped) announce('Check stopped. Completed results are still available.');
 	} catch {
 		lastScan = 'Check interrupted';
@@ -611,29 +644,23 @@ function profileBar(state: NonNullable<Outcome['profile']>) {
 
 function projectView() {
 	const location = project === '.' ? workspace?.worktreeRoot : project.includes('/') ? project : '';
-	const head = heading(
-		visiblePath(projectName(project)),
-		location ? visiblePath(location) : '',
-		group(
-			'tool-actions',
-			button(
-				'Review defaults',
-				() => {
-					settings.go('general', project);
-					route('settings');
-				},
-				'small link',
-				'settings',
-			),
-			button('Repository settings', () => void openProject(project, 'remotes'), 'small', 'git'),
+	const config = group(
+		'tool-actions project-config',
+		button('Repository settings', () => void openProject(project, 'remotes'), 'link', 'git'),
+		button(
+			'Review defaults',
+			() => {
+				settings.go('general', project);
+				route('settings');
+			},
+			'link',
+			'settings',
 		),
 	);
-	const title = head.querySelector('h1')!;
-	title.title = visiblePath(projectName(project));
-	const name = group('project-title', projectIcon(project));
-	title.replaceWith(name);
-	name.append(title, pinButton(project, pinnedProjects().has(project)));
-	content.append(head);
+	const title = node('h1', '', visiblePath(projectName(project)));
+	title.title = title.textContent;
+	const name = group('project-title', projectIcon(project), title, pinButton(project, pinnedProjects().has(project)));
+	content.append(heading(name, location ? visiblePath(location) : '', config));
 	if (listing) {
 		content.append(
 			group(
@@ -673,34 +700,43 @@ function projectView() {
 	}
 	const snapshot = inspection;
 	const localProfile = profile;
-	content.append(profileBar(profile));
 	const tool = (label: string, command: Command, glyph: Icon, hint: string, cls = '') => {
 		const item = button(label, () => launch(command), cls, glyph);
 		item.title = hint;
 		return item;
 	};
-	const toolbar = group(
-		'sync-tools',
-		group(
-			'tool-actions',
-			tool('Add files', 'addFiles', 'plus', 'Choose untracked files, including ignored files.', 'primary'),
-			tool('Add folder', 'addFolder', 'folder', 'Choose folders to review, including ignored files.'),
-			tool('Discover new', 'discover', 'scan', 'Find new untracked files that are not ignored or already stored.'),
-		),
+	config.replaceWith(
 		group(
 			'tool-actions',
 			tool(
-				'Refresh stored',
-				'push',
-				'store',
-				'Worktree → Library. Review updating saved copies and cleaning up files Git now tracks.',
+				'Discover new',
+				'discover',
+				'scan',
+				'Find new untracked files that are not ignored or already stored.',
+				'link',
 			),
-			tool('Restore', 'pull', 'restore', 'Library → Worktree. Check Git, then review restoring saved copies.'),
+			tool('Add folder', 'addFolder', 'folder', 'Choose folders to review, including ignored files.'),
+			tool('Add files', 'addFiles', 'plus', 'Choose untracked files, including ignored files.', 'primary'),
 		),
 	);
-	content.append(toolbar);
+	const toolbar = node('aside', 'sync-tools');
+	toolbar.setAttribute('aria-label', 'Project controls');
+	toolbar.append(
+		profileBar(profile),
+		group(
+			'sync-actions',
+			node('h2', '', 'Sync project'),
+			syncButton('Refresh stored', 'push', () => launch('push')),
+			syncButton('Restore', 'pull', () => launch('pull')),
+			node('p', 'muted', 'Reviews include files hidden by filters. Restore checks Git first.'),
+		),
+		config,
+	);
+	const files = group('project-files');
+	// Project-wide controls stay within keyboard reach even on a full page of files.
+	content.append(group('project-workspace', toolbar, files));
 	if (!snapshot.rows.length) {
-		content.append(
+		files.append(
 			headerBar('Stored files', 0),
 			note(
 				'No stored files yet',
@@ -711,7 +747,7 @@ function projectView() {
 		return;
 	}
 	const prefs = reviewFor(settings.preferences, projectKey(workspace, project));
-	content.append(
+	files.append(
 		...fileBrowser(snapshot.rows, localProfile, browserPage, searchHint(), saveSession, {
 			change: (action, target) => launch('profile', {action, target}),
 			compare: (file, scope) =>
@@ -731,7 +767,7 @@ function projectView() {
 					() => void reload(),
 				),
 			clearFilters,
-			full: () => void openProject(project, 'project', undefined, true),
+			full: () => void openProject(project, 'project', {full: true}),
 		}),
 	);
 	const at = checks.get(project)?.checkedAt;
@@ -749,7 +785,7 @@ function projectView() {
 			'Use Add files or Add folder for ignored files. Discover new suggests only untracked, non-ignored files. Open a row to manage its profile scope.',
 		),
 	);
-	content.append(
+	files.append(
 		group('comparison-note', node('span', '', at ? 'Checked locally at ' + localTime(at) : 'Local comparison'), guide),
 	);
 }
@@ -889,6 +925,13 @@ function renderProjectNav() {
 			const item = button('', () => void openProject(id), 'project-shortcut');
 			item.append(projectIcon(id), node('span', 'sidebar-name', label));
 			item.title = label;
+			const check = checks.get(id);
+			if (check === null || check?.attention) {
+				const status = projectStatus(check);
+				item.append(node('span', 'side-status ' + status.kind));
+				item.title += ' · ' + status.label;
+				item.setAttribute('aria-label', item.title);
+			}
 			item.disabled = syncing || listing;
 			if (selected && project === id) item.setAttribute('aria-current', 'page');
 			nav.append(item);
@@ -997,7 +1040,12 @@ function openQuick() {
 			for (const file of checks.get(id)?.files ?? []) {
 				const path = visiblePath(file);
 				if (matches(path) || (!matches(label) && matches(label + ' ' + path)))
-					files.push({label: path, hint: label, glyph: 'file', run: () => void openProject(id, 'project', path)});
+					files.push({
+						label: path,
+						hint: label,
+						glyph: 'file',
+						run: () => void openProject(id, 'project', {query: path}),
+					});
 				if (files.length >= 12) break;
 			}
 		}
@@ -1063,7 +1111,8 @@ function launch(command: Command, request?: ProfileRequest, focus?: ReviewTarget
 	};
 	$('operation-title').textContent = titles[command];
 	$('operation-project').textContent =
-		(active.project || 'Workspace') + (profile?.profiles.length && view === 'project' ? ' · ' + profile.current : '');
+		visiblePath(active.project || 'Workspace') +
+		(profile?.profiles.length && view === 'project' ? ' · ' + profile.current : '');
 	if (request)
 		$('operation-title').textContent = {
 			create: 'Create profile',
@@ -1241,7 +1290,7 @@ function showQuestion(prompt: Prompt) {
 			prompt.plan.replace.length +
 			prompt.plan.removeFromLibrary.length +
 			(prompt.plan.removeFromWorktree?.length ?? 0);
-		$('operation-state').textContent = 'Review file changes';
+		$('operation-state').replaceChildren(node('span', 'sr-only', 'Review file changes'));
 		const cancel = button('Cancel', () => void respond(false));
 		const selection = node('span', 'selection-count');
 		selection.setAttribute('role', 'status');
@@ -1351,6 +1400,12 @@ document.querySelectorAll<HTMLButtonElement>('[data-view]').forEach(el => {
 	};
 });
 $('refresh').onclick = () => void reload();
+$('toggle-sidebar').onclick = () => {
+	const sidebar = $('sidebar');
+	sidebar.hidden = !sidebar.hidden;
+	$('toggle-sidebar').setAttribute('aria-expanded', String(!sidebar.hidden));
+	if (!sidebar.hidden) renderProjectNav();
+};
 $('quick').onclick = openQuick;
 $('home-crumb').onclick = () => route('library');
 $('backups').onclick = () => {

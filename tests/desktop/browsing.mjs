@@ -79,6 +79,11 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 			'document.querySelector(".profile-select")?.value==="Development" && !!document.querySelector(".file-row") && !document.querySelector("dialog[open]")',
 		);
 	const rows = () => run('Array.from(document.querySelectorAll(".file-row .path"),el=>el.textContent)');
+	const chooseFilter = async id => {
+		const tab = 'document.querySelector(".condition-tab.' + id + '")';
+		await run(tab + '.click()');
+		assert.equal(await run(tab + '.getAttribute("aria-pressed")'), 'true');
+	};
 	// Resolve color-mix() through Chromium so assertions use the rendered sRGB colors.
 	const checkDiffContrast = async () => {
 		const ratios = await run(`(() => {
@@ -118,6 +123,18 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	win.setSize(840, 580);
 	await until('innerWidth<=980');
 	await fit();
+	assert.equal(await run("document.querySelectorAll('.project-result.unchecked').length"), 12);
+	assert.equal(await run("document.querySelectorAll('.project-result.same').length"), 0);
+	assert.equal(await run("document.querySelector('.layouts [aria-pressed=true]').title"), 'Grid view');
+	await click('List view');
+	await fit();
+	assert.equal(await run("document.querySelector('.layouts [aria-pressed=true]').title"), 'List view');
+	await click('Toggle sidebar');
+	assert.equal(await run("document.querySelector('#sidebar').hidden"), true);
+	assert.equal(await run("document.querySelector('#toggle-sidebar').getAttribute('aria-expanded')"), 'false');
+	assert.equal(await run("document.querySelector('main').getBoundingClientRect().left"), 0);
+	await click('Toggle sidebar');
+	await fit();
 	assert.equal(
 		await run(
 			"document.querySelector('#project-nav').scrollHeight>document.querySelector('#project-nav').clientHeight",
@@ -135,12 +152,18 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 		const current = rect('#project-nav [aria-current]');
 		const nav = rect('#project-nav');
 		return current.top >= nav.top && current.bottom <= nav.bottom + 1 && current.height < 70
-			&& rect('.project-title .pin').right <= rect('.page-head .tool-actions').left;
+			&& rect('.project-title .pin').right <= rect('.page-head .tool-actions').left
+			&& rect('.page-head .lead').top >= rect('.page-head .tool-actions').bottom;
 	})()`),
 		true,
-		'Long project names must keep the pin beside the title and the sidebar selection in view',
+		'Long project names must keep the pin beside the title, the path below the actions and the sidebar selection in view',
 	);
 	await click('Project library', '.nav-item');
+	assert.equal(await run("document.querySelector('.layouts [aria-pressed=true]').title"), 'List view');
+	await chooseFilter('unchecked');
+	assert.equal(await run('document.querySelectorAll(".project").length'), 11);
+	await chooseFilter('all');
+	await click('Grid view');
 	await click('Check projects');
 	await click('Stop checking');
 	await close();
@@ -148,13 +171,58 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	await click('Check projects');
 	await until("document.querySelectorAll('.project-result').length===12&&!document.querySelector('dialog[open]')");
 	assert.equal(await run("document.querySelectorAll('.project-result.blocked').length"), 9);
+	assert.equal(await run("document.querySelectorAll('.project-result.empty-result').length"), 1);
+	assert.equal(await run("document.querySelectorAll('.project-result.same').length"), 0);
+	assert.equal(await run("document.querySelector('.check-status').innerText.includes('3 of 12 checked')"), true);
 	assert.equal(await run("document.querySelector('main').innerText.includes('worktree-local')"), false);
 	await fit();
-	await setInput('.project-filter', 'attention', 'change');
+	await chooseFilter('attention');
 	assert.equal(await run("document.querySelectorAll('.project').length"), 11);
-	await setInput('.project-filter', 'all', 'change');
+	await chooseFilter('all');
+	await click('4 to review in tools/atlas');
+	await ready();
+	assert.deepEqual(await rows(), ['.env', 'missing.txt', 'readme.local', 'tracked.txt']);
+	assert.deepEqual(
+		await run(`Array.from(document.querySelectorAll('.profile-select, .sync-direction, .file-name'))
+			.slice(0, 3).map(el => el.getAttribute('aria-label'))`),
+		['Active profile', 'Refresh stored', 'Restore'],
+		'Project controls should precede file rows in keyboard navigation.',
+	);
+	assert.deepEqual(await run("Array.from(document.querySelectorAll('.sync-direction span'), el => el.innerText)"), [
+		'Worktree → Library',
+		'Library → Worktree',
+	]);
+	assert.equal(await run("document.querySelector('.condition-tab.attention').getAttribute('aria-pressed')"), 'true');
+	assert.equal(await run("document.body.innerText.includes('profile-original')"), false);
+	await chooseFilter('all');
+	assert.equal((await rows()).length, 5);
+	await click('Project library', '.nav-item');
+	// The old count is a shortcut to a fresh check. A project that now matches must not open an empty filter.
+	const zephyr = path.join(scratch, 'projects', 'zephyr');
+	await writeFile(path.join(zephyr, 'find-this.toml'), 'cross-project\n');
+	await writeFile(path.join(zephyr, 'find-this.yaml'), 'matching file\n');
+	await click('2 to review in zephyr');
+	await until("document.querySelectorAll('.file-condition.same').length===2");
+	assert.equal(await run("document.querySelector('.condition-tab.all').getAttribute('aria-pressed')"), 'true');
+	assert.equal(await run("document.querySelector('.condition-tab.attention, dialog[open]')===null"), true);
+	assert.equal(await run("document.body.textContent.includes('cross-project')"), false);
+	await click('Project library', '.nav-item');
+	await chooseFilter('same');
+	assert.deepEqual(await run("Array.from(document.querySelectorAll('.project h3'), el=>el.textContent)"), ['zephyr']);
+	await chooseFilter('all');
 	await setInput('main input[type=search]', 'find-this');
 	assert.equal(await run('document.querySelectorAll(".project").length'), 1);
+	assert.equal(await run('document.querySelector(".file-match .path").textContent'), 'find-this.toml');
+	await click('List view');
+	await fit();
+	assert.equal(
+		await run(
+			"document.querySelector('.project-result').getBoundingClientRect().right > document.querySelector('.project-meta').getBoundingClientRect().right",
+		),
+		true,
+		'The file match must leave the project status in the last column',
+	);
+	await click('Grid view');
 	assert.equal(await run('document.querySelector(".file-match .path").textContent'), 'find-this.toml');
 	await run('document.querySelector(".project").click()');
 	await until('!!document.querySelector(".file-row")');
@@ -327,10 +395,11 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	await close();
 	assert.equal(await run("document.querySelector('#project-nav .side-label').textContent"), 'Pinned');
 	await click('Project library');
-	await setInput('.project-filter', 'pinned', 'change');
+	await chooseFilter('pinned');
 	assert.equal(await run('document.querySelectorAll(".project").length'), 1);
 	await run("document.querySelector('.project-entry .pin').click()");
 	await until("document.querySelectorAll('.project').length===0");
+	assert.equal(await run("document.activeElement.classList.contains('pinned')"), true);
 	await click('Clear filters');
 	assert.equal(await run('document.querySelectorAll(".project").length'), 12);
 	const preferences = await readFile(path.join(scratch, 'profile', 'repo-lib-desktop.json'), 'utf8');

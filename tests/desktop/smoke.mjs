@@ -47,7 +47,7 @@ async function smoke() {
 		throw new Error(`Desktop did not reach ${condition}\n${await run('document.body.innerText.slice(-1500)')}`);
 	}
 	async function click(label, selector = 'button') {
-		const find = `Array.from(document.querySelectorAll(${JSON.stringify(selector)})).find(b=>b.textContent.trim()===${JSON.stringify(label)} && !b.disabled && b.getClientRects().length && (!document.querySelector('dialog[open]') || b.closest('dialog')))`;
+		const find = `Array.from(document.querySelectorAll(${JSON.stringify(selector)})).find(b=>(b.textContent.trim()===${JSON.stringify(label)} || b.getAttribute('aria-label')===${JSON.stringify(label)}) && !b.disabled && b.getClientRects().length && (!document.querySelector('dialog[open]') || b.closest('dialog')))`;
 		await until(`(() => {const b=${find}; if (!b) return false; b.click(); return true;})()`);
 	}
 	async function input(value) {
@@ -78,8 +78,10 @@ async function smoke() {
 		app.quit();
 		return;
 	}
-	await until(
-		"document.querySelector('main h1')?.textContent === 'Project library' && !!document.querySelector('.setup-panel')",
+	await until("document.querySelector('.setup-panel h1')?.textContent === 'Keep the files Git leaves out.'");
+	assert.match(
+		await run("document.querySelector('.setup-warning').innerText"),
+		/unencrypted.*outside every Git checkout/,
 	);
 	assert.equal(await run('typeof window.require'), 'undefined');
 	const {version} = JSON.parse(await readFile(path.join(process.env.REPO_LIB_TEST_APP, 'package.json'), 'utf8'));
@@ -100,6 +102,14 @@ async function smoke() {
 		)`),
 		true,
 		'The app name and release channel must fit at the smallest window size.',
+	);
+	assert.equal(
+		await run(`[...document.querySelectorAll('.setup-choice, .setup-warning')].every(el => {
+			const box = el.getBoundingClientRect();
+			return box.height > 0 && box.top >= 0 && box.bottom <= innerHeight && el.scrollWidth <= el.clientWidth;
+		})`),
+		true,
+		'Both setup choices and the plaintext warning must be visible together.',
 	);
 	win.setSize(width, height);
 	await until(`Math.abs(window.innerWidth - ${originalViewport}) < 2`);
@@ -124,6 +134,8 @@ async function smoke() {
 	await click('Add files');
 	await until("document.querySelector('.review-paths li')?.textContent === 'notes.env'");
 	assert.equal(await run("document.querySelector('.review-roots code:last-child')?.textContent"), project);
+	assert.equal(await run("document.querySelector('.review-tally.create strong').textContent"), '1 of 1');
+	assert.equal(await run("document.querySelector('.review-tally.create span').textContent"), 'New library copies');
 	assert.equal(
 		await run("document.querySelector('#operation-prompt').innerText.includes('original test data')"),
 		false,
@@ -132,6 +144,8 @@ async function smoke() {
 	await until("document.querySelector('.diff-line.add code')?.textContent === 'original test data'");
 	await run('document.querySelector(\'[aria-label="Hide file contents"]\').click()');
 	await until("!document.querySelector('#operation-prompt').innerText.includes('original test data')");
+	assert.equal(await run('document.activeElement.textContent'), 'notes.env');
+	assert.equal(await run("document.querySelector('.review-overview h3').textContent"), 'Selected changes');
 	await expectMissing(stored);
 	await click('Cancel', 'dialog button');
 	await click('Done', 'dialog button');
@@ -149,6 +163,10 @@ async function smoke() {
 	assert.equal(await readFile(stored, 'utf8'), 'original test data\n');
 	await click('Restore');
 	await until("document.querySelector('.review-heading h3')?.textContent === 'Overwrite in worktree'");
+	assert.deepEqual(await run("Array.from(document.querySelectorAll('.review-root span'),el=>el.textContent)"), [
+		'From library',
+		'To worktree',
+	]);
 	await click('notes.env', '.diff-file');
 	await until(
 		"document.querySelector('.diff-line.remove code')?.textContent === 'changed in worktree' && document.querySelector('.diff-line.add code')?.textContent === 'original test data'",
@@ -184,6 +202,8 @@ async function smoke() {
 	assert.equal(await readFile(trackedCopy, 'utf8'), 'previously private');
 	await run('document.querySelector(\'input[aria-label="Include .gitignore"]\').click()');
 	assert.equal(await run("document.querySelector('.selection-count').textContent"), '1 of 2 selected');
+	assert.equal(await run("document.querySelector('.review-tally.replace strong').textContent"), '1 of 1');
+	assert.equal(await run("document.querySelector('.review-tally.remove strong').textContent"), '0 of 1');
 	assert.equal(await run("document.querySelector('.review-bulk input').indeterminate"), true);
 	await click('.gitignore', '.diff-file');
 	await until("document.querySelector('.diff-line.remove code')?.textContent.includes('previously private')");
@@ -210,6 +230,10 @@ async function smoke() {
 	await until(
 		"document.querySelectorAll('.diff-file').length === 1 && document.querySelector('.diff-file').textContent === '.gitignore'",
 	);
+	assert.deepEqual(await run("Array.from(document.querySelectorAll('.review-root span'),el=>el.textContent)"), [
+		'Worktree',
+		'Library',
+	]);
 	await click('Apply 1 change', 'dialog button');
 	await click('Done', 'dialog button');
 	await expectMissing(trackedCopy);
@@ -257,9 +281,14 @@ async function smoke() {
 	);
 	await click('Restore');
 	await until("!!document.querySelector('.diff-filter')");
+	assert.equal(await run("document.querySelector('.review-tally.create strong').textContent"), '62 of 62');
+	await click('note-1.txt', '.diff-file');
+	await until("document.querySelector('.diff-line.add code')?.textContent.includes('fixture')");
 	await run("document.querySelector('.review-bulk input').click()");
 	assert.equal(await run("document.querySelector('#operation-actions .primary').disabled"), true);
 	await click('Next', 'dialog .pager button');
+	assert.equal(await run("document.querySelector('.diff-content').innerText.includes('fixture')"), false);
+	assert.equal(await run("document.querySelector('.review-tally.create strong').textContent"), '0 of 62');
 	const lastPageName = await run("document.querySelector('.diff-file').textContent");
 	await run("document.querySelector('.review-paths input').click()");
 	await run(
@@ -278,6 +307,8 @@ async function smoke() {
 	);
 	assert.equal(await run("document.querySelector('.selection-count').textContent"), '2 of 62 selected');
 	assert.equal(await run("document.querySelector('.hidden-selection').textContent"), '2 selected out of view');
+	assert.equal(await run("document.querySelector('.review-tally.create strong').textContent"), '2 of 62');
+	assert.equal(await run("document.querySelector('#operation-prompt').textContent.includes('fixture')"), false);
 	await click('Show selected', 'dialog button');
 	assert.deepEqual(
 		await run("Array.from(document.querySelectorAll('.review-paths input'),box=>[box.value,box.checked])"),
@@ -477,6 +508,12 @@ async function smoke() {
 		await until("!!document.querySelector('.profile-review')");
 	};
 	await chooseProfile('Shared');
+	assert.equal(await run("document.querySelector('.review-overview h3').textContent"), 'Changes to apply together');
+	assert.equal(await run("document.querySelector('.review-tally.replace strong').textContent"), '1');
+	assert.deepEqual(await run("Array.from(document.querySelectorAll('.review-root span'),el=>el.textContent)"), [
+		'Worktree',
+		'Library',
+	]);
 	await click('notes.env', '.diff-file');
 	await until("document.querySelector('.diff-code')?.innerText.includes('STAGE=staging')");
 	assert.equal(await run("document.querySelectorAll('.review-paths input').length"), 0);

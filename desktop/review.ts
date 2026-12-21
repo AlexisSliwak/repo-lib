@@ -1,7 +1,17 @@
 import type {SyncReview} from '../src/core/workflows.js';
 import type {Preview} from './contracts.js';
 import {diffText, splitRows, type DiffLine, type TextDiff} from './diff.js';
-import {button, group, icon, node, escapeControl, visiblePath, iconButton, transientDialog} from './elements.js';
+import {
+	button,
+	group,
+	icon,
+	node,
+	escapeControl,
+	visiblePath,
+	iconButton,
+	syncButton,
+	transientDialog,
+} from './elements.js';
 
 import type {ReviewPreferences} from './preferences.js';
 type Layout = ReviewPreferences['layout'];
@@ -72,19 +82,24 @@ export function reviewPanel(
 	const labelFor = (file: string) =>
 		visiblePath(plan.labels && Object.hasOwn(plan.labels, file) ? plan.labels[file]! : file);
 	const operation = plan.profileChange?.operation;
-	const roots = group(
-		'review-roots',
-		group(
-			'',
-			node('span', '', fixed ? 'Worktree' : storing ? 'From worktree' : 'From library'),
-			node('code', '', fixed && !storing ? plan.destinationRoot : plan.sourceRoot),
-		),
-		group(
-			'',
-			node('span', '', fixed ? 'Library' : storing ? 'To library' : 'To worktree'),
-			node('code', '', fixed && !storing ? plan.sourceRoot : plan.destinationRoot),
-		),
+	// A profile change can affect both sides. A cleanup-only plan never copies to the worktree.
+	const directional = !fixed && (plan.create.length > 0 || plan.replace.length > 0);
+	const root = (label: string, path: string, glyph: 'folder' | 'archive') =>
+		group('review-root', icon(glyph), group('', node('span', '', label), node('code', '', visiblePath(path))));
+	const worktree = root(
+		directional ? (storing ? 'From worktree' : 'To worktree') : 'Worktree',
+		storing ? plan.sourceRoot : plan.destinationRoot,
+		'folder',
 	);
+	const library = root(
+		directional ? (storing ? 'To library' : 'From library') : 'Library',
+		storing ? plan.destinationRoot : plan.sourceRoot,
+		'archive',
+	);
+	const roots = group('review-roots');
+	if (!directional) roots.append(worktree, library);
+	else if (storing) roots.append(worktree, icon('arrow'), library);
+	else roots.append(library, icon('arrow'), worktree);
 	const groups = [
 		{
 			action: 'create',
@@ -124,6 +139,29 @@ export function reviewPanel(
 		fixed ? all : focused ? (target && preferences.selectAll ? [focus.file] : []) : preferences.selectAll ? all : [],
 	);
 	const count = all.length;
+	const overview = group('review-overview', node('h3', '', fixed ? 'Changes to apply together' : 'Selected changes'));
+	const tallies = groups
+		.filter(item => item.paths.length)
+		.map(({action, title, paths}) => {
+			const amount = node('strong');
+			overview.append(
+				group(
+					'review-tally ' + action,
+					icon(action === 'create' ? 'plus' : action === 'remove' ? 'remove' : 'compare'),
+					node('span', '', title),
+					amount,
+				),
+			);
+			return {paths, amount};
+		});
+	overview.append(group('preview-hint', icon('hide'), 'Choose a filename to view its private contents.'));
+	const updateOverview = () => {
+		for (const {paths, amount} of tallies) {
+			const total = paths.length;
+			const n = included.size === count ? total : paths.reduce((sum, path) => sum + Number(included.has(path)), 0);
+			amount.textContent = fixed ? String(total) : n + ' of ' + total;
+		}
+	};
 	const list = group('change-files');
 	const nav = group(
 		'diff-nav',
@@ -137,22 +175,19 @@ export function reviewPanel(
 	controls.setAttribute('role', 'group');
 	controls.setAttribute('aria-label', 'Diff layout');
 	const header = group('diff-toolbar', icon('file'), title, stats, controls);
-	const hide = button(
-		'×',
-		() => {
-			ticket++;
-			selected = undefined;
-			preview = undefined;
-			diff = null;
-			const row = list.querySelector<HTMLButtonElement>('[aria-current]');
-			row?.removeAttribute('aria-current');
-			paint();
-			(row ?? list.querySelector('button'))?.focus();
-		},
-		'icon-button',
-	);
-	hide.title = 'Hide file contents';
-	hide.setAttribute('aria-label', hide.title);
+	const clearPreview = () => {
+		ticket++;
+		selected = undefined;
+		preview = undefined;
+		diff = null;
+		paint();
+	};
+	const hide = iconButton('Hide file contents', 'hide', () => {
+		const row = list.querySelector<HTMLButtonElement>('[aria-current]');
+		row?.removeAttribute('aria-current');
+		clearPreview();
+		row?.focus();
+	});
 	header.append(hide);
 	const sides = group('diff-sides');
 	const body = group('diff-content');
@@ -188,13 +223,16 @@ export function reviewPanel(
 			control.setAttribute('aria-pressed', String(key === layout));
 			control.disabled = !diff?.hunks.length;
 		}
-		hide.hidden = !selected;
+		header.hidden = !selected;
+		body.setAttribute('aria-label', selected ? 'File differences' : 'Review summary');
+		body.scrollTop = 0;
 		if (!selected) {
-			title.textContent = 'File diff';
+			title.textContent = '';
 			title.removeAttribute('title');
 			stats.replaceChildren();
 			sides.replaceChildren();
-			body.replaceChildren(group('diff-empty', icon('layers'), node('p', '', 'Select a file to view its changes.')));
+			updateOverview();
+			body.replaceChildren(overview);
 			return;
 		}
 		title.textContent = labelFor(selected.file);
@@ -232,7 +270,6 @@ export function reviewPanel(
 			else message = selected.action === 'remove' ? 'Empty file will be removed.' : 'Empty file will be created.';
 			body.replaceChildren(group('diff-empty', icon('file'), node('p', '', message)));
 		}
-		body.scrollTop = 0;
 	};
 	for (const mode of ['Unified', 'Split'] as const) {
 		const control = button(mode, () => {
@@ -283,12 +320,17 @@ export function reviewPanel(
 		hidden.textContent = outside ? outside + ' selected out of view' : '';
 		toggle.disabled = !selectedOnly && !included.size;
 	};
+	// Hide the contents and discard late preview results when a filter or page change hides the row.
+	const checkPreview = () => {
+		if (selected && !list.querySelector('[aria-current]')) clearPreview();
+	};
 	let matching: string[] = [];
 	let matchingChecked = 0;
 	const updateSelection = () => {
 		bulk.disabled = matching.length === 0;
 		bulk.checked = matching.length > 0 && matchingChecked === matching.length;
 		bulk.indeterminate = matchingChecked > 0 && matchingChecked < matching.length;
+		if (!selected) updateOverview();
 		visibleCount();
 		onSelection(included.size);
 	};
@@ -367,6 +409,7 @@ export function reviewPanel(
 					() => {
 						page--;
 						update();
+						checkPreview();
 					},
 					'small',
 				);
@@ -375,6 +418,7 @@ export function reviewPanel(
 					() => {
 						page++;
 						update();
+						checkPreview();
 					},
 					'small',
 				);
@@ -387,6 +431,7 @@ export function reviewPanel(
 			list.append(section);
 		}
 		if (!list.childElementCount) list.append(node('p', 'diff-empty', 'No matching files.'));
+		checkPreview();
 		updateSelection();
 	};
 	if (count > 8) {
@@ -421,7 +466,9 @@ export function openComparison(
 	);
 	const controls = group('diff-layout');
 	const info = group('diff-stats');
-	const title = group('diff-toolbar', node('h3', '', 'Worktree → Library'), info, controls);
+	controls.setAttribute('role', 'group');
+	controls.setAttribute('aria-label', 'Diff layout');
+	const title = group('diff-toolbar', node('h3', '', 'File differences'), info, controls);
 	const sides = group('diff-sides');
 	const body = group('diff-content', node('p', 'diff-empty', 'Comparing the saved and local copies…'));
 	body.tabIndex = 0;
@@ -462,9 +509,7 @@ export function openComparison(
 				return;
 			}
 			const missing = preview.beforeBytes === null;
-			hint.textContent = missing
-				? 'Restore checks Git first, then reviews the saved copy.'
-				: 'Refresh updates the library. Restore checks Git first, then updates the worktree.';
+			hint.textContent = 'Restore checks Git first. You’ll review any changes before applying them.';
 			sides.append(
 				node('span', '', 'Worktree · ' + size(preview.beforeBytes)),
 				node('span', '', 'Library · ' + size(preview.afterBytes)),
@@ -500,13 +545,14 @@ export function openComparison(
 				dismiss();
 				review(cmd, missing ? 'create' : 'replace');
 			};
-			const action = button('Review restore', () => start('pull'), 'small', 'restore');
-			action.title = 'Check Git, then review copying from the library into the worktree.';
-			if (!missing) {
-				const store = button('Review refresh', () => start('push'), 'small', 'store');
-				store.title = 'Review replacing the saved copy with the worktree version.';
-				footer.insertBefore(store, done);
-			}
-			footer.insertBefore(action, done);
+			if (!missing)
+				footer.insertBefore(
+					syncButton('Review refresh', 'push', () => start('push')),
+					done,
+				);
+			footer.insertBefore(
+				syncButton('Review restore', 'pull', () => start('pull')),
+				done,
+			);
 		});
 }

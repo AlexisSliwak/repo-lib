@@ -67,12 +67,19 @@ for approval, clones tracked source into a new worktree folder, and registers
 its origin. Each project has its own library folder. Cloning leaves submodules
 uninitialized.
 
-- Star frequently used projects to pin them in the sidebar and at the top of
-  the library. Use **Pinned** to hide everything else.
+- Switch between **Grid view** and **List view** next to the sort button.
+  Star a project to pin it in the sidebar and at the top of either view.
+  Select **Pinned** to hide everything else. Use **Toggle sidebar** in the
+  top bar to make more room. These layout choices last for this window.
 - **Check projects** compares saved files with each local checkout. It leaves
   files untouched and never fetches from a remote. Select **Needs review** to
   see projects with differences, incomplete checks or unavailable checkouts.
-  Stopping keeps results from projects already checked.
+  **In sync** includes only projects with at least one saved file and no
+  differences or incomplete comparisons. Stopping keeps finished results.
+  Use **Not checked** after a partial check to find the remaining projects.
+- Select a project's **to review** count to check it again and show the files
+  that still need attention. If everything now matches, you see all files.
+  Opening the project by name shows all files unless you entered a file search.
 - Type a project or checked filename in the search box. Press `/` or
   `Ctrl/Cmd+F` to focus it. **Quick switcher** (`Ctrl/Cmd+K`) finds projects,
   checked files and actions from any page. Use the arrow keys and Enter to
@@ -83,8 +90,11 @@ uninitialized.
 ### Check and sync files
 
 The project view compares each saved file in the active profile with the
-worktree. A profile copy takes precedence over Shared. Filter by status or
-scope, then select a filename for details and profile actions.
+worktree. A profile copy takes precedence over Shared. Choose **Needs review**
+to hide matching files, or filter by an individual status or scope. Select a
+filename for details and profile actions. The active profile and **Sync project**
+controls sit beside the files or above them in a narrow window. List filters
+do not limit a project-wide sync. Choose which files to apply in the review.
 
 | Status | What to do |
 | --- | --- |
@@ -109,11 +119,13 @@ Other changes, including cleanup, stay unchecked. Cancel to leave them all alone
 | **Restore** | Check Git first, then copy saved files back to the worktree. |
 
 - For ordinary sync operations, the desktop shows both directories and groups
-  the affected filenames by action. Removals in sync reviews affect only library
-  copies of files Git now tracks. Select a filename
-  to see its line changes in **Unified** or **Split** view. The comparison runs
+  the affected filenames by action. **Selected changes** counts the checked
+  files in each group across all filters and pages. Removals in sync reviews
+  affect only library copies of files Git now tracks. Select a filename to see
+  its line changes in **Unified** or **Split** view. The comparison runs
   from the current destination to the proposed result. File contents stay
-  hidden until selected. Use **Hide file contents** to close the preview.
+  hidden until selected. Use **Hide file contents** to return to the summary.
+  Filtering or paging the previewed file out of view also closes the preview.
   Binary files, non-UTF-8 files, files over 256 KiB, and exceptionally large
   text diffs show file sizes. Previews stay out of session activity.
   For a project-wide sync, every proposed change starts checked by default.

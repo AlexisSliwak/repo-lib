@@ -1,8 +1,8 @@
 ## In this nightly
 
 - **Desktop installers** add Repo Lib to Start, Applications or the Linux applications menu. Quit the app and run a newer installer to update that copy.
-- **Check projects** finds differences locally. Pin projects, filter by **Needs review** or use **Ctrl/Cmd+K** to search projects, checked filenames and actions.
-- **Stored files** shows the active profile, scope and local status of each file. Choose **Compare** or **View saved** to inspect a file privately, then start a fresh review for it. The review counts checked files hidden by a filter or on other pages.
+- Browse the **Project library** as a grid or list. **Check projects** finds differences locally. Open a project's review count to recheck it and focus on files that need attention. **Ctrl/Cmd+K** searches projects, checked filenames and actions.
+- **Stored files** shows the active profile, the scope and status of each file, and which way each sync copies files. **Compare** and **View saved** let you inspect a file before starting a fresh review. The review summarizes selected changes by action, including selections hidden by filters or pagination. A preview closes when its file leaves the list.
 - Choose **Dark**, **Light** or **System** under **Workspace details → Preferences**. The sidebar keeps common actions accessible in small windows.
 - **Workspace details → Updates** lets you choose Stable or Nightly and check GitHub. An approved update installs in a new portable folder. Open the new copy and repin your shortcuts. Automatic checks are off by default.
 - **Backups** exports a private, plaintext copy of registered projects and every profile. Import verifies it against your Git checkouts and activates a new library. Your old library and checkout stay in place.
