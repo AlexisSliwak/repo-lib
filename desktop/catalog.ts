@@ -1,5 +1,6 @@
 import type {FileCondition, StoredFile} from '../src/core/workflows.js';
 import type {ProfileView} from '../src/core/profiles.js';
+import type {ProjectCheck} from './contracts.js';
 import {button, group, icon, iconButton, node, visiblePath, type Icon} from './elements.js';
 import {size} from './review.js';
 
@@ -39,7 +40,9 @@ export const conditions: Record<FileCondition, {label: string; glyph: Icon; desc
 export function projectIcon(id: string) {
 	let hash = 0;
 	for (const c of id) hash = (hash * 31 + c.charCodeAt(0)) >>> 0;
-	return group('project-icon tone-' + (hash % 6), icon('folder'));
+	const folder = group('project-icon tone-' + (hash % 6), node('span', 'sheets'));
+	folder.setAttribute('aria-hidden', 'true');
+	return folder;
 }
 
 export function fileIcon(file: string) {
@@ -57,6 +60,38 @@ interface Page {
 	scope: string;
 }
 export const initialPage = (): Page => ({page: 0, descending: false, query: '', filter: 'all', scope: 'all'});
+
+export type FilterOption = [id: string, title: string, count: number];
+
+export function projectStatus(check: ProjectCheck | null | undefined) {
+	if (check === null) return {kind: 'blocked', label: 'Unavailable', glyph: 'alert'} as const;
+	if (!check) return {kind: 'unchecked', label: 'Not checked', glyph: 'clock'} as const;
+	if (!check.files.length) return {kind: 'empty-result', label: 'No stored files', glyph: 'archive'} as const;
+	if (check.attention) return {kind: 'different', label: check.attention + ' to review', glyph: 'different'} as const;
+	return {kind: 'same', label: 'In sync', glyph: 'checkCircle'} as const;
+}
+
+export function filterTabs(state: Page, label: string, options: FilterOption[], reset: () => void) {
+	const tabs = group('condition-tabs');
+	tabs.setAttribute('role', 'group');
+	tabs.setAttribute('aria-label', label);
+	for (const [id, title, count] of options) {
+		const tab = button(
+			title,
+			() => {
+				state.filter = id;
+				for (const option of tabs.querySelectorAll('button'))
+					option.setAttribute('aria-pressed', String(tab === option));
+				reset();
+			},
+			'condition-tab ' + id,
+		);
+		tab.setAttribute('aria-pressed', String(state.filter === id));
+		tab.append(node('span', '', String(count)));
+		tabs.append(tab);
+	}
+	return tabs;
+}
 
 interface ListOptions {
 	files: boolean;
@@ -105,6 +140,7 @@ export function listView({
 	const list = group('row-list ' + (files ? 'file-list' : 'project-list'));
 	const pager = group('pager');
 	const count = node('span', 'count');
+	count.setAttribute('role', 'status');
 	const ordered = [...items].sort(order.compare);
 	const pageSize = files ? 60 : 36;
 	const update = () => {
@@ -162,7 +198,7 @@ export function listView({
 		reset();
 	};
 	update();
-	return {controls, list, pager, count, reset, update};
+	return {controls, list, pager, count, reset};
 }
 
 export function fileBrowser(
@@ -184,31 +220,15 @@ export function fileBrowser(
 	const map = new Map(rows.map(row => [row.file, row]));
 	const counts = new Map<FileCondition, number>();
 	for (const row of rows) counts.set(row.condition, 1 + (counts.get(row.condition) ?? 0));
-	const tabs = group('condition-tabs');
-	tabs.setAttribute('role', 'group');
-	tabs.setAttribute('aria-label', 'Filter by local file status');
-	const conditionFilter = (filter: string, title: string, n: number) => {
-		const tab = button(
-			title,
-			() => {
-				state.filter = filter;
-				for (const option of tabs.querySelectorAll('button'))
-					option.setAttribute('aria-pressed', String(tab === option));
-				browser.reset();
-			},
-			'condition-tab ' + filter,
-		);
-		tab.setAttribute('aria-pressed', String(state.filter === filter));
-		tab.append(node('span', '', String(n)));
-		tabs.append(tab);
-	};
-	if (!counts.has(state.filter as FileCondition)) state.filter = 'all';
-	if (!active) state.scope = 'all';
-	conditionFilter('all', 'All files', rows.length);
+	const filters: FilterOption[] = [['all', 'All files', rows.length]];
+	const attention = rows.length - (counts.get('same') ?? 0);
+	if (attention) filters.push(['attention', 'Needs review', attention]);
 	for (const condition of Object.keys(conditions) as FileCondition[]) {
 		const n = counts.get(condition);
-		if (n) conditionFilter(condition, conditions[condition].label, n);
+		if (n) filters.push([condition, conditions[condition].label, n]);
 	}
+	if (!filters.some(([id]) => id === state.filter)) state.filter = 'all';
+	if (!active) state.scope = 'all';
 	const browser = listView({
 		files: true,
 		state,
@@ -216,9 +236,12 @@ export function fileBrowser(
 		items: rows.map(row => row.file),
 		clearFilters: actions.clearFilters,
 		save,
-		filter: file =>
-			(state.filter === 'all' || map.get(file)!.condition === state.filter) &&
-			(state.scope === 'all' || overrides.has(file) === (state.scope === 'profile')),
+		filter: file => {
+			const {condition} = map.get(file)!;
+			const matches =
+				state.filter === 'all' || (state.filter === 'attention' ? condition !== 'same' : condition === state.filter);
+			return matches && (state.scope === 'all' || overrides.has(file) === (state.scope === 'profile'));
+		},
 		render: file => {
 			const info = map.get(file)!;
 			const original = overrides.has(file) ? profile.current : 'Shared';
@@ -237,7 +260,7 @@ export function fileBrowser(
 				more.setAttribute('aria-expanded', String(!extra.hidden));
 				name.setAttribute('aria-expanded', String(!extra.hidden));
 			};
-			const more = iconButton('File options for ' + label, 'more', toggle, 'file-more');
+			const more = iconButton('File options for ' + label, 'right', toggle, 'file-more');
 			const name = button('', toggle, 'file-name');
 			name.title = label;
 			name.setAttribute('aria-label', 'Details for ' + label);
@@ -309,14 +332,14 @@ export function fileBrowser(
 			state.scope = scope.value;
 			browser.reset();
 		};
-		browser.controls.prepend(scope);
+		browser.controls.insertBefore(scope, browser.controls.lastChild);
 	}
 	const head = group(
 		'section-head files-head',
 		group('section-title', node('h2', '', 'Stored files'), browser.count),
 		browser.controls,
 	);
-	const result = [head, tabs];
+	const result = [head, filterTabs(state, 'Filter by local file status', filters, browser.reset)];
 	if (counts.has('unchecked'))
 		result.push(
 			group(

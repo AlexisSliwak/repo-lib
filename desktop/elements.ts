@@ -1,6 +1,11 @@
 const paths = {
+	sidebar: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM9 4v16',
+	grid: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
+	list: 'M4 5h.1M4 12h.1M4 19h.1M9 5h12M9 12h12M9 19h12',
+	arrow: 'M3 12h18m-6-6 6 6-6 6',
+	hide: 'M3 3l18 18M10 5.3a11 11 0 0 1 12 6.7 15 15 0 0 1-3 4M6 6.8A16 16 0 0 0 2 12c3 6 9 8 15 5M9 9a4 4 0 0 0 6 6',
+	remove: 'M5 12h14',
 	pin: 'm12 3 2.78 5.66 6.22.9-4.5 4.39 1.06 6.2L12 17.23 6.44 20.15 7.5 13.95 3 9.56l6.22-.9Z',
-	more: 'M5 12h.4 M12 12h.4 M19 12h.4',
 	compare: 'M9 6h10m-4-4 4 4-4 4M15 18H5m4 4-4-4 4-4',
 	different: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18 M8 10h8m-8 4h8m-2-7-4 10',
 	alert: 'm12 3 10 17H2L12 3z M12 9v4m0 3h.1',
@@ -15,7 +20,7 @@ const paths = {
 	keys: 'M3 5h18v14H3z M6 9h.1 M10 9h.1 M14 9h.1 M18 9h.1 M6 12h.1 M10 12h.1 M14 12h.1 M18 12h.1 M8 15h8',
 	help: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M9 9a3 3 0 1 1 4 2.8c-1 .4-1 1-1 2 M12 17h.1',
 	external: 'M14 4h6v6 M20 4l-9 9 M10 5H4v15h15v-6',
-	library: 'M3 7h6l2 2h10v10H3z M4 7V5h6l2 2h7v2',
+	library: 'M4 4v16M8 4v16M12 7v13M16 4l5 15',
 	layers: 'm3 8 9-4 9 4-9 4z M3 12l9 4 9-4 M3 16l9 4 9-4',
 	activity: 'M3 12h4l3-7 4 14 3-7h4',
 	settings: 'M4 6h9m4 0h3M4 12h3m4 0h9M4 18h11m4 0h1 M13 4v4m-6 2v4m8 2v4',
@@ -72,6 +77,19 @@ export function iconButton(label: string, glyph: Icon, action: () => void, extra
 	el.setAttribute('aria-label', label);
 	el.title = label;
 	return el;
+}
+
+export function syncButton(label: string, command: 'push' | 'pull', click: () => void) {
+	const storing = command === 'push';
+	const control = button(label, click, 'sync-direction ' + command, storing ? 'store' : 'restore');
+	const direction = storing ? 'Worktree → Library' : 'Library → Worktree';
+	control.append(node('span', '', direction));
+	control.setAttribute('aria-label', label);
+	control.setAttribute('aria-description', direction);
+	control.title = storing
+		? 'Review updating saved copies and cleaning up files Git now tracks.'
+		: 'Check Git, then review restoring saved copies.';
+	return control;
 }
 
 // A native close event is queued. Clear private previews and reused DOM ids
