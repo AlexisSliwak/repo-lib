@@ -24,18 +24,9 @@ check_unused_tag
 {
   echo "Prerelease built from [${GITHUB_SHA:0:10}]($site/commit/$GITHUB_SHA) · [Verification run]($site/actions/runs/$GITHUB_RUN_ID) · [Latest stable release]($site/releases/latest)"
   echo
+  node scripts/release-assets.mjs "$NIGHTLY_VERSION"
+  echo
   cat docs/nightly.md
-  echo
-  echo "## Downloads"
-  echo
-  echo "| Platform | x64 | ARM64 |"
-  echo "| --- | --- | --- |"
-  base="$site/releases/download/$tag/repo-lib-$NIGHTLY_VERSION"
-  echo "| Windows | [ZIP]($base-windows-x64.zip) | [ZIP]($base-windows-arm64.zip) |"
-  echo "| macOS | [Intel]($base-macos-x64.zip) | [Apple silicon]($base-macos-arm64.zip) |"
-  echo "| Linux | [tar.gz]($base-linux-x64.tar.gz) | [tar.gz]($base-linux-arm64.tar.gz) |"
-  echo
-  echo "[CLI tarball]($base-cli.tgz) · [SHA-256 checksums]($site/releases/download/$tag/SHA256SUMS) · [Setup and usage]($site/blob/$tag/README.md#desktop-app)"
 } > "$notes"
 
 id=$(gh api --method POST "$api/releases" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" \

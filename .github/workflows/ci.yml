@@ -108,7 +108,13 @@ jobs:
       - name: Exercise the packaged application code
         run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} pnpm run desktop:test:packaged
 
-      - name: Assemble portable builds and checksums
+      - name: Set up Linux installer tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo -n apt-get update
+          sudo -n apt-get install -y --no-install-recommends rpm rpm2cpio cpio desktop-file-utils
+
+      - name: Build and verify installers, updater archives and checksums
         run: bash scripts/archive-desktop.sh "${{ matrix.platform }}" "${{ matrix.arch }}"
 
       - name: Upload verified builds
@@ -117,6 +123,10 @@ jobs:
         with:
           name: repo-lib-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}
           path: |
+            delivery/repo-lib-*.exe
+            delivery/repo-lib-*.pkg
+            delivery/repo-lib-*.deb
+            delivery/repo-lib-*.rpm
             delivery/repo-lib-*.tar.gz
             delivery/repo-lib-*.zip
             delivery/repo-lib-*.tgz

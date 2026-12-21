@@ -3,6 +3,7 @@ import {createReadStream} from 'node:fs';
 import {readFile, readdir, stat, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {releaseFiles} from './release-assets.mjs';
 
 const commit = /^[0-9a-f]{40}$/u;
 const stable = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/u;
@@ -54,7 +55,7 @@ export async function stampNightly(file, sha, version) {
 	await writeFile(file, JSON.stringify({...pkg, version}, null, 2) + '\n');
 }
 
-// This runs only against the eight files produced by prepareRelease. Never use
+// This runs only against the files produced by prepareRelease. Never use
 // a name from the GitHub response as a path or run a downloaded executable.
 export async function verifyUploaded(release, directory, sha, version, draft) {
 	if (
@@ -65,15 +66,17 @@ export async function verifyUploaded(release, directory, sha, version, draft) {
 		release.prerelease !== true
 	)
 		throw new Error('Release identity or publication status changed.');
-	const files = await readdir(directory);
+	const files = [...releaseFiles(version).values()].flat();
+	files.push('SHA256SUMS');
+	const local = await readdir(directory);
 	const assets = new Map(release.assets.map(asset => [asset.name, asset]));
 	if (
-		files.length !== 8 ||
-		!files.includes('SHA256SUMS') ||
+		local.length !== files.length ||
+		files.some(name => !local.includes(name)) ||
 		assets.size !== files.length ||
 		release.assets.length !== files.length
 	)
-		throw new Error('Expected exactly seven downloads and SHA256SUMS.');
+		throw new Error('Expected every installer, updater archive, CLI package and SHA256SUMS.');
 	for (const name of files) {
 		const file = path.join(directory, name);
 		const asset = assets.get(name);

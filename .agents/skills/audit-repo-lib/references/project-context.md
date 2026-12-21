@@ -509,13 +509,23 @@ For focused evidence, select relevant existing test files through the test scrip
 
 `pnpm run check` runs the project gates from AGENTS.md and CI. It runs `pnpm run format:check`, `pnpm run lint`, `pnpm run typecheck`, `pnpm test`, `pnpm run coverage`, `pnpm run build`, `pnpm run pack:verify` and `pnpm run desktop:build`. Use the read-only formatting check during audits. Build recreates dist and prepack also builds. Package verification packs into a temporary directory, installs the tarball, and runs version, help, listing, profile, skipped-file and non-interactive transfer checks with synthetic config. CI also runs `pnpm audit --audit-level high` on Ubuntu with Node 24. Inspect security overrides in pnpm-workspace.yaml and revalidate advisory reachability before calling an affected development package an exploitable application defect. Installation and dependency audits can need registry access even though Git workflow tests use local remotes. Report environmental failures separately from product defects.
 
-Trace the frozen install through `.github/actions/setup/action.yml` and CI. Verify that Windows, macOS and Linux x64/arm64 packaging waits for the complete test matrix. Check native targets and archive contents in `scripts/archive-desktop.sh`, including ad hoc signature verification and launch of the extracted Mac app. Only main uploads development archives and checksums. Check that `pnpm run pack:verify --output <archive.tgz>` exports only a verified tarball and preserves an existing destination.
+Trace the frozen install through `.github/actions/setup/action.yml` and CI. Verify
+that Windows, macOS and Linux x64/arm64 packaging waits for the complete test
+matrix. Follow `scripts/archive-desktop.sh` into `scripts/installers/`. Compare
+installed resources with the packaged app. Check Windows setup and removal on
+a disposable runner, the Mac package's fixed destination and extracted app's
+signature, architecture and launch, and both Linux packages' versions, file
+permissions and menu launcher. Only main uploads builds and checksums. Check
+that `pnpm run pack:verify --output <archive.tgz>` exports only a verified
+tarball and preserves an existing destination.
 
 Review `.github/workflows/release.yml`, `.github/workflows/nightly.yml`,
-`scripts/{nightly,prepare-release}.mjs`, `scripts/{check,publish}-nightly.sh`
+`scripts/{nightly,prepare-release,release-assets}.mjs`, `scripts/{check,publish}-nightly.sh`
 and `tests/release.test.mjs`. Only the stable draft and nightly publish jobs
 need write access. Require the full matrix for the same commit, an unused tag,
-six native archives and one CLI with verified checksums. Exercise missing,
+eight installers, six updater archives and one CLI with verified checksums.
+Check both channels' download links against the promoted files and verify that
+the desktop updater still selects its exact archive. Exercise missing,
 extra, linked and corrupt entries in synthetic fixtures. Stable and npm releases
 stay manual. Scheduled nightlies check every 30 minutes and wait at least six
 hours after any nightly publication. Only an explicit forced manual dispatch

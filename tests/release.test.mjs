@@ -2,19 +2,21 @@ import {createHash} from 'node:crypto';
 import {appendFile, mkdir, readFile, readdir, rename, rm, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {expect, it} from 'vitest';
+import {downloadVerified, latestRelease, releaseChannel, repository} from '../desktop/releases.js';
 import {isNightly, planNightly, stampNightly, verifyUploaded} from '../scripts/nightly.mjs';
 import {prepareRelease} from '../scripts/prepare-release.mjs';
+import {downloadNotes} from '../scripts/release-assets.mjs';
 import {createSandbox, linkDirectory} from './helpers.js';
 
 const sha = 'b'.repeat(40);
 const version = '2.3.4';
 const targets = {
-	'linux-x64': ['linux-x64.tar.gz', 'cli.tgz'],
-	'linux-arm64': ['linux-arm64.tar.gz'],
-	'win32-x64': ['windows-x64.zip'],
-	'win32-arm64': ['windows-arm64.zip'],
-	'darwin-x64': ['macos-x64.zip'],
-	'darwin-arm64': ['macos-arm64.zip'],
+	'linux-x64': ['linux-x64.deb', 'linux-x64.rpm', 'linux-x64.tar.gz', 'cli.tgz'],
+	'linux-arm64': ['linux-arm64.deb', 'linux-arm64.rpm', 'linux-arm64.tar.gz'],
+	'win32-x64': ['windows-x64.exe', 'windows-x64.zip'],
+	'win32-arm64': ['windows-arm64.exe', 'windows-arm64.zip'],
+	'darwin-x64': ['macos-x64.pkg', 'macos-x64.zip'],
+	'darwin-arm64': ['macos-arm64.pkg', 'macos-arm64.zip'],
 };
 
 async function withBuilds(check, buildVersion = version) {
@@ -40,13 +42,14 @@ async function withBuilds(check, buildVersion = version) {
 		}
 		const mac = path.join(builds, `repo-lib-darwin-arm64-${sha}`);
 		const archive = path.join(mac, `repo-lib-${buildVersion}-macos-arm64.zip`);
-		await check({builds, destination, files, lines, mac, archive, root});
+		const installer = path.join(mac, `repo-lib-${buildVersion}-macos-arm64.pkg`);
+		await check({builds, destination, files, lines, mac, archive, installer, root});
 	} finally {
 		await cleanup();
 	}
 }
 
-it('promotes exactly six native archives and the CLI with one verified checksum file', async () => {
+it('promotes eight installers, six updater archives and the CLI with one verified checksum file', async () => {
 	await withBuilds(async ({builds, destination, files, lines}) => {
 		await prepareRelease(builds, destination, sha, version);
 		expect((await readdir(destination)).sort()).toEqual(['SHA256SUMS', ...files.keys()].sort());
@@ -58,6 +61,11 @@ it('promotes exactly six native archives and the CLI with one verified checksum 
 
 it.each([
 	['missing platform', ({mac}) => rm(mac, {recursive: true})],
+	['missing installer', ({installer}) => rm(installer)],
+	['empty installer', ({installer}) => writeFile(installer, '')],
+	['changed installer', ({installer}) => appendFile(installer, 'changed')],
+	['wrong installer architecture', ({installer}) => rename(installer, installer.replace('arm64.pkg', 'x64.pkg'))],
+	['unexpected installer format', ({installer}) => rename(installer, installer.replace('.pkg', '.dmg'))],
 	['missing archive', ({archive}) => rm(archive)],
 	['missing checksum list', ({mac}) => rm(path.join(mac, 'SHA256SUMS'))],
 	['empty archive', ({archive}) => writeFile(archive, '')],
@@ -101,6 +109,75 @@ const prior = {
 	target_commitish: 'a'.repeat(40),
 	published_at: '2026-12-12T03:47:15Z',
 };
+
+function uploadedAssets(files, build) {
+	return [...files].map(([name, bytes]) => ({
+		name,
+		state: 'uploaded',
+		browser_download_url: `${repository}/releases/download/v${build}/${name}`,
+		size: bytes.length,
+		digest: 'sha256:' + createHash('sha256').update(bytes).digest('hex'),
+	}));
+}
+
+it.each([version, nightly])('links the correct installer for each system and architecture in %s', build => {
+	const notes = downloadNotes(repository, build);
+	const links = text => [...text.matchAll(/\]\(([^)]+)\)/gu)].map(match => match[1]);
+	const base = `${repository}/releases/download/v${build}`;
+	const rows = notes.split('\n').filter(line => line.startsWith('|') && links(line).length);
+	expect(rows).toHaveLength(4);
+	for (const [system, platform, format] of [
+		['Windows', 'windows', 'exe'],
+		['macOS', 'macos', 'pkg'],
+		['Debian / Ubuntu', 'linux', 'deb'],
+		['Fedora', 'linux', 'rpm'],
+	]) {
+		const row = rows.find(line => line.includes(system));
+		expect(links(row)).toEqual(['x64', 'arm64'].map(arch => `${base}/repo-lib-${build}-${platform}-${arch}.${format}`));
+	}
+	expect(links(notes)).toContain(`${base}/SHA256SUMS`);
+	expect(links(notes)).toContain(`${base}/repo-lib-${build}-cli.tgz`);
+	expect(links(notes)).toContain(`${repository}/blob/v${build}/README.md#desktop-app`);
+});
+
+it.each([version, nightly])('delivers verified in-app updates alongside installers for %s', async build => {
+	await withBuilds(async ({builds, destination, files, root}) => {
+		await prepareRelease(builds, destination, sha, build);
+		files.set('SHA256SUMS', await readFile(path.join(destination, 'SHA256SUMS')));
+		const base = `${repository}/releases/download/v${build}/`;
+		const channel = releaseChannel(build);
+		const release = {
+			...prior,
+			tag_name: 'v' + build,
+			target_commitish: sha,
+			prerelease: channel === 'Nightly',
+			assets: uploadedAssets(files, build),
+		};
+		const signal = new AbortController().signal;
+		for (const [target, suffixes] of Object.entries(targets)) {
+			const [platform, arch] = target.split('-');
+			const update = await latestRelease(
+				channel,
+				signal,
+				async () => Response.json(release.prerelease ? [release] : release),
+				platform,
+				arch,
+			);
+			const suffix = suffixes.find(name => name.endsWith('.zip') || name.endsWith('.tar.gz'));
+			const name = `repo-lib-${build}-${suffix}`;
+			expect(update.archive.name).toBe(name);
+			const saved = path.join(root, name);
+			await downloadVerified(
+				update,
+				saved,
+				signal,
+				() => {},
+				async url => new Response(files.get(url.slice(base.length))),
+			);
+			expect(await readFile(saved)).toEqual(files.get(name));
+		}
+	}, build);
+});
 
 it('gates new nightlies on actual publication time and changed commits regardless of history ordering', () => {
 	const plan = (releases, date = now) => planNightly(releases, sha, version, date);
@@ -183,12 +260,7 @@ it('validates a complete nightly draft and publication with exact remote digests
 		await expect(prepareRelease(builds, destination, sha, nightly.replace('gb', 'gc'))).rejects.toThrow(/version/);
 		await prepareRelease(builds, destination, sha, nightly);
 		files.set('SHA256SUMS', await readFile(path.join(destination, 'SHA256SUMS')));
-		const assets = [...files].map(([name, bytes]) => ({
-			name,
-			size: bytes.length,
-			state: 'uploaded',
-			digest: 'sha256:' + createHash('sha256').update(bytes).digest('hex'),
-		}));
+		const assets = uploadedAssets(files, nightly);
 		const draft = {...prior, target_commitish: sha, tag_name: 'v' + nightly, draft: true, assets};
 		const check = (overrides = {}, expectedDraft = true) =>
 			verifyUploaded({...draft, ...overrides}, destination, sha, nightly, expectedDraft);
@@ -214,5 +286,10 @@ it('validates a complete nightly draft and publication with exact remote digests
 			await expect(check({assets: [...assets.slice(1), {...assets[0], ...changed}]})).rejects.toThrow(
 				/verified upload/,
 			);
+		// A matching upload count and hashes cannot legitimize a substituted installer.
+		const swapped = assets.find(asset => asset.name.endsWith('.exe'));
+		await rename(path.join(destination, swapped.name), path.join(destination, 'other.exe'));
+		swapped.name = 'other.exe';
+		await expect(check()).rejects.toThrow(/installer/);
 	}, nightly);
 });
