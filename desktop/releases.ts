@@ -20,6 +20,8 @@ export interface Release {
 	channel: Channel;
 	archive: Asset;
 	sums: Asset;
+	notes: string;
+	installers: (Asset & {format: 'exe' | 'pkg' | 'deb' | 'rpm'})[];
 }
 export type Request = typeof fetch;
 
@@ -42,6 +44,9 @@ function versionParts(version: string) {
 	return parts;
 }
 
+export function isReleaseVersion(value: unknown): value is string {
+	return typeof value === 'string' && !!versionParts(value);
+}
 export function canUpdate(running: string, version: string) {
 	const from = versionParts(running),
 		to = versionParts(version);
@@ -50,6 +55,20 @@ export function canUpdate(running: string, version: string) {
 	if (from.length !== to.length) return true;
 	for (const [i, value] of to.entries()) if (value !== from[i]) return value > from[i]!;
 	return false;
+}
+
+// These published Nightlies replace the shared desktop file on launch,
+// dropping drafts, update choices and layout. Earlier builds never wrote it.
+const incompatibleNightlies = new Set([
+	'0.3.0-nightly-202612121159-ged0a61581a',
+	'0.3.0-nightly-202612121828-gd3cc17a5b5',
+	'0.3.0-nightly-202612210251-g83340edb20',
+	'0.3.0-nightly-202612210950-g8bd6eff32e',
+]);
+export function desktopIncompatibility(version: string) {
+	return incompatibleNightlies.has(version)
+		? 'This Nightly can erase unfinished drafts, layout and update choices on launch. Keep using this copy or choose a newer Nightly.'
+		: undefined;
 }
 
 export function needsOlderWorkspace(version: string) {
@@ -86,6 +105,22 @@ function checkedAsset(assets: unknown[], version: string, name: string, max: num
 	return {name, url, size: asset.size, digest: asset.digest.slice(7)};
 }
 
+// Release bodies are untrusted. Keep only bounded text, with the generated
+// download table removed. Action URLs always come from checkedAsset.
+function releaseNotes(body: unknown) {
+	if (typeof body !== 'string') return '';
+	const text = body.slice(0, 64000).replace(/\r\n?/gu, '\n');
+	const changes = text.split(/^## (?:In this nightly|What[’']s new)\s*$/imu)[1];
+	const notes = changes ?? text.replace(/^## Desktop installers$[\s\S]*?(?=^## |(?![\s\S]))/gmu, '');
+	return notes
+		.replace(/[\p{Cf}\p{Cc}]/gu, ch => (ch === '\n' ? ch : ' '))
+		.replace(/\[([^\]\n]{1,200})\]\([^)\n]{1,2048}\)/gu, '$1')
+		.replace(/\*\*|`/gu, '')
+		.replace(/^#+ +/gmu, '')
+		.trim()
+		.slice(0, 16000);
+}
+
 function candidate(item: unknown, channel: Channel) {
 	if (
 		!record(item) ||
@@ -106,11 +141,12 @@ function candidate(item: unknown, channel: Channel) {
 			!version.endsWith('-g' + item.target_commitish.slice(0, 10)))
 	)
 		return;
-	return {version, published: Date.parse(item.published_at), assets: item.assets};
+	return {version, published: Date.parse(item.published_at), assets: item.assets, body: item.body};
 }
 
 async function request(url: string, signal: AbortSignal, get: Request, download = false) {
 	for (let i = 0; i <= 4; i++) {
+		signal.throwIfAborted();
 		const response = await get(url, {
 			signal,
 			redirect: 'manual',
@@ -177,7 +213,20 @@ export async function latestRelease(
 			if (!Array.isArray(assets)) break;
 			const archive = checkedAsset(assets, version, platformAsset(version, platform, arch), 512 * 1024 * 1024);
 			const sums = checkedAsset(assets, version, 'SHA256SUMS', 64 * 1024);
-			return {version, channel, archive, sums};
+			const formats =
+				platform === 'linux'
+					? (['deb', 'rpm'] as const)
+					: platform === 'darwin'
+						? (['pkg'] as const)
+						: (['exe'] as const);
+			const installers: Release['installers'] = [];
+			for (const format of formats) {
+				const name = archive.name.replace(/\.(?:zip|tar\.gz)$/u, '.' + format);
+				// Historical releases only had portable archives.
+				if (assets.some(asset => record(asset) && asset.name === name))
+					installers.push({...checkedAsset(assets, version, name, 512 * 1024 * 1024), format});
+			}
+			return {version, channel, archive, sums, installers, notes: releaseNotes(selected.body)};
 		}
 		if (channel === 'Stable' || releases.length < 100) break;
 	}
@@ -207,6 +256,7 @@ export async function downloadVerified(
 		.split(/\r?\n/u)
 		.filter(line => line.slice(66) === archive.name);
 	if (matching.length !== 1 || matching[0] !== archive.digest + ' *' + archive.name) corrupt();
+	timeout.throwIfAborted();
 	const file = await open(destination, 'wx', 0o600);
 	try {
 		created?.(await file.stat({bigint: true}));

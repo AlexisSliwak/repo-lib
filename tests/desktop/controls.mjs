@@ -4,8 +4,7 @@ import {mkdir, readFile, readdir, rename, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {clipboard, dialog, shell} from 'electron';
 
-function release(nightly) {
-	const version = nightly ? '99.0.0-nightly-202607101030-gdddddddddd' : '99.0.0';
+export function release(nightly, version = nightly ? '99.0.0-nightly-202607101030-gdddddddddd' : '99.0.0') {
 	const os = {linux: 'linux', darwin: 'macos', win32: 'windows'}[process.platform];
 	const asset = `repo-lib-${version}-${os}-${process.arch}.${os === 'linux' ? 'tar.gz' : 'zip'}`;
 	return {
@@ -14,7 +13,14 @@ function release(nightly) {
 		published_at: '2026-07-10T10:30:00Z',
 		draft: false,
 		prerelease: nightly,
-		assets: [asset, 'SHA256SUMS'].map(name => ({
+		body: '## What’s New\n\n- Review faster. <img src=x onerror=alert(1)>',
+		assets: [
+			asset,
+			'SHA256SUMS',
+			...{linux: ['deb', 'rpm'], darwin: ['pkg'], windows: ['exe']}[os].map(ext =>
+				asset.replace(/\.(?:zip|tar\.gz)$/u, '.' + ext),
+			),
+		].map(name => ({
 			name,
 			state: 'uploaded',
 			size: 100,
@@ -160,11 +166,32 @@ export async function checkDesktopControls({win, scratch, run, until, click, inp
 	await click('Updates');
 	assert.equal(await run("document.querySelector('.running-build .path').textContent"), 'Repo Lib ' + version);
 	assert.equal(await run("document.querySelector('#update-channel').value"), 'Stable');
+	await click('What’s New · ' + version, 'summary').catch(() => {
+		throw new Error('Missing offline release notes');
+	});
+	assert.match(await run("document.querySelector('.release-notes').innerText"), /profiles/);
 	await click('Check now');
 	await until("document.querySelector('#release-check').innerText.includes('Try again')");
 	assert.ok(!(await run("document.body.innerText.includes('secret')")));
 	await click('Try again');
 	await until("document.querySelector('#release-check').innerText.includes('Stable 99.0.0 available')");
+	await click('What’s New · 99.0.0', 'summary');
+	assert.match(await run("document.querySelector('#release-check').innerText"), /Review faster/);
+	assert.equal(await run("!!document.querySelector('#release-check img')"), false);
+	await run("document.querySelector('.installer-actions button').click()");
+	await until("document.querySelector('.preference-status')?.innerText.includes('Download requested')");
+	const installer = opened.pop();
+	assert.equal(installer.origin, 'https://github.com');
+	assert.ok(
+		installer.pathname.endsWith(
+			'/releases/download/v99.0.0/repo-lib-99.0.0-' +
+				{linux: 'linux', darwin: 'macos', win32: 'windows'}[process.platform] +
+				'-' +
+				process.arch +
+				'.' +
+				{linux: 'deb', darwin: 'pkg', win32: 'exe'}[process.platform],
+		),
+	);
 	await select('update-channel', 'Nightly');
 	await run("document.querySelector('#notifications').click()");
 	await saved();
@@ -194,6 +221,57 @@ export async function checkDesktopControls({win, scratch, run, until, click, inp
 	await until("!document.querySelector('dialog[open]')");
 	assert.deepEqual(await readdir(files), []);
 	assert.equal(requests.length, 3);
+	// The other channel may legitimately offer an earlier build. Exercise
+	// both the visible controls and the main-process guard with a v2 workspace.
+	const legacyNightly = !version.includes('-nightly-');
+	if (!legacyNightly) await select('update-channel', 'Stable');
+	const legacy = release(legacyNightly, legacyNightly ? '0.2.0-nightly-202607101030-gdddddddddd' : '0.2.0');
+	const previousFetch = globalThis.fetch;
+	let metadataOnly = 0;
+	globalThis.fetch = async url => {
+		metadataOnly++;
+		assert.match(url, /api\.github\.com/);
+		return Response.json(legacyNightly ? [legacy] : legacy);
+	};
+	await click('Check now');
+	await until("document.querySelector('#release-check').innerText.includes('cannot read your profiles')");
+	assert.equal(await run("document.querySelectorAll('.installer-actions button,.portable-update').length"), 0);
+	const blocked = await run(`(async()=>{
+		const {version,installers}=await window.repoLib.updateStatus();
+		const installer=installers[0];
+		const error=await window.repoLib.downloadInstaller(version,installer.name,installer.digest).then(()=>'',e=>e.message);
+		await window.repoLib.backgroundDownload(version,'start');
+		const result=await window.repoLib.run('installUpdate');
+		return [error,result.status,result.message];
+	})()`);
+	assert.match(blocked[0], /cannot read your profiles/);
+	assert.equal(blocked[1], 'failed');
+	assert.match(blocked[2], /cannot read your profiles/);
+	await until("window.repoLib.updateStatus().then(s=>s.download?.phase==='error')");
+	assert.equal(metadataOnly, 1);
+	if (legacyNightly) {
+		const unsafe = release(true, '0.3.0-nightly-202612210950-g8bd6eff32e');
+		unsafe.target_commitish = '8bd6eff32e' + '0'.repeat(30);
+		globalThis.fetch = async url => {
+			assert.match(url, /api\.github\.com/);
+			metadataOnly++;
+			return Response.json([unsafe]);
+		};
+		await click('Check now');
+		await until("document.querySelector('#release-check').innerText.includes('erase unfinished drafts')");
+		assert.equal(await run("document.querySelectorAll('.installer-actions button,.portable-update').length"), 0);
+		const errors = await run(`(async()=>{
+			const {version,installers:[item]}=await window.repoLib.updateStatus();
+			const native = await window.repoLib.downloadInstaller(version,item.name,item.digest).then(()=>'',e=>e.message);
+			const portable = await window.repoLib.run('installUpdate');
+			return [native, portable.message];
+		})()`);
+		for (const error of errors) assert.match(error, /newer Nightly/);
+		assert.equal(metadataOnly, 2);
+	}
+	assert.equal(opened.length, 0);
+	assert.equal(await readFile(config, 'utf8'), original);
+	globalThis.fetch = previousFetch;
 	await select('update-channel', 'Stable');
 	await click('Help & logs');
 	await until("document.querySelector('.diagnostic-log').innerText.includes('pull  failed')");

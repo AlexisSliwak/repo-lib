@@ -41,8 +41,22 @@ export interface Workspace {
 	usesProfiles: boolean;
 	activeProfiles: string[];
 }
+export const formCommands = [
+	'init',
+	'importWorkspace',
+	'exportWorkspace',
+	'clone',
+	'profile',
+	'setUpstream',
+	'addRemote',
+] as const;
+export interface Draft {
+	command: (typeof formCommands)[number];
+	project?: string;
+	request?: ProfileRequest;
+}
 export type Question =
-	| {kind: 'text'; message: string; placeholder: string; initial?: string}
+	| {kind: 'text'; message: string; placeholder: string; initial?: string; draft?: string}
 	| {kind: 'select'; message: string; options: readonly SelectOption[]}
 	| {kind: 'confirm'; message: string; acceptLabel?: string}
 	| {kind: 'review'; plan: SyncReview};
@@ -58,6 +72,7 @@ export const failureReasons = [
 	'network or ref',
 	'authentication',
 	'git',
+	'git conflict',
 	'diverged',
 	'disk full',
 	'permissions',
@@ -82,29 +97,37 @@ export interface Outcome {
 	status: 'completed' | 'cancelled' | 'failed';
 	message?: string;
 	retryRemote?: boolean;
+	draftAvailable?: boolean;
 	check?: ProjectCheck;
 	inspection?: {id: number; rows: StoredFile[]};
 	profile?: ProfileView;
 	project?: string;
 	summary?: SyncSummary;
 	repository?: RepositoryInfo;
-	installed?: {version: string; directory: string; compatible: boolean};
+	installed?: {version: string; directory: string};
 }
 export type SupportPage = 'report' | 'suggest' | 'guide' | 'releases';
 export interface DesktopApi {
 	settings(layout?: string | null, selection?: string | null): Promise<DesktopState>;
-	savePreferences(preferences: Preferences): Promise<DesktopState>;
+	savePreferences(preferences: Preferences, answered?: boolean): Promise<DesktopState>;
 	resetPreferences(): Promise<DesktopState | null>;
+	removeAppData(): Promise<void>;
 	saveSession(session: SavedSession): Promise<void>;
 	updateStatus(): Promise<UpdateStatus>;
 	checkUpdates(): Promise<void>;
+	backgroundDownload(version: string, action: 'start' | 'cancel' | 'discard'): Promise<void>;
 	dismissUpdate(): Promise<void>;
-	openInstalled(relaunch: boolean): Promise<void>;
+	downloadInstaller(version: string, name: string, digest: string): Promise<void>;
+	openInstalled(relaunch: boolean, version: string): Promise<void>;
+	forgetInstalled(version: string): Promise<void>;
 	onUpdate(listener: (state: UpdateStatus) => void): () => void;
 	support(page: SupportPage): Promise<void>;
 	diagnostics(action: 'read' | 'copy' | 'clear'): Promise<string>;
 	workspace(): Promise<Workspace | null>;
-	run(command: Command, project?: string, request?: ProfileRequest): Promise<Outcome>;
+	run(command: Command, project?: string, request?: ProfileRequest, recover?: boolean): Promise<Outcome>;
+	recovery(): Promise<{draft?: Draft; interrupted: boolean}>;
+	discardDraft(): Promise<boolean>;
+	edit(id: number, value: string): Promise<void>;
 	answer(id: number, value: Answer): Promise<boolean>;
 	preview(id: number, file: string): Promise<Preview>;
 	compare(id: number, file: string): Promise<Preview>;

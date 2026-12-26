@@ -21,6 +21,7 @@ it.each([
 	{args: [], code: 0, pattern: /Usage:/u},
 	{args: ['--help'], code: 0, pattern: /Usage:/u},
 	{args: ['push', '--help'], code: 0, pattern: /Usage:/u},
+	{args: ['whats-new'], code: 0, pattern: /Repo Lib .*(Stable|Nightly)[\s\S]+profiles/iu},
 	{args: ['--version'], code: 0, pattern: /^\d+\.\d+\.\d+/u},
 	{args: ['unknown-command'], code: 2, pattern: /Unknown command/u},
 	{args: ['--all'], code: 2, pattern: /supported only/u},

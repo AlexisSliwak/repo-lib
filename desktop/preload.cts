@@ -3,13 +3,17 @@ import type {DesktopApi} from './contracts.js';
 const {contextBridge, ipcRenderer} = require('electron') as typeof import('electron');
 const api: DesktopApi = {
 	settings: (layout, selection) => ipcRenderer.invoke('repo:settings', layout, selection),
-	savePreferences: preferences => ipcRenderer.invoke('repo:savePreferences', preferences),
+	savePreferences: (preferences, answered) => ipcRenderer.invoke('repo:savePreferences', preferences, answered),
 	resetPreferences: () => ipcRenderer.invoke('repo:resetPreferences'),
+	removeAppData: () => ipcRenderer.invoke('repo:removeAppData'),
 	saveSession: value => ipcRenderer.invoke('repo:session', value),
 	updateStatus: () => ipcRenderer.invoke('repo:updateStatus'),
 	checkUpdates: () => ipcRenderer.invoke('repo:checkUpdates'),
+	backgroundDownload: (version, action) => ipcRenderer.invoke('repo:backgroundDownload', version, action),
 	dismissUpdate: () => ipcRenderer.invoke('repo:dismissUpdate'),
-	openInstalled: relaunch => ipcRenderer.invoke('repo:openInstalled', relaunch),
+	downloadInstaller: (version, name, digest) => ipcRenderer.invoke('repo:downloadInstaller', version, name, digest),
+	forgetInstalled: version => ipcRenderer.invoke('repo:forgetInstalled', version),
+	openInstalled: (relaunch, version) => ipcRenderer.invoke('repo:openInstalled', relaunch, version),
 	onUpdate: listener => {
 		const receive = (_event: Electron.IpcRendererEvent, value: Parameters<typeof listener>[0]) => listener(value);
 		ipcRenderer.on('repo:update', receive);
@@ -18,7 +22,10 @@ const api: DesktopApi = {
 	support: page => ipcRenderer.invoke('repo:support', page),
 	diagnostics: action => ipcRenderer.invoke('repo:diagnostics', action),
 	workspace: () => ipcRenderer.invoke('repo:workspace'),
-	run: (command, project, request) => ipcRenderer.invoke('repo:run', command, project, request),
+	run: (command, project, request, recover) => ipcRenderer.invoke('repo:run', command, project, request, recover),
+	recovery: () => ipcRenderer.invoke('repo:recovery'),
+	discardDraft: () => ipcRenderer.invoke('repo:discardDraft'),
+	edit: (id, value) => ipcRenderer.invoke('repo:edit', id, value),
 	answer: (id, value) => ipcRenderer.invoke('repo:answer', id, value),
 	preview: (id, file) => ipcRenderer.invoke('repo:preview', id, file),
 	compare: (id, file) => ipcRenderer.invoke('repo:compare', id, file),

@@ -24,8 +24,11 @@ export const shortcuts = Object.keys(shortcutLabels) as Shortcut[];
 export interface Preferences {
 	theme: 'Dark' | 'Light' | 'System';
 	pinned: string[];
+	projectLayout: 'grid' | 'list';
+	sidebarHidden: boolean;
 	channel: Channel;
 	automaticChecks: boolean;
+	automaticDownloads: boolean;
 	notifications: boolean;
 	restoreSession: boolean;
 	shortcuts: Record<Shortcut, string>;
@@ -37,8 +40,11 @@ export function defaults(): Preferences {
 	return {
 		theme: 'Dark',
 		pinned: [],
+		projectLayout: 'grid',
+		sidebarHidden: false,
 		channel: 'Stable',
 		automaticChecks: false,
+		automaticDownloads: false,
 		notifications: true,
 		restoreSession: true,
 		shortcuts: {
@@ -91,6 +97,9 @@ export function checkPreferences(value: unknown): asserts value is Preferences {
 		!record(value) ||
 		Object.keys(value).some(key => !Object.hasOwn(defaults(), key)) ||
 		(value.theme !== 'Dark' && value.theme !== 'Light' && value.theme !== 'System') ||
+		(value.projectLayout !== 'grid' && value.projectLayout !== 'list') ||
+		typeof value.sidebarHidden !== 'boolean' ||
+		typeof value.automaticDownloads !== 'boolean' ||
 		!Array.isArray(value.pinned) ||
 		new Set(value.pinned).size !== value.pinned.length ||
 		!Array.from(value.pinned).every(key => typeof key === 'string' && /^[a-f0-9]{64}$/u.test(key)) ||
@@ -160,4 +169,5 @@ export interface DesktopState {
 	session: SavedSession | null;
 	warning: string;
 	mac: boolean;
+	askForUpdates: boolean;
 }

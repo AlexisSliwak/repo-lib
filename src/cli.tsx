@@ -24,6 +24,13 @@ async function main(args: readonly string[]): Promise<number> {
 		process.stdout.write(HELP_TEXT);
 		return 0;
 	}
+	if (command.name === 'whats-new') {
+		const build = await version();
+		const {highlights} = await import('./core/whats-new.js');
+		const channel = build.includes('-nightly-') ? 'Nightly' : 'Stable';
+		process.stdout.write(`Repo Lib ${build} · ${channel}\n\n${highlights.map(text => '• ' + text).join('\n')}\n`);
+		return 0;
+	}
 	if (command.name === 'version') {
 		process.stdout.write(`${await version()}\n`);
 		return 0;

@@ -113,7 +113,32 @@ export type PullReadinessReason =
 	| 'missing-upstream-remote'
 	| 'remote-url-mismatch';
 
+const gitFailureMessages = {
+	authentication: 'Git could not sign in. Check your SSH agent or Git credential helper, then try again.',
+	'network or ref':
+		'Git could not reach the requested branch. Check your connection, the address and branch, then try again.',
+	'git conflict':
+		'Git stopped because local files would be overwritten. Check ignored files too, and back up your changes outside the checkout before retrying.',
+	diverged: 'The local and upstream branches have diverged. Resolve them in Git before restoring private files.',
+	git: 'Git could not complete the operation. Check the repository status and your permissions before retrying.',
+};
+
+function gitFailure(args: readonly string[], stderr: Buffer): keyof typeof gitFailureMessages {
+	if (
+		args.includes('merge') &&
+		args.includes('--no-overwrite-ignore') &&
+		/would be overwritten/iu.test(stderr.toString())
+	)
+		return 'git conflict';
+	const command = args[0];
+	if (command !== 'ls-remote' && command !== 'fetch' && command !== 'clone') return 'git';
+	return /authenticat|permission denied|could not read username|publickey/iu.test(stderr.toString())
+		? 'authentication'
+		: 'network or ref';
+}
+
 export class GitCommandError extends Error {
+	readonly reason: keyof typeof gitFailureMessages;
 	readonly cwd: string;
 	readonly args: readonly string[];
 	readonly exitCode: number;
@@ -124,10 +149,12 @@ export class GitCommandError extends Error {
 		cwd: string,
 		args: readonly string[],
 		result: GitCommandResult,
-		message = `Git command failed with exit code ${result.exitCode}`,
+		reason: keyof typeof gitFailureMessages = gitFailure(args, result.stderr),
 	) {
-		const detail = result.stderr.toString('utf8').trim();
-		super(detail.length > 0 ? `${message}: ${detail}` : message);
+		// Git stderr may include embedded credentials or arbitrary remote output.
+		// Keep it available to callers, out of public errors and redirected logs.
+		super(`${gitFailureMessages[reason]} (Git exit code ${result.exitCode})`);
+		this.reason = reason;
 		this.name = 'GitCommandError';
 		this.cwd = cwd;
 		this.args = [...args];
@@ -864,12 +891,7 @@ export async function pullFastForward(
 	const counts = await runGit(root, range, {signal});
 	const [local, remote] = pathOutput(counts).split(/\s+/u).map(Number);
 	if (local && remote) {
-		throw new GitCommandError(
-			root.gitRoot,
-			range,
-			{...counts, exitCode: 1},
-			'The local and upstream branches have diverged. Resolve them in Git before restoring private files',
-		);
+		throw new GitCommandError(root.gitRoot, range, {...counts, exitCode: 1}, 'diverged');
 	}
 	const children = (await readRegisteredChildren?.()) ?? [];
 	await assertPullSnapshot(preflight, head, signal);

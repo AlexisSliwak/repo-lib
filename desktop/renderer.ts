@@ -18,6 +18,7 @@ import {
 	type ProjectCheck,
 	type Answer,
 	type Command,
+	type Draft,
 	type Outcome,
 	type Progress,
 	type Prompt,
@@ -69,7 +70,6 @@ let inspection: Outcome['inspection'];
 const checks = new Map<string, ProjectCheck | null>();
 let lastScan = '';
 let browserPage = initialPage();
-let projectLayout: 'grid' | 'list' = 'grid';
 let profile: Outcome['profile'];
 let feedback: {project: string; title: string; detail: string} | undefined;
 let repository: Outcome['repository'];
@@ -168,11 +168,18 @@ async function reload(resume = false) {
 		$<HTMLButtonElement>('refresh').disabled = true;
 		content.inert = true;
 		content.setAttribute('aria-busy', 'true');
-		const next = await api.workspace().finally(() => {
-			listing = false;
-			content.inert = false;
-			content.removeAttribute('aria-busy');
-		});
+		const next = await api
+			.workspace()
+			.then(async current => {
+				const recovery = await api.recovery();
+				showRecovery(recovery.draft, recovery.interrupted);
+				return current;
+			})
+			.finally(() => {
+				listing = false;
+				content.inert = false;
+				content.removeAttribute('aria-busy');
+			});
 		if (ticket !== generation) return;
 		const switched = workspace !== null && workspace.key !== next?.key;
 		if (workspace?.key !== next?.key) {
@@ -210,6 +217,7 @@ async function reload(resume = false) {
 		checks.clear();
 		lastScan = '';
 		inspection = undefined;
+		$('recovery-notice').hidden = true;
 		workspaceError = errorText(error);
 		render();
 	}
@@ -477,15 +485,15 @@ function libraryView() {
 	layouts.setAttribute('aria-label', 'Project layout');
 	for (const layout of ['grid', 'list'] as const) {
 		const toggle = iconButton(layout === 'grid' ? 'Grid view' : 'List view', layout, () => {
-			projectLayout = layout;
+			void settings.layout({projectLayout: layout});
 			browse.list.dataset.layout = layout;
 			for (const control of layouts.querySelectorAll('button'))
 				control.setAttribute('aria-pressed', String(control === toggle));
 		});
-		toggle.setAttribute('aria-pressed', String(layout === projectLayout));
+		toggle.setAttribute('aria-pressed', String(layout === settings.preferences.projectLayout));
 		layouts.append(toggle);
 	}
-	browse.list.dataset.layout = projectLayout;
+	browse.list.dataset.layout = settings.preferences.projectLayout;
 	browse.controls.append(layouts);
 	content.append(
 		heading(
@@ -900,6 +908,8 @@ function applyAppearance() {
 lightMode.onchange = applyAppearance;
 function preferencesChanged() {
 	applyAppearance();
+	$('sidebar').hidden = settings.preferences.sidebarHidden;
+	$('toggle-sidebar').setAttribute('aria-expanded', String(!$('sidebar').hidden));
 	const key = $('quick').querySelector('kbd')!;
 	key.textContent = settings.keyLabel('quick').replaceAll(' ', '');
 	key.toggleAttribute('data-long', key.textContent.length > 6);
@@ -1091,13 +1101,47 @@ function render() {
 	else activityView();
 	if (listing)
 		for (const action of content.querySelectorAll<HTMLButtonElement>('.page-head button,.back')) action.disabled = true;
-	const notice = $<HTMLButtonElement>('update-notice');
-	notice.disabled = listing || syncing;
+	for (const action of document.querySelectorAll<HTMLButtonElement>('.app-prompt button, #ready-update'))
+		action.disabled = listing || syncing;
+	$<HTMLButtonElement>('toggle-sidebar').disabled = listing || syncing;
 	$('refresh').title = 'Reload workspace · ' + settings.keyLabel('reload');
 	saveSession();
 }
 
-function launch(command: Command, request?: ProfileRequest, focus?: ReviewTarget) {
+function showRecovery(draft: Draft | undefined, interrupted: boolean) {
+	const notice = $('recovery-notice');
+	notice.hidden = !draft && !interrupted;
+	if (notice.hidden) return;
+	const detail = $('recovery-detail');
+	$('recovery-title').textContent = draft
+		? `Unfinished form · ${titles[draft.command]}${draft.project ? ' · ' + visiblePath(draft.project) : ''}`
+		: 'Repo Lib reopened after an interruption';
+	detail.textContent = interrupted
+		? 'Check any completed changes. Nothing resumed automatically.'
+		: 'Recover your last entries before typing into another form. Review each step again.';
+	const recover = $('recover-draft');
+	recover.hidden = !draft;
+	recover.onclick = async () => {
+		if (!draft || listing || syncing) return;
+		if (draft.project) await openProject(draft.project, draft.command === 'profile' ? 'project' : 'remotes');
+		else if (draft.command === 'init' || draft.command === 'clone') route('library');
+		else {
+			settings.go('backup');
+			route('settings');
+		}
+		if (workspaceError || loadError || (draft.project && draft.project !== project)) {
+			detail.textContent = 'Reload this workspace and check the project before recovering the form.';
+			return;
+		}
+		launch(draft.command, draft.request, undefined, true);
+	};
+	const discard = $('discard-draft');
+	discard.textContent = draft ? 'Discard' : 'Dismiss';
+	discard.onclick = async () => {
+		if (!draft || (await api.discardDraft())) notice.hidden = true;
+	};
+}
+function launch(command: Command, request?: ProfileRequest, focus?: ReviewTarget, recover = false) {
 	if (listing || syncing || modal.open) return;
 	feedback = undefined;
 	syncing = true;
@@ -1131,7 +1175,7 @@ function launch(command: Command, request?: ProfileRequest, focus?: ReviewTarget
 	$('operation-prompt').replaceChildren();
 	$('operation-state').textContent = 'Preparing…';
 	modal.showModal();
-	void execute(command, request);
+	void execute(command, request, recover);
 }
 function stopButton() {
 	return button('Cancel operation', async () => {
@@ -1141,7 +1185,7 @@ function stopButton() {
 		await api.cancel();
 	});
 }
-async function execute(command: Command, request?: ProfileRequest) {
+async function execute(command: Command, request: ProfileRequest | undefined, recover: boolean) {
 	const running = active!;
 	$('operation-state').textContent = ['addFiles', 'addFolder', 'push', 'discover', 'pull'].includes(command)
 		? 'Preparing file review…'
@@ -1149,7 +1193,7 @@ async function execute(command: Command, request?: ProfileRequest) {
 	$('operation-actions').replaceChildren(stopButton());
 	let outcome: Outcome;
 	try {
-		outcome = await api.run(command, running.project || undefined, request);
+		outcome = await api.run(command, running.project || undefined, request, recover);
 	} catch (error) {
 		outcome = {status: 'failed', message: errorText(error)};
 	}
@@ -1200,7 +1244,7 @@ async function execute(command: Command, request?: ProfileRequest) {
 	if (outcome.status === 'failed' && !outcome.retryRemote) {
 		const step =
 			command === 'installUpdate'
-				? 'Return to Updates to check again or download the archive from GitHub Releases.'
+				? 'Return to Updates to check again or download the installer from GitHub Releases.'
 				: command === 'pull'
 					? 'Check Repository settings and review any completed Git changes before trying again.'
 					: command === 'importWorkspace' || command === 'exportWorkspace'
@@ -1208,11 +1252,11 @@ async function execute(command: Command, request?: ProfileRequest) {
 						: 'Review any completed changes, then reload the workspace before trying again.';
 		$('operation-prompt').append(node('p', 'muted help-copy', step));
 	}
-	const done = button('Done', () => void dismiss(), 'primary');
+	const done = button(outcome.installed ? 'Later' : 'Done', () => void dismiss(), outcome.installed ? '' : 'primary');
 	const actions = $('operation-actions');
 	actions.replaceChildren(done);
-	if (outcome.retryRemote && (command === 'pull' || command === 'clone')) {
-		const retry = button(command === 'pull' ? 'Retry Restore' : 'Start clone again', async () => {
+	if (outcome.draftAvailable) {
+		const retry = button('Edit and retry', async () => {
 			retry.disabled = true;
 			const original = workspace?.key;
 			await dismiss();
@@ -1220,27 +1264,42 @@ async function execute(command: Command, request?: ProfileRequest) {
 				workspace?.key === original &&
 				!workspaceError &&
 				!loadError &&
-				(command === 'clone' || (view === 'project' && project === running.project))
+				(!running.project || project === running.project)
+			)
+				launch(command, request, undefined, true);
+		});
+		actions.prepend(retry);
+	} else if (outcome.retryRemote && command === 'pull') {
+		const retry = button('Retry Restore', async () => {
+			retry.disabled = true;
+			const original = workspace?.key;
+			await dismiss();
+			if (
+				workspace?.key === original &&
+				!workspaceError &&
+				!loadError &&
+				view === 'project' &&
+				project === running.project
 			)
 				launch(command, undefined, running.focus);
 		});
 		actions.prepend(retry);
 	}
 	if (outcome.installed) {
+		const {version} = outcome.installed;
 		const open = async (relaunch: boolean) => {
+			const controls = actions.querySelectorAll('button');
+			for (const control of controls) control.disabled = true;
 			try {
-				await api.openInstalled(relaunch);
+				await api.openInstalled(relaunch, version);
 			} catch (error) {
 				$('operation-state').textContent = errorText(error);
+			} finally {
+				for (const control of controls) control.disabled = false;
 			}
 		};
 		actions.prepend(button('Show in folder', () => void open(false)));
-		if (outcome.installed.compatible)
-			actions.append(button('Open new version and quit', () => void open(true), 'primary'));
-		else
-			$('operation-prompt').append(
-				node('p', 'pending', 'Use a separate workspace for this older version. Your current workspace uses profiles.'),
-			);
+		actions.append(button('Update and Restart', () => void open(true), 'primary'));
 	}
 	done.focus();
 }
@@ -1343,7 +1402,7 @@ function showQuestion(prompt: Prompt) {
 		const input = node('input', 'text-input');
 		input.id = 'question-value';
 		input.placeholder = prompt.placeholder;
-		input.value = prompt.initial ?? '';
+		input.value = prompt.draft ?? prompt.initial ?? '';
 		input.autocomplete = 'off';
 		input.spellcheck = false;
 		const browse = button(
@@ -1369,6 +1428,7 @@ function showQuestion(prompt: Prompt) {
 	const next = button('Continue', () => void respond(control.value), 'primary');
 	next.disabled = !control.value.trim();
 	control.oninput = () => {
+		if (prompt.kind === 'text' && question?.id === prompt.id) void api.edit(prompt.id, control.value);
 		next.disabled = !control.value.trim();
 	};
 	control.onkeydown = e => {
@@ -1403,6 +1463,7 @@ $('refresh').onclick = () => void reload();
 $('toggle-sidebar').onclick = () => {
 	const sidebar = $('sidebar');
 	sidebar.hidden = !sidebar.hidden;
+	void settings.layout({sidebarHidden: sidebar.hidden});
 	$('toggle-sidebar').setAttribute('aria-expanded', String(!sidebar.hidden));
 	if (!sidebar.hidden) renderProjectNav();
 };

@@ -71,6 +71,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           node scripts/release-assets.mjs "$VERSION" > "$RUNNER_TEMP/release-notes.md"
+          echo >> "$RUNNER_TEMP/release-notes.md"
+          sed '1s/^## In this nightly$/## What’s New/' docs/nightly.md >> "$RUNNER_TEMP/release-notes.md"
           gh release create "v$VERSION" "$RUNNER_TEMP/release/"* \
             --target "$GITHUB_SHA" --draft --title "Repo Lib $VERSION" \
             --notes-file "$RUNNER_TEMP/release-notes.md"

@@ -61,12 +61,25 @@ check that its location can be recorded again. Can reopening a session expose
 previews, replay an approval or select a project from another workspace? Check
 offline Git failures, credential redaction and a fresh preflight on retry.
 
+Trace a text prompt through `desktop/drafts.ts` and `desktop/main.ts`. Use
+`tests/desktop-drafts.test.ts` and `tests/desktop/recovery.mjs` to check invalid
+input, renderer interruption, a locked keyring, stale encryption results and a
+changed workspace or active profile. Verify that no plaintext, approvals,
+selections or pending mutations return after reopening. Check layout across
+restarts. In a disposable profile, test default retention and explicit deletion
+in Help & logs and the uninstall review. Replace the state file during approval
+and check that neither removal nor shutdown writes touch the replacement.
+
 Follow a channel change through `desktop/updater.ts`, `desktop/releases.ts`
-and `desktop/installer.ts`. Check Stable defaults, automatic checks disabled
-on first use, independent notices, stale responses and actual native download
-selection. Verify metadata, redirects, checksums and archive paths before
-extraction. Exercise cancellation, directory replacement, incompatible profiles
-and changes before relaunch. Use `tests/desktop-updates.test.ts` and the offline
+and `desktop/installer.ts`. Check both launch consent answers across restarts,
+manual checks, independent notices and automatic download opt-in. Complete a
+check and download while typing. Verify withdrawal, cancellation, stale
+responses and focus in `tests/desktop/updates.mjs`. Compare running and offered
+release notes with `repo-lib whats-new` and the release bodies. Verify the native
+installer choice, metadata, redirects, checksums, cached bytes and archive paths
+before use. Exercise directory replacement, incompatible profiles, legacy
+desktop writers that drop drafts and consent, postponement and changes before
+relaunch. Use `tests/desktop-updates.test.ts` and the offline
 archive install in `scripts/verify-update.mjs`. Keep all test installs isolated.
 
 Trace `transferWorkflow` into `src/core/backups.ts` using `tests/backups.test.ts`.
@@ -497,7 +510,7 @@ with names such as `--push` and `--all`. Exercise exact remote, branch and merge
 
 No telemetry is sent. Compare the desktop's in-memory activity with the bounded, local diagnostic log. Trace `DesktopStore.note` through storage, display, copy and confirmed clearing. Inject synthetic errors and malformed saved entries. Verify that raw text, paths, addresses, profile names and file contents cannot reach diagnostics or support links.
 
-Operational messages flow through `WorkflowUi`. Prompt-capable commands use `WorkflowApp` and Ink when stdin and stdout are both terminals. All listings and commands with either stream redirected use `runLineWorkflow`. Check that each filename is written once, a redirected confirmation exits with a visible error, and a closed output pipe reports to stderr after cleanup. Exercise the final write and cancellation with `tests/line-workflow.test.ts`. Both use the same workflow failure and cancellation status mapping. Usage and bootstrap errors go to stderr in `src/cli.tsx`. Check a narrow captured output with the installed CLI. Follow filesystem/Git exceptions through `errorMessage` and error classes. `GitCommandError` retains stdout/stderr and uses stderr in its message; verify whether URLs, private paths, or payload could appear in diagnostics before exporting evidence.
+Operational messages flow through `WorkflowUi`. Prompt-capable commands use `WorkflowApp` and Ink when stdin and stdout are both terminals. All listings and commands with either stream redirected use `runLineWorkflow`. Check that each filename is written once, a redirected confirmation exits with a visible error, and a closed output pipe reports to stderr after cleanup. Exercise the final write and cancellation with `tests/line-workflow.test.ts`. Both use the same workflow failure and cancellation status mapping. Usage and bootstrap errors go to stderr in `src/cli.tsx`. Check a narrow captured output with the installed CLI. Follow filesystem/Git exceptions through `errorMessage` and error classes. `GitCommandError` keeps subprocess buffers internal. Inject synthetic remote output and check safe recovery advice and exit status in the terminal and desktop. Exercise new marker creation with a credential-bearing URL through both entry points. Verify that credentials, private paths and payload stay out of diagnostics and exported evidence.
 
 Check busy-label cleanup in `finally`, duplicate workflow prevention, cancellation without an active prompt, and whether `WorkflowUi.signal` reaches Git pulls and filesystem checkpoints. Verify the final visible result corresponds to completed work; absent messages do not prove no files changed. FakeUi checks establish core decisions, while rendered frames and packaged process checks cover different boundaries. If interactive timing or another OS cannot be tested, name that gap.
 
@@ -525,7 +538,9 @@ and `tests/release.test.mjs`. Only the stable draft and nightly publish jobs
 need write access. Require the full matrix for the same commit, an unused tag,
 eight installers, six updater archives and one CLI with verified checksums.
 Check both channels' download links against the promoted files and verify that
-the desktop updater still selects its exact archive. Exercise missing,
+the desktop updater selects its exact native installer and portable archive.
+Check that Windows silent and elevated uninstall retain desktop data.
+Exercise missing,
 extra, linked and corrupt entries in synthetic fixtures. Stable and npm releases
 stay manual. Scheduled nightlies check every 30 minutes and wait at least six
 hours after any nightly publication. Only an explicit forced manual dispatch

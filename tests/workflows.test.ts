@@ -46,6 +46,36 @@ describe('command workflows', () => {
 		return project;
 	}
 
+	it.each(['init', 'push'] as const)(
+		'keeps credentials out of new plaintext remote markers during CLI %s',
+		async command => {
+			const project = path.join(sandbox.worktree, 'project');
+			await initRepository(project);
+			const sensitive = 'https://user:fixture-credential@example.invalid/repo?ticket=private';
+			await git(project, 'remote', 'add', 'origin', sensitive);
+			if (command === 'push') {
+				await mkdir(libraryProject, {recursive: true});
+				await registerProjects(sandbox, ['project']);
+				await expect(listWorkflow(new FakeUi(), sandbox.options(project))).resolves.toEqual([]);
+				await expect(stat(path.join(libraryProject, 'remote-repo.txt'))).rejects.toMatchObject({code: 'ENOENT'});
+			}
+			const ui = new FakeUi({select: ['existing'], text: [sandbox.library, sandbox.worktree]});
+			const run = () =>
+				command === 'init'
+					? initWorkflow(ui, sandbox.options(project))
+					: pushWorkflow(ui, false, sandbox.options(project));
+			await expect(run()).rejects.toThrow(/credentials/);
+			expect(JSON.stringify(ui.messages)).not.toMatch(/fixture-credential|ticket=/);
+			await expect(stat(path.join(libraryProject, 'remote-repo.txt'))).rejects.toMatchObject({code: 'ENOENT'});
+			const clean = 'https://example.invalid/repo';
+			await git(project, 'remote', 'set-url', 'origin', clean);
+			const retry = new FakeUi({select: ['existing'], text: [sandbox.library, sandbox.worktree]});
+			if (command === 'init') await initWorkflow(retry, sandbox.options(project));
+			else await pushWorkflow(retry, false, sandbox.options(project));
+			expect((await readFile(path.join(libraryProject, 'remote-repo.txt'), 'utf8')).trim()).toBe(clean);
+		},
+	);
+
 	it.each(['library', 'worktree'])(
 		'rejects initialization config collisions in the %s before creating roots',
 		async space => {

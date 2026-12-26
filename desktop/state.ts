@@ -1,10 +1,12 @@
 import {createHash} from 'node:crypto';
-import {lstat, readFile, writeFile} from 'node:fs/promises';
+import {lstat, readFile, unlink, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {replaceFileAtomic} from '../src/core/atomic-file.js';
 import {payloadPathIdentity} from '../src/core/path-policy.js';
 import {getConfigPath, type ProjectProfile, type ConfigPathOptions} from '../src/core/config.js';
-import {assertSafePath, getPathType} from '../src/core/filesystem.js';
+import {assertSafePath, fileState, sameFileState, type FileState} from '../src/core/filesystem.js';
+import type {InstallReceipt} from './installer.js';
+import {isReleaseVersion} from './releases.js';
 import {commands, failureReasons, type FailureReason, type Workspace, type Outcome} from './contracts.js';
 import {defaults, checkPreferences, record, validSession, type DesktopState, type SavedSession} from './preferences.js';
 
@@ -110,13 +112,20 @@ export function diagnosticText(log: readonly Diagnostic[], version: string) {
 function storedSettings({
 	theme,
 	pinned,
+	projectLayout,
+	sidebarHidden,
+	automaticDownloads,
 	shortcuts: {quick, ...shortcuts},
 	...preferences
 }: DesktopState['preferences']) {
-	return {preferences: {...preferences, shortcuts}, navigation: {theme, pinned, quick}};
+	return {
+		preferences: {...preferences, shortcuts},
+		navigation: {theme, pinned, quick, projectLayout, sidebarHidden},
+		updates: {automaticDownloads},
+	};
 }
 
-function loadSettings(value: unknown, navigation: unknown) {
+function loadSettings(value: unknown, navigation: unknown, updates: unknown) {
 	if (!record(value) || !record(value.shortcuts)) throw new Error('Invalid desktop preferences.');
 	if (navigation !== undefined && !record(navigation)) throw new Error('Invalid navigation preferences.');
 	const used = new Set(Object.values(value.shortcuts));
@@ -124,15 +133,39 @@ function loadSettings(value: unknown, navigation: unknown) {
 	const fallback = ['K', 'P', 'L', 'B', 'E']
 		.flatMap(key => ['Mod+' + key, 'Mod+Shift+' + key])
 		.find(binding => !used.has(binding));
-	const extra = navigation ?? {theme: 'Dark', pinned: [], quick: fallback};
+	const extra: Record<string, unknown> = navigation ?? {theme: 'Dark', pinned: [], quick: fallback};
 	const settings = {
 		...value,
+		automaticDownloads: record(updates) && updates.automaticDownloads === true,
+		projectLayout: extra.projectLayout ?? 'grid',
+		sidebarHidden: extra.sidebarHidden ?? false,
 		theme: extra.theme,
 		pinned: extra.pinned,
 		shortcuts: {...value.shortcuts, quick: extra.quick},
 	};
 	checkPreferences(settings);
 	return settings;
+}
+
+function installReceipt(value: unknown): InstallReceipt | null {
+	if (
+		!record(value) ||
+		!isReleaseVersion(value.version) ||
+		typeof value.stamp !== 'string' ||
+		!/^[a-f0-9]{64}$/u.test(value.stamp) ||
+		typeof value.directory !== 'string' ||
+		!path.isAbsolute(value.directory) ||
+		path.resolve(value.directory) !== value.directory ||
+		/[\p{Cc}\p{Cf}]/u.test(value.directory)
+	)
+		return null;
+	const name = path.basename(value.directory);
+	if (
+		!name.startsWith('Repo Lib ' + value.version + '-') ||
+		!/^[a-zA-Z0-9]{6}$/u.test(name.slice(('Repo Lib ' + value.version + '-').length))
+	)
+		return null;
+	return {version: value.version, stamp: value.stamp, directory: value.directory};
 }
 
 interface Stored {
@@ -142,6 +175,9 @@ interface Stored {
 	session: SavedSession | null;
 	log: Diagnostic[];
 	migrated: boolean;
+	askedAboutUpdates: boolean;
+	pendingInstall: InstallReceipt | null;
+	encryptedDraft: string | null;
 }
 const initial = (): Stored => ({
 	version: 1,
@@ -150,6 +186,9 @@ const initial = (): Stored => ({
 	session: null,
 	log: [],
 	migrated: false,
+	askedAboutUpdates: false,
+	pendingInstall: null,
+	encryptedDraft: null,
 });
 const unavailable =
 	'Changes apply to this window only. Check free space and permissions in the app data folder, then try again.';
@@ -164,6 +203,8 @@ export class DesktopStore {
 	private blocked = false;
 	private pending = Promise.resolve();
 	private file: string;
+	private known: FileState | null | undefined;
+	private removed = false;
 	constructor(
 		private readonly root: string,
 		private readonly options: ConfigPathOptions = {},
@@ -174,16 +215,19 @@ export class DesktopStore {
 		// An explicit REPO_LIB_CONFIG can point anywhere, including our JSON.
 		if (path.resolve(this.file).toLowerCase() === getConfigPath(this.options).toLowerCase()) throw new Error(conflict);
 		await assertSafePath(this.root, this.file);
+		const current = await fileState(this.file, 'destination');
+		if (this.known !== undefined && !sameFileState(this.known, current)) throw new Error('Desktop file changed.');
+		if (current && (await lstat(this.file)).nlink !== 1) throw new Error('Shared desktop file.');
+		return current;
 	}
 	async load() {
 		try {
-			await this.checkFile();
-			if ((await getPathType(this.file)) === 'missing') return;
-			const stat = await lstat(this.file);
-			if (!stat.isFile() || stat.size > 4 * 1024 * 1024) throw new Error();
+			this.known = await this.checkFile();
+			if (!this.known) return;
+			if (this.known.size > 4n * 1024n * 1024n) throw new Error();
 			const data: unknown = JSON.parse(await readFile(this.file, 'utf8'));
 			if (!record(data) || data.version !== 1 || typeof data.migrated !== 'boolean') throw new Error();
-			const preferences = loadSettings(data.preferences, data.navigation);
+			const preferences = loadSettings(data.preferences, data.navigation, data.updates);
 			this.state = {
 				version: 1,
 				preferences,
@@ -191,11 +235,36 @@ export class DesktopStore {
 				session: preferences.restoreSession && validSession(data.session) ? data.session : null,
 				log: Array.isArray(data.log) ? data.log.filter(diagnostic).slice(-maxEvents) : [],
 				migrated: data.migrated,
+				askedAboutUpdates: data.askedAboutUpdates === true || preferences.automaticChecks,
+				pendingInstall: installReceipt(data.pendingInstall),
+				encryptedDraft:
+					typeof data.encryptedDraft === 'string' && data.encryptedDraft.length <= 512 * 1024
+						? data.encryptedDraft
+						: null,
 			};
 		} catch (error) {
 			this.warning = error instanceof Error && error.message === conflict ? conflict : unreadable;
 			this.blocked = true;
 		}
+	}
+	// Before setup there are no workspace roots to identify a draft.
+	get setupKey() {
+		return hash('setup', getConfigPath(this.options));
+	}
+	get encryptedDraft() {
+		return this.state.encryptedDraft;
+	}
+	saveDraft(value: string | null) {
+		if (this.state.encryptedDraft === value) return this.pending;
+		this.state.encryptedDraft = value;
+		return this.write();
+	}
+	get pendingInstall() {
+		return this.state.pendingInstall;
+	}
+	rememberInstallation(receipt: InstallReceipt | null) {
+		this.state.pendingInstall = installReceipt(receipt);
+		return this.write();
 	}
 	get frame() {
 		return this.state.frame;
@@ -212,6 +281,7 @@ export class DesktopStore {
 			session: this.state.session,
 			warning: this.warning,
 			mac: process.platform === 'darwin',
+			askForUpdates: !this.state.askedAboutUpdates && !this.blocked,
 		};
 	}
 	async migrate(layout: unknown, selection: unknown) {
@@ -224,8 +294,9 @@ export class DesktopStore {
 		await this.pending;
 		return this.current;
 	}
-	async setPreferences(preferences: unknown) {
+	async setPreferences(preferences: unknown, answered = false) {
 		checkPreferences(preferences);
+		if (answered || preferences.automaticChecks) this.state.askedAboutUpdates = true;
 		this.state.preferences = structuredClone(preferences);
 		this.state.migrated = true;
 		if (!preferences.restoreSession) this.state.session = null;
@@ -257,7 +328,15 @@ export class DesktopStore {
 	}
 	async reset() {
 		this.blocked = false;
-		this.state = {...initial(), migrated: true, log: this.state.log, frame: this.frame};
+		this.state = {
+			...initial(),
+			migrated: true,
+			askedAboutUpdates: this.state.askedAboutUpdates,
+			pendingInstall: this.state.pendingInstall,
+			encryptedDraft: this.state.encryptedDraft,
+			log: this.state.log,
+			frame: this.frame,
+		};
 		await this.note('resetPreferences', 'completed');
 		return this.current;
 	}
@@ -268,9 +347,34 @@ export class DesktopStore {
 	flush() {
 		return this.pending;
 	}
+	// Serialize the confirmation with preference writes, including late resize
+	// events during shutdown. Removing a profile never means deleting its folder.
+	remove(confirm: () => Promise<boolean>) {
+		const removing = this.pending.then(async () => {
+			try {
+				if (this.blocked || this.warning || this.removed) throw new Error();
+				if (!this.known || !(await this.checkFile())) return false;
+				if (!(await confirm())) return false;
+				await this.checkFile();
+				await unlink(this.file);
+				this.removed = true;
+				return true;
+			} catch {
+				throw new Error(
+					'Local app data was preserved. Check the desktop preferences file and its permissions, then reopen Repo Lib.',
+				);
+			}
+		});
+		this.pending = removing.then(
+			() => {},
+			() => {},
+		);
+		return removing;
+	}
 	private write() {
 		if (this.blocked) return this.pending;
 		this.pending = this.pending.then(async () => {
+			if (this.removed) return;
 			try {
 				await this.checkFile();
 				const data = JSON.stringify({...this.state, ...storedSettings(this.preferences)});
@@ -279,6 +383,7 @@ export class DesktopStore {
 					await writeFile(temp, data, {mode: 0o600, flag: 'wx'});
 					await this.checkFile();
 				});
+				this.known = await fileState(this.file, 'destination');
 				this.warning = '';
 			} catch (error) {
 				this.warning = error instanceof Error && error.message === conflict ? conflict : unavailable;

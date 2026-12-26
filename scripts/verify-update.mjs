@@ -7,7 +7,7 @@ import {appendFile, mkdtemp, readFile, readdir, realpath, rm, stat} from 'node:f
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {Readable} from 'node:stream';
-import {installRelease} from '../desktop-out/app/desktop/installer.js';
+import {cacheRelease, installation, installRelease} from '../desktop-out/app/desktop/installer.js';
 import {platformAsset, releaseChannel} from '../desktop-out/app/desktop/releases.js';
 import {releaseFiles} from './release-assets.mjs';
 import {output} from './stage-desktop.mjs';
@@ -37,19 +37,31 @@ try {
 			digest: createHash('sha256').update(manifest).digest('hex'),
 		},
 	};
+	const get = async url => {
+		if (url === 'sums') return new Response(manifest);
+		if (url !== 'archive') throw new Error('Unexpected update request.');
+		return new Response(Readable.toWeb(createReadStream(archive)));
+	};
+	const direct = await installRelease(metadata, root, [], AbortSignal.timeout(180000), () => {}, get);
+	const original = await direct.executable();
+	const cached = await cacheRelease(metadata, root, [], AbortSignal.timeout(180000), () => {}, get);
 	const installed = await installRelease(
 		metadata,
 		root,
 		[],
 		AbortSignal.timeout(180000),
 		() => {},
-		async url => {
-			if (url === 'sums') return new Response(manifest);
-			if (url !== 'archive') throw new Error('Unexpected update request.');
-			return new Response(Readable.toWeb(createReadStream(archive)));
+		async () => {
+			throw new Error('Using a verified cached update must work offline.');
 		},
+		undefined,
+		cached,
 	);
+	await cached.discard();
+	const reopened = installation(JSON.parse(JSON.stringify(installed)));
 	const binary = await installed.executable();
+	assert.notEqual(original, binary);
+	assert.equal(await reopened.executable(), binary);
 	const resources =
 		process.platform === 'darwin'
 			? path.join(path.dirname(binary), '..', 'Resources', 'app')
@@ -58,7 +70,9 @@ try {
 	// Modifying only the disposable installation must also block relaunch.
 	await appendFile(path.join(resources, 'desktop', 'renderer.js'), '\n');
 	await assert.rejects(installed.executable(), /installed files changed/u);
-	console.log(`Verified installation from ${name}.`);
+	await assert.rejects(reopened.executable(), /installed files changed/u);
+	assert.equal(await direct.executable(), original);
+	console.log(`Verified direct and cached installation from ${name}, including recovery after a changed install.`);
 } finally {
 	await rm(root, {force: true, recursive: true, maxRetries: 5, retryDelay: 100});
 }

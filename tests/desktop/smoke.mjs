@@ -4,15 +4,20 @@ import {execFileSync} from 'node:child_process';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
-import {app, BrowserWindow, dialog} from 'electron';
+import {app, BrowserWindow, dialog, safeStorage} from 'electron';
 import {setupBrowsing, checkBrowsing} from './browsing.mjs';
 import {checkDesktopControls} from './controls.mjs';
+import {checkRecovery} from './recovery.mjs';
+import {updateFixture} from './updates.mjs';
 
 // The parent owns this temporary synthetic configuration. Never launch the harness against a user workspace.
 const scratch = process.env.REPO_LIB_TEST_ROOT;
 if (!scratch || process.env.REPO_LIB_CONFIG !== path.join(scratch, 'config.json'))
 	throw new Error('A disposable test profile is required.');
+app.setName('Repo Lib');
 app.disableHardwareAcceleration();
+// Never access a developer’s personal OS keychain from the smoke suite.
+safeStorage.isAsyncEncryptionAvailable = async () => false;
 const library = path.join(scratch, 'library');
 const worktree = path.join(scratch, 'worktree');
 const project = path.join(worktree, 'field-notes');
@@ -22,8 +27,28 @@ let selection = [];
 dialog.showOpenDialog = async () => ({canceled: !selection.length, filePaths: selection});
 async function smoke() {
 	const browsing = process.env.REPO_LIB_TEST_MODE === 'browsing';
-	if (browsing) await setupBrowsing(scratch);
+	globalThis.fetch = async () => {
+		throw new Error('Unexpected network request during a local test.');
+	};
+	const mode = process.env.REPO_LIB_TEST_MODE;
+	if (browsing || mode === 'consent' || mode === 'recovery') await setupBrowsing(scratch);
+	const updates = ['consent', 'download', 'postpone'].includes(mode) ? await updateFixture(mode, scratch) : undefined;
+	const uninstall = mode === 'keep-data' || mode === 'delete-data';
+	if (uninstall) {
+		app.commandLine.appendSwitch('review-uninstall');
+		dialog.showMessageBox = async options => {
+			assert.equal(BrowserWindow.getAllWindows().length, 0);
+			assert.equal(options.defaultId, 0);
+			assert.equal(options.cancelId, 0);
+			assert.deepEqual(options.buttons, ['Keep data', 'Delete data']);
+			assert.match(options.detail, /preferences.*diagnostics.*backups/);
+			await writeFile(path.join(scratch, mode), 'reviewed', {flag: 'wx'});
+			return {response: mode === 'delete-data' ? 1 : 0};
+		};
+		dialog.showErrorBox = () => app.exit(1);
+	}
 	await import(pathToFileURL(path.join(process.env.REPO_LIB_TEST_APP, 'desktop/main.js')).href);
+	if (uninstall) return;
 	await app.whenReady();
 	assert.equal(app.commandLine.hasSwitch('no-sandbox'), false, 'Desktop checks require the Chromium sandbox.');
 	let win;
@@ -57,6 +82,44 @@ async function smoke() {
 		);
 		await click('Continue', 'dialog button');
 	}
+	if (updates) {
+		await updates({run, click, until, win});
+		return;
+	}
+	if (process.env.REPO_LIB_TEST_MODE !== 'resume') {
+		await until("document.querySelector('#update-consent')?.hidden===false");
+		assert.match(
+			await run("document.querySelector('#update-consent').innerText"),
+			/GitHub.*at launch and every six hours/,
+		);
+		await click('No thanks');
+		await until("document.querySelector('#update-consent').hidden && !document.querySelector('#refresh').disabled");
+	}
+	if (mode === 'recovery') {
+		await checkRecovery({scratch, win, run, until, click, input});
+		await click('Workspace details');
+		await click('Help & logs');
+		const file = path.join(scratch, 'profile', 'repo-lib-desktop.json');
+		await writeFile(path.join(scratch, 'profile', 'other-installation'), 'untouched');
+		let response = 0,
+			reviewed = false;
+		dialog.showMessageBox = async (_owner, options) => {
+			assert.equal(options.defaultId, 0);
+			assert.equal(options.cancelId, 0);
+			assert.deepEqual(options.buttons, ['Keep data', 'Delete data and quit']);
+			assert.match(options.detail, /preferences.*diagnostics.*backups/);
+			reviewed = true;
+			return {response};
+		};
+		const before = await readFile(file);
+		await click('Review deletion…');
+		for (let i = 0; i < 100 && !reviewed; i++) await delay(20);
+		assert.ok(reviewed);
+		assert.deepEqual(await readFile(file), before);
+		response = 1;
+		await click('Review deletion…');
+		return;
+	}
 	if (browsing) {
 		await checkBrowsing({scratch, win, run, until, click});
 		app.quit();
@@ -67,6 +130,7 @@ async function smoke() {
 			"document.querySelector('main h1')?.textContent==='field-notes' && document.querySelector('.profile-select')?.value==='Preview'",
 		);
 		assert.equal(await run("!!document.querySelector('dialog[open]')"), false);
+		assert.equal(await run("document.querySelector('#update-consent').hidden"), true);
 		const saved = JSON.parse(await readFile(path.join(scratch, 'bounds.json'), 'utf8'));
 		const {width, height} = win.getNormalBounds();
 		assert.ok(

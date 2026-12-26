@@ -1,0 +1,242 @@
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {writeFileSync} from 'node:fs';
+import {mkdir, readFile, readdir, rename, writeFile} from 'node:fs/promises';
+import path from 'node:path';
+import {app, dialog, shell} from 'electron';
+import {release} from './controls.mjs';
+
+const digest = data => createHash('sha256').update(data).digest('hex');
+
+async function testArchive(scratch, version) {
+	if (process.platform !== 'linux') return Buffer.from('Synthetic download for cancellation and verification');
+	const folder = 'Repo Lib-linux-' + process.arch;
+	const root = path.join(scratch, folder);
+	const resources = path.join(root, 'resources', 'app');
+	await mkdir(path.join(resources, 'desktop'), {recursive: true});
+	await writeFile(path.join(root, 'Repo Lib'), 'Test fixture, never execute', {mode: 0o700});
+	await writeFile(
+		path.join(resources, 'package.json'),
+		JSON.stringify({name: 'repo-lib-desktop', version, main: 'desktop/main.js'}),
+	);
+	await writeFile(path.join(resources, 'desktop', 'main.js'), '// synthetic fixture');
+	return execFileSync('/usr/bin/tar', ['-czf', '-', '-C', scratch, folder]);
+}
+
+// Set up offline responses before main starts. No consent or test hooks in the application.
+export async function updateFixture(mode, scratch) {
+	const version = mode === 'consent' ? '99.1.0' : '99.1.1';
+	const releaseInfo = release(false, version);
+	const requests = [];
+	let finishCheck, finishDownload;
+	let aborted = 0;
+	const archive = mode === 'download' ? await testArchive(scratch, version) : Buffer.from('pending download fixture');
+	const [asset, sums] = releaseInfo.assets;
+	const manifest = Buffer.from(digest(archive) + ' *' + asset.name + '\n');
+	for (const [entry, data] of [
+		[asset, archive],
+		[sums, manifest],
+	]) {
+		entry.digest = 'sha256:' + digest(data);
+		entry.size = data.length;
+	}
+	globalThis.fetch = async (url, {signal}) => {
+		requests.push(url);
+		if (url.endsWith('/latest')) {
+			if (mode === 'consent')
+				await new Promise(resolve => {
+					finishCheck = resolve;
+				});
+			return Response.json(releaseInfo);
+		}
+		if (url === sums.browser_download_url) return new Response(manifest);
+		if (url !== asset.browser_download_url) throw new Error('Unexpected download');
+		return new Response(
+			new ReadableStream({
+				start(controller) {
+					controller.enqueue(archive.subarray(0, 10));
+					signal.addEventListener(
+						'abort',
+						() => {
+							aborted++;
+							controller.error(signal.reason);
+						},
+						{once: true},
+					);
+					finishDownload = () => {
+						controller.enqueue(archive.subarray(10));
+						controller.close();
+					};
+				},
+			}),
+		);
+	};
+	const destination = path.join(scratch, 'installed');
+	const config = await readFile(path.join(scratch, 'config.json'), 'utf8');
+	return async ({run, click, until, win}) => {
+		const saved = () => until("document.querySelector('.preference-status')?.textContent==='Saved on this device'");
+		const typing = async () => {
+			await run(
+				`{const e=document.querySelector('main input[type=search]');e.focus();e.value='atlas';e.dispatchEvent(new Event('input'));e.setSelectionRange(1,4);}`,
+			);
+		};
+		const verifyTyping = async () => {
+			assert.deepEqual(
+				await run(
+					'[document.activeElement.value,document.activeElement.selectionStart,document.activeElement.selectionEnd]',
+				),
+				['atlas', 1, 4],
+			);
+		};
+		const screen = async name => {
+			if (!process.env.REPO_LIB_TEST_CONTROLS) return;
+			await run(
+				'document.fonts.ready.then(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(true)))))',
+			);
+			await writeFile(
+				path.join(process.env.REPO_LIB_TEST_CONTROLS, name + '.png'),
+				(await win.webContents.capturePage()).toPNG(),
+			);
+		};
+		await until("!!document.querySelector('main input[type=search]') && !document.querySelector('#refresh').disabled");
+		if (mode === 'consent') {
+			await run('document.fonts.ready.then(()=>true)');
+			const changes = await run(`new Promise(done => {
+				let count = 0;
+				const observer = new MutationObserver(records => {count += records.length;});
+				observer.observe(document.body, {childList:true,subtree:true,characterData:true});
+				setTimeout(() => {observer.disconnect();done(count);}, 300);
+			})`);
+			assert.equal(changes, 0, 'An idle workspace should not keep rerendering');
+			assert.deepEqual(requests, []);
+			win.setSize(840, 580);
+			await until('innerWidth<=980');
+			await screen('consent');
+			await click('Allow checks');
+			await until("window.repoLib.updateStatus().then(s=>s.phase==='checking')");
+			await typing();
+			finishCheck();
+			await until("!document.querySelector('#update-notice').hidden");
+			await verifyTyping();
+			assert.match(await run("document.querySelector('#update-label').textContent"), /Stable 99\.1\.0/);
+			await screen('alert');
+			await click('Dismiss');
+			await until("document.querySelector('#update-notice').hidden");
+			assert.equal(requests.length, 1);
+			console.log('Confirmed no traffic before consent, a non-disruptive notification and dismissal.');
+			app.quit();
+			return;
+		}
+		assert.equal(await run("document.querySelector('#update-consent').hidden"), true);
+		if (mode === 'download') {
+			// A hidden progress bar can still hold the cancelled transfer's value.
+			const started = () => until("document.querySelector('.portable-update progress:not([hidden])')?.value>0");
+			await until("!document.querySelector('#update-notice').hidden");
+			assert.equal(requests.length, 1);
+			await click('Review update');
+			assert.equal(await run("document.querySelector('#automaticChecks').checked"), true);
+			assert.equal(await run("document.querySelector('#automaticDownloads').checked"), false);
+			await run("document.querySelector('#automaticDownloads').click()");
+			await started();
+			await run("document.querySelector('#automaticDownloads').click()");
+			await saved();
+			await until("!document.querySelector('.start-download').hidden");
+			assert.equal(aborted, 1);
+			assert.equal(requests.length, 3);
+			await run("document.querySelector('#automaticDownloads').click()");
+			await started();
+			assert.equal(requests.length, 5);
+			await click('Project library');
+			await typing();
+			finishDownload();
+			await until("window.repoLib.updateStatus().then(s=>s.download?.phase==='ready')");
+			await verifyTyping();
+			await click('Workspace details');
+			await click('Updates');
+			assert.match(await run("document.querySelector('.download-status').textContent"), /verified/);
+			await screen('download');
+			assert.equal(requests.length, 5);
+			await mkdir(destination);
+			if (process.platform === 'linux') {
+				dialog.showOpenDialog = async () => ({canceled: false, filePaths: [destination]});
+				await click('Install in new folder…');
+				await until("document.querySelector('#operation-prompt').innerText.includes('Install the downloaded')");
+				// Replacing the chosen folder while approval is open must stop the install.
+				await rename(destination, destination + '-original');
+				await mkdir(destination);
+				await click('Install update', 'dialog button');
+				await until("!!document.querySelector('#operation-state .failed')");
+				assert.match(
+					await run("document.querySelector('#operation-prompt').innerText"),
+					/folder or its contents changed/,
+				);
+				await screen('install-failure');
+				assert.deepEqual(await readdir(destination), []);
+				assert.deepEqual(await readdir(destination + '-original'), []);
+				assert.equal(await readFile(path.join(scratch, 'config.json'), 'utf8'), config);
+				assert.equal(requests.length, 5);
+				await click('Done', 'dialog button');
+				await click('Install in new folder…');
+				await click('Install update', 'dialog button');
+				await until("!!document.querySelector('#operation-state .completed')");
+				await click('Later', 'dialog button');
+				await until("!document.querySelector('dialog[open]') && !document.querySelector('#ready-update').hidden");
+				assert.equal((await readdir(destination)).length, 1);
+				assert.equal(requests.length, 5);
+			}
+			await run("document.querySelector('#notifications').click()");
+			await saved();
+			console.log(
+				'Confirmed startup check, automatic download opt-out, focus retention, verified reuse and postponement.',
+			);
+			app.quit();
+			return;
+		}
+		await until("window.repoLib.updateStatus().then(s=>s.phase==='available')");
+		assert.equal(await run("document.querySelector('#update-notice').hidden"), true);
+		assert.equal(await readFile(path.join(scratch, 'config.json'), 'utf8'), config);
+		if (process.platform !== 'linux') {
+			await click('Workspace details');
+			await click('Updates');
+			await click('Cancel download');
+			await until("document.querySelector('.download-status')?.innerText.includes('cancelled')");
+			app.quit();
+			return;
+		}
+		assert.equal(requests.length, 1);
+		await click('Restart ready');
+		await screen('restart');
+		let location = '';
+		shell.showItemInFolder = where => {
+			location = where;
+		};
+		await click('Show in folder');
+		const [folder] = await readdir(destination);
+		const expected = path.join(destination, folder, 'Repo Lib-linux-' + process.arch, 'Repo Lib');
+		const confirmed = () =>
+			new Promise(resolve => {
+				dialog.showMessageBox = async (_win, options) => {
+					assert.equal(options.defaultId, 0);
+					resolve(options.detail);
+					return {response: 0};
+				};
+			});
+		const keep = confirmed();
+		await click('Forget reminder');
+		assert.ok((await keep).includes('stay in its installation folder'));
+		assert.equal(await run("document.querySelector('#ready-update').hidden"), false);
+		const detail = confirmed();
+		await click('Update and Restart');
+		assert.ok((await detail).includes(folder));
+		assert.equal(location, expected);
+		dialog.showMessageBox = async () => ({response: 1});
+		app.relaunch = options => {
+			assert.deepEqual(options, {args: ['--user-data-dir=' + app.getPath('userData')], execPath: expected});
+			assert.equal(requests.length, 1);
+			writeFileSync(path.join(scratch, 'relaunch'), 'verified', {flag: 'wx'});
+			console.log('Confirmed muted startup, saved install and explicit restart into the verified executable.');
+		};
+		await click('Update and Restart');
+	};
+}

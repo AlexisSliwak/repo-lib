@@ -133,6 +133,12 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	assert.equal(await run("document.querySelector('#sidebar').hidden"), true);
 	assert.equal(await run("document.querySelector('#toggle-sidebar').getAttribute('aria-expanded')"), 'false');
 	assert.equal(await run("document.querySelector('main').getBoundingClientRect().left"), 0);
+	const layoutLoaded = once(win.webContents, 'did-finish-load');
+	win.reload();
+	await layoutLoaded;
+	await until('document.querySelectorAll(".project").length===12');
+	assert.equal(await run("document.querySelector('#sidebar').hidden"), true);
+	assert.equal(await run("document.querySelector('.layouts [aria-pressed=true]').title"), 'List view');
 	await click('Toggle sidebar');
 	await fit();
 	assert.equal(
