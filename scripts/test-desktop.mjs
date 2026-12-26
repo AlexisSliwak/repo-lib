@@ -1,4 +1,5 @@
-import {mkdtemp, mkdir, realpath, rm, writeFile} from 'node:fs/promises';
+import assert from 'node:assert/strict';
+import {mkdtemp, mkdir, readFile, realpath, rm, writeFile} from 'node:fs/promises';
 import {spawn, execFileSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
@@ -31,9 +32,30 @@ try {
 	execFileSync('git', ['add', '.gitignore'], {cwd: project, env});
 	// The second process verifies shutdown flushing, window recovery and
 	// session restoration from the same isolated profile.
-	for (const mode of ['first', 'resume', 'browsing']) {
-		const fixture = mode === 'browsing' ? path.join(scratch, 'browsing') : scratch;
-		if (mode === 'browsing') await mkdir(fixture);
+	const updates = path.join(scratch, 'updates');
+	await mkdir(updates);
+	for (const mode of [
+		'first',
+		'resume',
+		'browsing',
+		'recovery',
+		'consent',
+		'download',
+		'postpone',
+		'keep-data',
+		'delete-data',
+	]) {
+		const uninstall = mode === 'keep-data' || mode === 'delete-data';
+		const fixture =
+			uninstall || ['consent', 'download', 'postpone'].includes(mode)
+				? updates
+				: ['browsing', 'recovery'].includes(mode)
+					? path.join(scratch, mode)
+					: scratch;
+		if (['browsing', 'recovery'].includes(mode)) await mkdir(fixture);
+		const preferences = path.join(fixture, 'profile', 'repo-lib-desktop.json');
+		const stored = uninstall ? await readFile(preferences) : undefined;
+		const workspace = uninstall ? await readFile(path.join(fixture, 'config.json')) : undefined;
 		const child = spawn(
 			electron,
 			[`--user-data-dir=${path.join(fixture, 'profile')}`, path.join(root, 'tests/desktop/smoke.mjs')],
@@ -55,7 +77,21 @@ try {
 		} finally {
 			clearTimeout(timer);
 		}
+		if (uninstall) {
+			assert.deepEqual(await readFile(path.join(fixture, 'config.json')), workspace);
+			assert.equal(await readFile(path.join(fixture, mode), 'utf8'), 'reviewed');
+			if (mode === 'keep-data') assert.deepEqual(await readFile(preferences), stored);
+		}
+		if (mode === 'delete-data' || mode === 'recovery') {
+			await assert.rejects(readFile(preferences), {code: 'ENOENT'});
+			assert.equal(await readFile(path.join(fixture, 'library', 'tools', 'atlas', '.env'), 'utf8'), 'shared-default\n');
+			if (mode === 'recovery')
+				assert.equal(await readFile(path.join(fixture, 'profile', 'other-installation'), 'utf8'), 'untouched');
+			console.log('Verified optional app data removal, preserving workspace and other files.');
+		}
 	}
+	if (process.platform === 'linux' && (await readFile(path.join(updates, 'relaunch'), 'utf8')) !== 'verified')
+		throw new Error('Restart was not requested.');
 } finally {
 	await rm(scratch, {recursive: true, force: true, maxRetries: 5, retryDelay: 150});
 }

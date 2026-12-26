@@ -22,9 +22,10 @@ import {
 	repositoryInfoWorkflow,
 } from '../src/core/workflows.js';
 import {commands, projectCheck, type Command, type Progress, type Workspace} from './contracts.js';
+import type {FormDrafts} from './drafts.js';
 import {Operations} from './operations.js';
-import {windowFrame, workspaceWithKeys} from './state.js';
-import {startServices} from './services.js';
+import {DesktopStore, windowFrame, workspaceWithKeys} from './state.js';
+import {reviewRemoval, startServices} from './services.js';
 
 // Payload may itself be an .asar file. Use native filesystem semantics for the unpacked app.
 process.noAsar = true;
@@ -33,11 +34,28 @@ const page = pathToFileURL(path.join(directory, 'index.html')).href;
 let window: BrowserWindow | undefined;
 let quitting = false;
 let displayed: Workspace | null = null;
+let drafts: FormDrafts;
+let interrupted = false;
 let services: Awaited<ReturnType<typeof startServices>>;
 function send(event: Progress) {
-	if (window && !window.webContents.isDestroyed()) window.webContents.send('repo:progress', event);
+	if (event.kind === 'prompt') drafts.prompt(event.prompt);
+	if (window && !window.webContents.isDestroyed() && !window.webContents.isCrashed())
+		window.webContents.send('repo:progress', event);
 }
 const operations = new Operations(send);
+
+async function interruptWork(win: BrowserWindow) {
+	drafts.interrupt();
+	const outcome = await operations.cancel();
+	// The renderer cannot show an unfinished private folder after it closes.
+	if (outcome?.reason === 'partial output' && !win.isDestroyed())
+		await dialog.showMessageBox(win, {
+			type: 'warning',
+			message: 'Check for unfinished changes before trying again.',
+			detail: outcome.message ?? 'Cleanup could not finish. Check the destination for private files.',
+			buttons: ['OK'],
+		});
+}
 
 async function readWorkspace(): Promise<Workspace | null> {
 	try {
@@ -50,11 +68,12 @@ async function readWorkspace(): Promise<Workspace | null> {
 }
 
 const displayedProfiles = new Map<string, string>();
-async function run(command: Command, project: unknown, request: unknown) {
+async function run(command: Command, project: unknown, request: unknown, recover: boolean) {
 	const owner = window!;
 	const browsing = command === 'list' || command === 'compareAll' || command === 'checkProject';
 	return operations.run(
 		async ui => {
+			drafts.begin(command, displayed, project, request, recover);
 			if (command === 'installUpdate') return services.install(ui);
 			if (command === 'exportWorkspace' || command === 'importWorkspace') {
 				await transferWorkflow(ui, command === 'exportWorkspace' ? 'export' : 'import', {cwd: homedir()}, displayed);
@@ -193,9 +212,37 @@ function createWindow() {
 	win.webContents.setWindowOpenHandler(() => ({action: 'deny'}));
 	win.webContents.on('will-navigate', event => event.preventDefault());
 	win.webContents.on('will-attach-webview', event => event.preventDefault());
+	let lastCrash = 0;
 	win.webContents.on('render-process-gone', () => {
+		if (closing || quitting || win.isDestroyed()) return;
 		void store.note('renderer', 'failed');
-		void operations.cancel();
+		interrupted = true;
+		void (async () => {
+			await interruptWork(win);
+			if (closing || quitting || win.isDestroyed()) return;
+			displayed = null;
+			displayedProfiles.clear();
+			if (Date.now() - lastCrash < 30_000) {
+				const {response} = await dialog.showMessageBox(win, {
+					type: 'warning',
+					message: 'Repo Lib stopped responding again.',
+					detail:
+						'Close this window or try to reopen it. Completed changes will remain. No operation will resume automatically.',
+					buttons: ['Close', 'Reopen'],
+					defaultId: 0,
+					cancelId: 0,
+				});
+				if (win.isDestroyed() || closing || quitting) return;
+				if (!response) {
+					win.close();
+					return;
+				}
+			}
+			lastCrash = Date.now();
+			await win.loadURL(page);
+		})().catch(() => {
+			if (!win.isDestroyed()) win.close();
+		});
 	});
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const remember = () => {
@@ -231,7 +278,9 @@ function createWindow() {
 		closing = true;
 		remember();
 		void (async () => {
-			await operations.cancel();
+			await interruptWork(win);
+			await drafts.flush();
+			if (quitting || process.platform !== 'darwin') await services.stopUpdates();
 			await store.flush();
 			readyToClose = true;
 			if (quitting) app.quit();
@@ -266,6 +315,20 @@ if (!app.requestSingleInstanceLock()) {
 		window?.focus();
 	});
 	app.whenReady().then(async () => {
+		if (app.commandLine.hasSwitch('review-uninstall')) {
+			const store = new DesktopStore(app.getPath('userData'));
+			try {
+				await store.load();
+				await reviewRemoval(store);
+			} catch {
+				dialog.showErrorBox(
+					'Repo Lib desktop data was kept',
+					'The preferences file could not be safely removed. Your projects and library have not changed.',
+				);
+			}
+			app.quit();
+			return;
+		}
 		services = await startServices(
 			trusted,
 			() => window,
@@ -273,6 +336,7 @@ if (!app.requestSingleInstanceLock()) {
 			() => operations.running,
 			send,
 		);
+		drafts = services.drafts;
 		session.defaultSession.setPermissionRequestHandler((_wc, _permission, respond) => respond(false));
 		session.defaultSession.setPermissionCheckHandler(() => false);
 		Menu.setApplicationMenu(
@@ -286,10 +350,36 @@ if (!app.requestSingleInstanceLock()) {
 			displayed = await readWorkspace();
 			return displayed;
 		});
-		ipcMain.handle('repo:run', (event, command, project, request) => {
+		ipcMain.handle('repo:recovery', event => {
+			trusted(event);
+			const result = {draft: drafts.summary(displayed), interrupted};
+			interrupted = false;
+			return result;
+		});
+		ipcMain.handle('repo:discardDraft', async event => {
+			trusted(event);
+			if (operations.running || !drafts.summary(displayed)) return false;
+			const {response} = await dialog.showMessageBox(window!, {
+				type: 'warning',
+				message: 'Discard the unfinished form?',
+				detail: 'This clears the saved text. Your projects and files will stay untouched.',
+				buttons: ['Cancel', 'Discard draft'],
+				defaultId: 0,
+				cancelId: 0,
+			});
+			if (!response || operations.running) return false;
+			await drafts.discard();
+			return true;
+		});
+		ipcMain.handle('repo:edit', (event, id, value) => {
+			trusted(event);
+			drafts.edit(id, value);
+		});
+		ipcMain.handle('repo:run', (event, command, project, request, recover) => {
 			trusted(event);
 			if (!commands.includes(command)) throw new Error('Unknown desktop command.');
-			return run(command, project, request).then(result => {
+			return run(command, project, request, recover === true).then(result => {
+				drafts.finish(result);
 				// A library scan can visit hundreds of checkouts. Don't write a preference
 				// file or evict prior diagnostics for each row in that read-only scan.
 				if (command !== 'checkProject') void services.store.note(command, result.status, result.reason);
@@ -298,7 +388,9 @@ if (!app.requestSingleInstanceLock()) {
 		});
 		ipcMain.handle('repo:answer', (event, id, value) => {
 			trusted(event);
-			return operations.answer(id, value);
+			if (!operations.answer(id, value)) return false;
+			drafts.answered(id, value);
+			return true;
 		});
 		ipcMain.handle('repo:compare', (event, id, file) => {
 			trusted(event);

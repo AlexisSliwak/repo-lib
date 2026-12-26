@@ -1,5 +1,5 @@
 import path from 'node:path';
-import {readFile, writeFile, mkdir} from 'node:fs/promises';
+import {readFile, writeFile, mkdir, rename, link} from 'node:fs/promises';
 import {it, expect} from 'vitest';
 import {createSandbox, linkDirectory} from './helpers.js';
 import {checkPreferences, defaults, resumeProject, reviewFor, shortcutFor} from '../desktop/preferences.js';
@@ -116,6 +116,54 @@ it('never initializes or resets over a workspace configuration at the preference
 	expect((await store.reset()).warning).toMatch(/REPO_LIB_CONFIG/);
 	expect(await readFile(file, 'utf8')).toBe('workspace');
 });
+it('keeps local state by default, deletes only the reviewed file and never recreates it during quit', async () => {
+	await using box = await createSandbox();
+	const store = new DesktopStore(box.root);
+	await store.load();
+	const file = path.join(box.root, 'repo-lib-desktop.json');
+	const sibling = path.join(box.root, 'unrelated.json');
+	await writeFile(sibling, 'preserved');
+	await store.migrate(null, null);
+	await store.saveDraft('opaque');
+	await store.note('launch', 'completed');
+	const before = await readFile(file);
+	expect(await store.remove(async () => false)).toBe(false);
+	expect(await readFile(file)).toEqual(before);
+	const removing = store.remove(async () => true);
+	const late = store.note('renderer', 'failed');
+	expect(await removing).toBe(true);
+	await late;
+	await store.frameChanged({x: 0, y: 0, width: 1000, height: 800, maximized: false});
+	await expect(readFile(file)).rejects.toMatchObject({code: 'ENOENT'});
+	expect(await readFile(sibling, 'utf8')).toBe('preserved');
+});
+it('protects replaced, linked, unreadable and configuration files from app-data removal', async () => {
+	await using box = await createSandbox();
+	const file = path.join(box.root, 'repo-lib-desktop.json');
+	const store = new DesktopStore(box.root);
+	await store.load();
+	await store.migrate(null, null);
+	const original = path.join(box.root, 'original');
+	await expect(
+		store.remove(async () => {
+			await rename(file, original);
+			await writeFile(file, 'belongs to someone else');
+			return true;
+		}),
+	).rejects.toThrow(/preserved/i);
+	await store.note('launch', 'completed');
+	expect(await readFile(file, 'utf8')).toBe('belongs to someone else');
+	for (const other of [new DesktopStore(box.root), new DesktopStore(box.root, {configPath: file})]) {
+		await other.load();
+		await expect(other.remove(async () => true)).rejects.toThrow(/preserved/i);
+	}
+	await rename(file, path.join(box.root, 'unrelated'));
+	await link(original, file);
+	const linked = new DesktopStore(box.root);
+	await linked.load();
+	await expect(linked.remove(async () => true)).rejects.toThrow(/preserved/i);
+	expect(await readFile(file)).toEqual(await readFile(original));
+});
 it('retains only bounded structured events and discards injected diagnostic text on read and copy', async () => {
 	await using box = await createSandbox();
 	const store = new DesktopStore(box.root);
@@ -199,6 +247,21 @@ it('upgrades old bindings without taking over Quick switcher keys and persists a
 	expect(reopened.preferences.pinned).not.toContain(another.projectKeys[0]);
 	expect((await reopened.reset()).preferences).toEqual(defaults());
 });
+it('keeps only a validated portable install receipt across a reset and restart, separate from diagnostics', async () => {
+	await using box = await createSandbox();
+	const store = new DesktopStore(box.root);
+	const receipt = {version: '1.0.0', directory: path.join(box.root, 'Repo Lib 1.0.0-X7KsrY'), stamp: 'a'.repeat(64)};
+	await store.rememberInstallation({...receipt});
+	await store.reset();
+	const reopen = new DesktopStore(box.root);
+	await reopen.load();
+	expect(reopen.pendingInstall).toEqual(receipt);
+	expect(diagnosticText(reopen.log, '0.3.0')).not.toContain(receipt.directory);
+	for (const invalid of [{directory: '../app'}, {directory: box.root}, {version: '1.0.1'}, {stamp: 'bad'}]) {
+		await reopen.rememberInstallation({...receipt, ...invalid});
+		expect(reopen.pendingInstall).toBeNull();
+	}
+});
 it('rejects readable pin names and repeated keys, sparse arrays and unknown appearance values', () => {
 	const sparse: string[] = [];
 	sparse.length = 1;
@@ -212,4 +275,55 @@ it('rejects readable pin names and repeated keys, sparse arrays and unknown appe
 	]) {
 		expect(() => checkPreferences({...defaults(), ...invalid})).toThrow();
 	}
+});
+
+it.each([true, false])(
+	'remembers the launch answer %s, download consent and desktop layout separately',
+	async answer => {
+		await using box = await createSandbox();
+		const store = new DesktopStore(box.root);
+		await store.load();
+		expect(store.current.askForUpdates).toBe(true);
+		expect(store.preferences.automaticDownloads).toBe(false);
+		await store.setPreferences({...defaults(), projectLayout: 'list', sidebarHidden: true});
+		expect(store.current.askForUpdates).toBe(true);
+		await store.setPreferences({...store.preferences, automaticChecks: answer}, true);
+		const next = new DesktopStore(box.root);
+		await next.load();
+		expect(next.current.askForUpdates).toBe(false);
+		expect(next.preferences).toMatchObject({
+			automaticChecks: answer,
+			automaticDownloads: false,
+			projectLayout: 'list',
+			sidebarHidden: true,
+		});
+		await next.setPreferences({...next.preferences, automaticDownloads: true, notifications: false});
+		const last = new DesktopStore(box.root);
+		await last.load();
+		expect(last.preferences).toMatchObject({automaticChecks: answer, automaticDownloads: true, notifications: false});
+		expect((await last.reset()).askForUpdates).toBe(false);
+		expect(last.preferences).toEqual(defaults());
+	},
+);
+
+it('carries forward existing consent and loads pre-layout preferences without granting downloads', async () => {
+	await using box = await createSandbox();
+	const store = new DesktopStore(box.root);
+	await store.setPreferences({...defaults(), automaticChecks: true});
+	const file = path.join(box.root, 'repo-lib-desktop.json');
+	const data = JSON.parse(await readFile(file, 'utf8'));
+	delete data.updates;
+	delete data.askedAboutUpdates;
+	delete data.navigation.sidebarHidden;
+	delete data.navigation.projectLayout;
+	await writeFile(file, JSON.stringify(data));
+	const next = new DesktopStore(box.root);
+	await next.load();
+	expect(next.current).toMatchObject({
+		askForUpdates: false,
+		warning: '',
+		preferences: {automaticChecks: true, automaticDownloads: false, projectLayout: 'grid', sidebarHidden: false},
+	});
+	for (const extra of [{sidebarHidden: 1}, {projectLayout: 'tiles'}, {automaticDownloads: 'yes'}])
+		expect(() => checkPreferences({...defaults(), ...extra})).toThrow();
 });

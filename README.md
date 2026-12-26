@@ -25,8 +25,10 @@ or choose a **Nightly** prerelease from [all releases](https://github.com/Alexis
 The file checks, quick switcher, profiles and change-aware Restore described
 below require a recent nightly or a build from current source. The **Nightly**
 badge identifies prereleases.
-**Workspace details** shows the running version and channel. If your copy has no
-**Updates** tab, download a newer build from Releases to get the in-app updater.
+**Workspace details → Updates** shows the running version, channel and
+**What’s New**. This guide follows current source. Older releases may lack
+the update prompt, form recovery or background downloads. If your copy has
+no **Updates** tab, use a newer installer from Releases.
 
 Choose your installer in the release's **Desktop installers** table. Use
 `x64` for Intel or AMD processors and `arm64` for Apple silicon or other
@@ -70,7 +72,8 @@ uninitialized.
 - Switch between **Grid view** and **List view** next to the sort button.
   Star a project to pin it in the sidebar and at the top of either view.
   Select **Pinned** to hide everything else. Use **Toggle sidebar** in the
-  top bar to make more room. These layout choices last for this window.
+  top bar to make more room. Repo Lib remembers the grid or list layout and
+  sidebar visibility across restarts.
 - **Check projects** compares saved files with each local checkout. It leaves
   files untouched and never fetches from a remote. Select **Needs review** to
   see projects with differences, incomplete checks or unavailable checkouts.
@@ -172,13 +175,23 @@ Open **Workspace details** in the sidebar.
   activity**. Turning it off clears the saved location. Searches, file previews,
   pending approvals and unfinished operations stay closed. Window size,
   position and maximization follow the available displays.
+- If a form fails, use **Edit and retry** to correct your entries. After an
+  interruption, **Recover draft** reopens the last form for review. It never
+  submits an answer, repeats an approval or resumes a file operation. Check
+  for completed changes first. Finishing, cancelling or discarding clears the
+  draft. Typing into another form replaces it.
 - **Restore defaults** asks for confirmation before clearing pins and resetting
   appearance, shortcuts, review settings, project overrides, startup and update
-  preferences. Your projects,
-  profiles, private files and backups stay intact.
+  preferences. Your projects, profiles, private files, backups and unfinished
+  form stay intact.
 
 Pins use workspace-specific project hashes. Desktop preferences, window state,
-project identifiers and up to 100 diagnostic events live in `repo-lib-desktop.json` in Electron's user data directory.
+project identifiers, pending installation details and up to 100 diagnostic
+events live in `repo-lib-desktop.json` in Electron's user data directory.
+A draft can contain paths or a repository address. Repo Lib saves form text
+there only with operating system encryption. Without a secure keyring, or
+while correcting an invalid repository address, the draft stays in memory
+and can survive a window crash only while the app process is running.
 Keep `REPO_LIB_CONFIG` separate. On first launch, existing desktop review
 defaults carry over. **Help & logs** lets you read, copy or clear local
 diagnostics and open GitHub to report a bug or suggest an improvement.
@@ -188,35 +201,63 @@ you post. No diagnostics or crash reports are sent automatically.
 
 ### Updating the app
 
-To update the copy in your system's application menu, quit Repo Lib and run
-the new installer for your platform. Stable and Nightly use the same install
-location. Your workspace and desktop preferences are stored separately.
+Open **Workspace details → Updates**. Choose **Stable** (the default) or
+**Nightly**, then **Check now**. Expand **What’s New** for the running version
+or the offered release. Switching back can offer an older Stable version.
+The running build stays the same until you launch the new one. Repo Lib
+blocks builds that cannot read your version 2 workspace. It also blocks
+four early 0.3.0 Nightlies that erase drafts and update choices on launch.
+If an offer is blocked, keep the current copy and check for a newer release.
+Opening an old copy manually bypasses these checks.
 
-To keep the running copy and try another build in a separate folder, use
-the in-app updater. It handles the download and extraction for you.
+On first launch Repo Lib asks whether it may check GitHub at startup and
+every six hours while open. **No thanks** and **Allow checks** are both
+remembered. Change **Check automatically** anytime. **Show update notices**
+controls in-app alerts separately. **Review update** opens the offer and
+**Dismiss** hides that version for this session. Manual checks work with both
+switches off.
 
-1. Open **Workspace details → Updates**. Choose **Stable** (the default)
-   or **Nightly** and select **Check now**. A pending switch leaves the
-   running build unchanged. Switching back can offer an older Stable version.
-2. Select **Install in new folder**. Choose a private parent folder outside
-   Git, the workspace, app and app data directories. Review the version,
-   location and any compatibility warning before approving the download.
-3. Choose **Open new version and quit** after verification, or **Show in
-   folder** to open it later. Keep the new folder together and repin any
-   shortcuts. Your previous copy stays in place. Repo Lib blocks relaunch
-   into 0.2.0 with a version 2 workspace.
+- **Update the installed app.** Use the matching installer button to start
+  the download in your browser. Verify the [checksum](#desktop-app), quit
+  Repo Lib and run the installer. Stable and Nightly share the application
+  menu location. Linux package managers may ask you to approve a downgrade.
+- **Keep a separate portable copy.** Choose **Install in new folder…** and
+  select a private parent folder outside Git, the workspace and app data.
+  Review the version and destination. Repo Lib downloads, verifies and
+  extracts the build there. The old app and its shortcuts stay in place.
+- **Download while you work.** Choose **Download in background** for one
+  portable update. With automatic checks enabled, you can separately allow
+  automatic downloads. Turning that option off stops automatic downloads.
+  Cancel a transfer or discard a verified download to start fresh. Downloads
+  last until installation or quit. Every installation needs approval.
+- **Switch when ready.** Choose **Update and Restart** or **Later**.
+  **Restart ready** in the sidebar and the Updates tab let you return after
+  closing the app. Check the folder when prompted. If the new copy moved or
+  changed, **Forget reminder** leaves it in place and lets you install again.
+  Keep the folder together and repin your shortcuts if you want to use it
+  by default.
 
-**Check automatically** is off by default. Enabling it contacts GitHub at
-startup and every six hours while the app runs. **Show update notices**
-controls the in-app indicator independently. A manual check always works
-with both switches off. Each installation requires approval.
+Repo Lib checks the portable archive against the GitHub release digest and
+`SHA256SUMS`. Extraction uses the system `tar` on Windows and Linux. macOS
+also uses `ditto` and `codesign`. If verification fails, check your connection
+and free space, then try again or use the [installer](#desktop-app). Inspect
+any reported unfinished folder before removing it.
 
-Repo Lib selects the release for the running platform and architecture and
-checks the GitHub asset digests and `SHA256SUMS` before extracting. Extraction
-uses the system `tar` on Windows and Linux. macOS also uses `ditto` and
-`codesign`. If verification fails, check the connection and free space, then
-try again or use the [manual download](#desktop-app). Inspect any reported
-unfinished folder before removing it.
+### Uninstalling
+
+Quit Repo Lib. Remove it from **Installed apps** on Windows, move the app
+from Applications to the Trash on macOS, or remove `repo-lib-desktop` with
+your Linux package manager. For a portable copy, remove only the installation
+folder you chose and any shortcuts you created.
+
+Desktop data stays by default. To remove it, open **Workspace details →
+Help & logs → Review deletion…** before uninstalling. Interactive per-user
+Windows removal also offers this choice. Silent or elevated removals keep
+data. Confirm only if you want to delete `repo-lib-desktop.json` for every
+copy using the same desktop profile. This clears preferences, pins, session
+state, diagnostics, the draft and restart reminders. It leaves projects,
+workspace configuration, libraries, backups, other app folders and system
+caches untouched.
 
 ### Private workspace backups
 
@@ -713,11 +754,13 @@ finishes any cleanup already in progress.
 ```sh
 npx @alexissliwak/repo-lib --help
 npx @alexissliwak/repo-lib --version
+npx @alexissliwak/repo-lib whats-new
 npx @alexissliwak/repo-lib push --help
 ```
 
-Help, version, and invalid-usage responses load without initializing the terminal
-UI or project workflows.
+`whats-new` shows this build's version, channel and release highlights offline.
+`--version` prints just the version. Help, version, highlights and invalid-usage
+responses load without initializing the terminal UI or project workflows.
 
 ## Safety behavior
 
@@ -774,6 +817,9 @@ UI or project workflows.
   remote and branch names are preserved.
   Configured Git fetch URLs are validated before remote selection; embedded line
   breaks cannot become separate remote choices or silently change the saved URL.
+  Both the CLI and desktop app refuse to create a marker from an address
+  that hides credentials or parameters. Update the remote in Git, configure
+  a credential helper or SSH agent and retry. Existing markers stay unchanged.
 - New library roots and new private file copies use owner-only permissions on
   POSIX. Replacements cannot widen the destination mode. Initialization retains
   the permissions of an existing empty library directory. Windows access is
@@ -831,7 +877,9 @@ controls, or a backup of remote Git repositories.
 | `2` | Invalid command-line usage. |
 | `130` | The user cancelled an interactive operation. |
 
-Git failures use exit code `1`; Git's own status remains in the error message.
+Git failures use exit code `1`. The error message includes Git’s status
+and a recovery step. Repo Lib omits raw Git output because it can contain
+credentials or private paths.
 
 ## Development
 
@@ -883,15 +931,17 @@ display on Linux (`xvfb-run -a pnpm run desktop:test`). Native file pickers are 
 this check. It exercises clone and remote switching against local bare repositories,
 review preferences across reload, partial approval of private-file changes,
 current and incoming Git revisions, and profile switching with shared files.
-It also tests both update channels with a simulated GitHub feed, redacted
-logs, retry after a failed remote check, a backup round trip and reopening
-the project in a second Electron process. A separate multi-project fixture
+It also tests both update channels with a simulated GitHub feed, consent,
+download cancellation, incompatible updates, redacted logs, remote retry,
+a backup round trip and reopening the project in a second Electron process.
+It deliberately crashes one isolated renderer to test form recovery and
+checks both retention and confirmed deletion of synthetic desktop data. A separate multi-project fixture
 checks the minimum window size, local comparisons, pins, search, theme
 persistence, stale previews and file selection after the Git index, profile
 scope or worktree changes.
 
 Package verification installs the tarball once in a temporary project with the
-same pnpm pin, then exercises help, listing, profiles, skipped-file output
+same pnpm pin, then exercises help, release highlights, listing, profiles, skipped-file output
 and rejection of redirected backup prompts there.
 It may need registry access. The failure-cleanup test disables Corepack downloads.
 On Windows, verification invokes the active pnpm launcher or Corepack directly

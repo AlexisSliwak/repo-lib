@@ -15,7 +15,7 @@ import {
 	type Release,
 } from '../desktop/releases.js';
 import {Updater, type UpdateStatus} from '../desktop/updater.js';
-import {archiveContents, installRelease, safeInstallParent} from '../desktop/installer.js';
+import {archiveContents, cacheRelease, installRelease, safeInstallParent} from '../desktop/installer.js';
 import {defaults} from '../desktop/preferences.js';
 
 const stable = '0.2.0',
@@ -290,6 +290,62 @@ it('identifies an unfinished install after cancellation and only cleans up its o
 	await expect(result).rejects.toThrow(folder);
 	expect(await readdir(folder)).toEqual(['extra']);
 });
+it('keeps a verified download separate and rechecks its identity before copying and removing it', async () => {
+	await using box = await createSandbox();
+	const {info, manifest} = fixture(stable, process.platform, process.arch);
+	const signal = new AbortController().signal;
+	const release = await latestRelease('Stable', signal, async () => Response.json(info));
+	await mkdir(box.library);
+	const progress: number[] = [];
+	const result = await cacheRelease(
+		release,
+		box.library,
+		[],
+		signal,
+		n => progress.push(n),
+		async url => new Response(url === release.sums.url ? manifest : sample),
+	);
+	expect(progress.at(-1)).toEqual(100);
+	const [folder] = await readdir(box.library);
+	const location = path.join(box.library, folder!, release.archive.name);
+	expect(await readFile(location, 'utf8')).toBe(sample);
+	const copy = path.join(box.root, 'copy');
+	await result.copy(copy, signal, () => {});
+	expect(await readFile(copy, 'utf8')).toBe(sample);
+	await expect(result.copy(copy, signal, () => {})).rejects.toMatchObject({code: 'EEXIST'});
+	await rename(location, location + '-original');
+	await writeFile(location, 'unrelated');
+	const get = vi.fn(async () => new Response('unused'));
+	await expect(installRelease(release, box.root, [], signal, () => {}, get, undefined, result)).rejects.toThrow(
+		/changed/,
+	);
+	expect(get).not.toHaveBeenCalled();
+	await expect(result.discard()).rejects.toThrow(/unfinished folder/);
+	expect(await readFile(location, 'utf8')).toBe('unrelated');
+});
+
+it('cancels a manual background transfer even when its request resolves after cancellation', async () => {
+	const release = await valid(nightly);
+	const discard = vi.fn(async () => {});
+	const updater = new Updater(
+		stable,
+		() => {},
+		async () => release,
+		async () => ({release, discard, copy: async () => {}}),
+	);
+	updater.configure({...defaults(), channel: 'Nightly'});
+	await updater.check();
+	updater.startDownload();
+	updater.cancelDownload();
+	await vi.waitFor(() => expect(discard).toHaveBeenCalledTimes(1));
+	expect(updater.cached).toBeUndefined();
+	expect(updater.status.download?.phase).toBe('cancelled');
+	updater.startDownload();
+	await vi.waitFor(() => expect(updater.status.download?.phase).toBe('ready'));
+	await updater.dispose();
+	expect(discard).toHaveBeenCalledTimes(2);
+});
+
 it('rejects archive traversal, foreign roots and missing launchers before extraction', () => {
 	const names = ['Repo Lib.app/Contents/MacOS/Repo Lib', 'Repo Lib.app/Contents/Resources/app/package.json'];
 	expect(archiveContents(names, 'darwin', 'arm64').binary).toBe(names[0]);
@@ -365,5 +421,208 @@ it('keeps manual checks, scheduled checks and notifications independent and stop
 		updater.dispose();
 	} finally {
 		vi.useRealTimers();
+	}
+});
+
+it('does not remind again for a dismissed release and accepts a new release without reopening Settings', async () => {
+	const release = await valid(nightly);
+	let offered = release;
+	const updater = new Updater(
+		stable,
+		() => {},
+		async () => offered,
+	);
+	const options = {...defaults(), channel: 'Nightly' as const, automaticChecks: true};
+	updater.configure(options);
+	try {
+		await vi.waitFor(() => expect(updater.status.notify).toBe(true));
+		updater.dismiss();
+		await updater.check(true);
+		expect(updater.status.notify).toBe(false);
+		offered = await valid(nightly.replace('0922', '0930'));
+		await updater.check(true);
+		expect(updater.status.notify).toBe(true);
+	} finally {
+		updater.dispose();
+	}
+});
+
+it('keeps manual checks and cancellation available during a download and can discard a verified copy for a fresh retry', async () => {
+	const build = await valid(nightly);
+	let offline = false;
+	const source = vi.fn(async () => {
+		if (offline) throw new Error('offline');
+		return build;
+	});
+	const discard = vi.fn(async () => {});
+	let finish!: () => void;
+	const pending = new Promise<void>(resolve => {
+		finish = resolve;
+	});
+	const download = vi.fn(async () => {
+		await pending;
+		return {release: build, discard, copy: async () => {}};
+	});
+	const updater = new Updater(stable, () => {}, source, download);
+	try {
+		updater.configure({...defaults(), channel: 'Nightly'});
+		await updater.check();
+		updater.startDownload();
+		offline = true;
+		const checking = updater.check();
+		expect(updater.status.download?.phase).toBe('downloading');
+		await checking;
+		expect(source).toHaveBeenCalledTimes(2);
+		expect(updater.status.message).toMatch(/connection/);
+		expect(updater.status.download?.phase).toBe('downloading');
+		finish();
+		await vi.waitFor(() => expect(updater.status.download?.phase).toBe('ready'));
+		updater.discardDownload();
+		expect(updater.cached).toBeUndefined();
+		expect(discard).toHaveBeenCalledOnce();
+		updater.startDownload();
+		await vi.waitFor(() => expect(updater.status.download?.phase).toBe('ready'));
+		expect(download).toHaveBeenCalledTimes(2);
+		updater.installed(nightly);
+		updater.installed();
+		expect(updater.status.installed).toBeUndefined();
+		expect(updater.available).toBe(build);
+	} finally {
+		finish();
+		await updater.dispose();
+	}
+});
+
+it.each([
+	'0.3.0-nightly-202612121159-ged0a61581a',
+	'0.3.0-nightly-202612121828-gd3cc17a5b5',
+	'0.3.0-nightly-202612210251-g83340edb20',
+	'0.3.0-nightly-202612210950-g8bd6eff32e',
+])('protects desktop data from the old settings writer in %s', async version => {
+	const build = {...(await valid(nightly)), version};
+	const download = vi.fn(async () => {
+		throw new Error('Unexpected download');
+	});
+	const updater = new Updater(
+		'0.3.0',
+		() => {},
+		async () => build,
+		download,
+	);
+	try {
+		updater.configure({...defaults(), channel: 'Nightly', automaticChecks: true, automaticDownloads: true});
+		await vi.waitFor(() => expect(updater.status.phase).toBe('available'));
+		expect(updater.status).toMatchObject({version, notify: false});
+		expect(updater.status.incompatible).toMatch(/erase.*draft/);
+		expect(() => updater.startDownload()).toThrow(/newer Nightly/);
+		expect(download).not.toHaveBeenCalled();
+	} finally {
+		await updater.dispose();
+	}
+});
+
+it('keeps a verified manual download usable offline when automatic checks are switched off mid-refresh', async () => {
+	const build = await valid(nightly);
+	const discard = vi.fn(async () => {});
+	let refresh: AbortSignal | undefined;
+	let finish!: () => void;
+	const delayed = new Promise<void>(resolve => {
+		finish = resolve;
+	});
+	const settings = {...defaults(), channel: 'Nightly' as const};
+	let initial = true;
+	const updater = new Updater(
+		stable,
+		() => {},
+		async (_channel, signal) => {
+			if (!initial) {
+				refresh = signal;
+				await delayed;
+			}
+			initial = false;
+			return build;
+		},
+		async () => ({release: build, discard, copy: async () => {}}),
+	);
+	try {
+		updater.configure({...settings, automaticChecks: true});
+		await vi.waitFor(() => expect(updater.status.phase).toBe('available'));
+		updater.startDownload();
+		await vi.waitFor(() => expect(updater.status.download?.phase).toBe('ready'));
+		const check = updater.check(true);
+		expect(updater.status.refreshing).toBe(true);
+		updater.configure(settings);
+		expect(refresh?.aborted).toBe(true);
+		finish();
+		await check;
+		expect(updater.status).toMatchObject({
+			phase: 'available',
+			version: nightly,
+			notify: false,
+			download: {phase: 'ready'},
+		});
+		expect(updater.status.refreshing).toBeFalsy();
+		expect(updater.available).toBe(build);
+		expect(updater.cached?.release).toBe(build);
+		expect(discard).not.toHaveBeenCalled();
+	} finally {
+		finish();
+		await updater.dispose();
+	}
+});
+
+it('invalidates late automatic downloads on opt-out and offers restart only for the installed channel', async () => {
+	const build = await valid(nightly);
+	const stopped: AbortSignal[] = [];
+	const discard = vi.fn(async () => {});
+	let finish!: () => void;
+	const pending = new Promise<void>(resolve => {
+		finish = resolve;
+	});
+	const download = vi.fn(async (release: Release, signal: AbortSignal, progress: (percent: number) => void) => {
+		stopped.push(signal);
+		progress(10);
+		await pending;
+		return {release, discard, copy: async () => {}};
+	});
+	const updater = new Updater(
+		stable,
+		() => {},
+		async () => build,
+		download,
+	);
+	const settings = {...defaults(), channel: 'Nightly' as const, notifications: false};
+	try {
+		updater.configure({...settings, automaticDownloads: true});
+		await updater.check();
+		expect(download).not.toHaveBeenCalled();
+		updater.configure({...settings, automaticChecks: true});
+		await vi.waitFor(() => expect(updater.status.phase).toBe('available'));
+		expect(download).not.toHaveBeenCalled();
+		updater.configure({...settings, automaticChecks: true, automaticDownloads: true});
+		await vi.waitFor(() => expect(updater.status.download).toMatchObject({phase: 'downloading', percent: 10}));
+		expect(updater.status.notify).toBe(false);
+		updater.configure({...settings, automaticChecks: true});
+		expect(stopped[0]?.aborted).toBe(true);
+		finish();
+		await vi.waitFor(() => expect(discard).toHaveBeenCalledTimes(1));
+		expect(updater.cached).toBeUndefined();
+		updater.configure({...settings, automaticChecks: true, automaticDownloads: true});
+		await vi.waitFor(() => expect(updater.status.download?.phase).toBe('ready'));
+		await updater.check(true);
+		expect(download).toHaveBeenCalledTimes(2);
+		expect(updater.cached?.release).toBe(build);
+		updater.installed(nightly);
+		expect(updater.status.installed).toBe(nightly);
+		expect(updater.cached).toBeUndefined();
+		await updater.check(true);
+		expect(download).toHaveBeenCalledTimes(2);
+		updater.configure(defaults());
+		expect(updater.status.installed).toBeUndefined();
+		updater.configure(settings);
+		expect(updater.status.installed).toBe(nightly);
+	} finally {
+		finish();
+		await updater.dispose();
 	}
 });

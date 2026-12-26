@@ -340,10 +340,10 @@ function uniqueRemotes(remotes: readonly GitRemote[]): GitRemote[] {
 	});
 }
 
-function assertDesktopMarkerAddress(address: string) {
+function assertMarkerAddress(address: string) {
 	if (displayRemoteAddress(address) !== address) {
 		throw new RepoLibError(
-			'Choose a fetch address without embedded credentials or hidden parameters before saving it to the library.',
+			'Choose a fetch address without embedded credentials or hidden parameters. Update the remote in Git and use a credential helper or SSH agent, then retry.',
 		);
 	}
 }
@@ -411,7 +411,7 @@ async function activeProject(
 
 	if (remoteUrl === undefined && remotes.length > 0) {
 		const chosen = await selectRemote(ui, remotes);
-		if (ui.reviewSync) assertDesktopMarkerAddress(chosen.url);
+		assertMarkerAddress(chosen.url);
 		remoteUrl = chosen.url;
 		ui.signal?.throwIfAborted();
 		await assertLibraryProjectPath(config, paths.libraryPath);
@@ -1414,7 +1414,7 @@ export async function initWorkflow(ui: WorkflowUi, options: WorkflowOptions = {}
 					}
 				} else {
 					const chosen = await selectRemote(ui, remotes);
-					if (ui.reviewSync) assertDesktopMarkerAddress(chosen.url);
+					assertMarkerAddress(chosen.url);
 					ui.signal?.throwIfAborted();
 					remoteUrls.set(relativePath, chosen.url);
 					if (!destinationExisted) {

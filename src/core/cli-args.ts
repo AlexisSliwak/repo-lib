@@ -5,6 +5,7 @@ import {UsageError} from './errors.js';
 export type CliCommand =
 	| {name: 'help'}
 	| {name: 'version'}
+	| {name: 'whats-new'}
 	| {name: 'init'}
 	| {name: 'export' | 'import'}
 	| {name: 'push'; all: boolean}
@@ -47,6 +48,7 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 	if (name === undefined) return {name: 'help'};
 
 	switch (name) {
+		case 'whats-new':
 		case 'init':
 		case 'export':
 		case 'import':
@@ -107,6 +109,7 @@ Usage:
   repo-lib profile rename <name> <new-name>
   repo-lib profile archive|unarchive <name>
   repo-lib profile customize|share|reset <project-relative-file>
+  repo-lib whats-new
   repo-lib --help
   repo-lib --version
 
@@ -123,4 +126,10 @@ Commands:
   customize     Save an independent copy for the active profile
   share         Promote this profile's saved file to the shared version
   reset         Discard this override and use the shared version
+  whats-new     Show this build’s version, channel and release highlights
+
+Updates and support:
+  https://github.com/AlexisSliwak/repo-lib/releases
+  https://github.com/AlexisSliwak/repo-lib/issues/new
+  Remove secrets, private paths and repository addresses before posting.
 `;

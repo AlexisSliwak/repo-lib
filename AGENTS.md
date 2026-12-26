@@ -14,7 +14,9 @@ publish real library payload. See [README.md](README.md) for command semantics.
   boundaries, including submodules and linked worktrees.
 - **Tracked** means present in the Git index, including staged additions and
   indexed files missing from disk. Never copy tracked files as payload.
-  `remote-repo.txt` is reserved fetch-URL metadata, never payload.
+  `remote-repo.txt` is reserved fetch-URL metadata, never payload. Reject
+  addresses with credentials or hidden parameters before creating a marker.
+  Keep raw Git errors out of terminal output and desktop diagnostics.
 - `init` registers projects without importing payload. `add` explicitly selects
   untracked files, including ignored files. Default `push` refreshes existing
   payload and preserves library files missing from the worktree; `push --all`
@@ -61,16 +63,25 @@ publish real library payload. See [README.md](README.md) for command semantics.
   projects, profiles and payload. Scope overrides to the workspace and project.
   Remember the last project or library position through settings and activity.
   Clear it when resume is disabled. Reopen only an existing view within the
-  available displays. Shortcuts, retries and session recovery must never replay
-  approvals or bypass a fresh review.
+  available displays. Preserve layout without saving search results. Store
+  unfinished form text only with secure OS encryption and in the matching
+  workspace and project. Keep invalid repository addresses in memory only.
+  Shortcuts, retries and crash recovery must never replay approvals, resume a
+  mutation or bypass a fresh review. Keep desktop data on uninstall by default.
+  Confirm deletion separately and remove only the verified desktop state file.
 - Keep diagnostic events local and allowlisted. Exclude paths, URLs, file contents,
   input and raw errors. Require opt-in for any telemetry or crash reporting and
   stop sending when permission is withdrawn.
-- Default update checks to Stable. Keep background checks opt-in, notifications
-  independent and manual checks available. Show the running build until a
-  switch completes. Resolve trusted release assets in the main process, verify
-  checksums and require approval before installing in a fresh directory.
-  Preserve the running copy and block an incompatible workspace relaunch.
+- Default to Stable. Ask once at launch before automatic checks and remember
+  either answer. Keep manual checks available, alerts independent and automatic
+  downloads separately opt-in. Stop withdrawn background work promptly.
+  Notices must preserve focus and typing. Keep the running build and its release
+  notes distinct from an offer. Prefer the verified native installer. Resolve
+  assets in the main process and verify portable downloads again before use.
+  Require approval for a new installation folder and an explicit restart.
+  Protect unfinished work and the running copy. Block releases that erase
+  desktop state or cannot read the workspace. Check compatibility before
+  delivery and revalidate postponed installs before launch.
 - Keep Git execution shell-free and file replacement in the shared safety
   helpers. Preserve portable path handling and Windows behavior. Keep workflow
   decisions in [src/core/workflows.ts](src/core/workflows.ts), behind `WorkflowUi`,

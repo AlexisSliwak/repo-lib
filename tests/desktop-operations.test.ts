@@ -91,6 +91,7 @@ it('drains cancellation before admitting a new operation and preserves cleanup d
 	expect(await draining).toEqual(result);
 	expect(result.status).toBe('cancelled');
 	expect(result.message).toContain('cleanup failed');
+	expect(result.reason).toBe('partial output');
 	expect(operations.answer(id, 'late')).toBe(false);
 	expect(await operations.run(async () => ({}))).toEqual({status: 'completed'});
 });
@@ -157,6 +158,21 @@ it.each(['register', 'list', 'push'] as const)(
 		await expect(stat(path.join(sandbox.library, 'child'))).rejects.toMatchObject({code: 'ENOENT'});
 	},
 );
+
+it('explains a refused Git overwrite without exposing ignored filenames or offering a blind retry', async () => {
+	const {operations} = session();
+	const result = await operations.run(async () => {
+		throw new GitCommandError('work', ['-c', 'submodule.recurse=false', 'merge', '--no-overwrite-ignore'], {
+			exitCode: 1,
+			stdout: Buffer.alloc(0),
+			stderr: Buffer.from('The following untracked working tree files would be overwritten by merge:\nfixture.env'),
+		});
+	});
+	expect(result).toMatchObject({status: 'failed', reason: 'git conflict'});
+	expect(result.message).toMatch(/overwritten.*ignored.*back up/);
+	expect(result.message).not.toContain('fixture.env');
+	expect(result.retryRemote).toBeUndefined();
+});
 
 it.each([
 	['ls-remote', 'authentication failed', /SSH agent/u, true],

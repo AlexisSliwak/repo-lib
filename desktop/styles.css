@@ -1288,13 +1288,109 @@ main[tabindex='-1']:focus {
 #connection.offline::before {
 	background: currentColor;
 }
-#update-notice {
-	border-color: var(--active-border);
+.app-prompt {
+	display: flex;
+	flex: none;
+	gap: 10px 16px;
+	align-items: center;
+	justify-content: space-between;
+	padding: 12px var(--gutter);
+	border-bottom: 1px solid var(--active-border);
 	background: var(--active);
-	color: var(--accent);
+	color: var(--text);
+	font-size: 13px;
+	overflow-wrap: anywhere;
 }
-#update-notice:hover {
-	background: var(--hover);
+.app-prompt .tool-actions {
+	flex: none;
+	margin: 0;
+	gap: 8px;
+}
+.app-prompt p {
+	color: var(--soft);
+	margin-bottom: 0;
+}
+.release-notes {
+	font-size: 13px;
+	color: var(--soft);
+	margin: 8px 0 0;
+	line-height: 1.6;
+	overflow-wrap: anywhere;
+}
+.release-notes summary {
+	color: var(--accent);
+	cursor: pointer;
+	width: fit-content;
+	font-weight: 600;
+}
+.release-notes p {
+	white-space: pre-wrap;
+	max-height: 32vh;
+	overflow: auto;
+}
+.release-notes ul {
+	margin: 8px 0 0;
+	padding-left: 20px;
+}
+.release-notes li + li {
+	margin-top: 4px;
+}
+.release-check .release-offer {
+	flex-basis: 100%;
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+.release-offer:empty {
+	display: none;
+}
+.release-offer > .release-notes:first-child {
+	margin-top: 0;
+}
+.release-offer .muted,
+.pending-install strong {
+	font-size: 13px;
+}
+.release-offer .tool-actions {
+	justify-content: flex-start;
+	margin: 12px 0 8px;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+.portable-update,
+.pending-install {
+	border-top: 1px solid var(--subtle);
+	margin-top: 16px;
+	padding-top: 14px;
+}
+.pending-install:first-child {
+	margin-top: 0;
+}
+.pending-install strong,
+#ready-update {
+	color: var(--green);
+}
+.portable-update strong {
+	font-size: 13px;
+}
+.portable-update progress {
+	width: 100%;
+	height: 8px;
+}
+.portable-update .tool-actions {
+	margin-bottom: 0;
+}
+.release-check .installer-actions {
+	margin: 14px 0 8px;
+	justify-content: flex-start;
+}
+@media (max-width: 980px) {
+	.app-prompt {
+		flex-wrap: wrap;
+		padding-block: 10px;
+	}
+	.app-prompt .tool-actions {
+		flex-wrap: wrap;
+	}
 }
 .running-build {
 	font-size: 12px;

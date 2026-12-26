@@ -23,6 +23,7 @@
 			</nav>
 			<nav id="project-nav" aria-label="Projects" hidden></nav>
 			<div class="side-bottom">
+				<button disabled class="nav-item" id="ready-update" hidden><i data-icon="refresh"></i>Restart ready</button>
 				<button disabled class="nav-item" data-view="settings"><i data-icon="settings"></i>Workspace details</button>
 				<div class="local">
 					<i data-icon="drive"></i>
@@ -50,13 +51,43 @@
 					<button disabled id="quick" aria-haspopup="dialog">
 						<i data-icon="search"></i><span>Quick switcher</span><kbd></kbd>
 					</button>
-					<button disabled type="button" id="update-notice" class="button small" hidden>Update available</button>
 					<span id="connection" role="status"></span>
 					<button disabled id="refresh" class="icon-button" aria-label="Reload workspace" title="Reload workspace">
 						<i data-icon="refresh"></i>
 					</button>
 				</div>
 			</header>
+			<div id="preferences-warning" class="app-prompt" role="status" hidden></div>
+			<section id="recovery-notice" class="app-prompt" aria-label="Unfinished work" hidden>
+				<div class="setting-copy">
+					<strong id="recovery-title" role="status"></strong>
+					<p id="recovery-detail"></p>
+				</div>
+				<div class="tool-actions">
+					<button disabled class="button small primary" id="recover-draft">Recover draft</button>
+					<button disabled class="button small" id="discard-draft">Discard</button>
+				</div>
+			</section>
+			<section id="update-consent" class="app-prompt" aria-labelledby="consent-title" hidden>
+				<div class="setting-copy">
+					<strong id="consent-title">Check for updates automatically?</strong>
+					<p>
+						Check GitHub for <span id="consent-channel">Stable</span> releases at launch and every six hours while Repo
+						Lib is open. Downloads need separate permission. Change this anytime in Updates.
+					</p>
+				</div>
+				<div class="tool-actions">
+					<button disabled class="button small" id="decline-checks">No thanks</button>
+					<button disabled class="button primary small" id="allow-checks">Allow checks</button>
+				</div>
+			</section>
+			<section id="update-notice" class="app-prompt" aria-label="Available update" hidden>
+				<strong id="update-label" role="status"></strong>
+				<div class="tool-actions">
+					<button disabled class="button primary small" id="review-update">Review update</button>
+					<button disabled class="button small" id="dismiss-update">Dismiss</button>
+				</div>
+			</section>
 			<main id="content" tabindex="-1" aria-label="Workspace content">
 				<p class="muted">Opening your library…</p>
 			</main>

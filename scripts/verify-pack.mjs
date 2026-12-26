@@ -133,6 +133,10 @@ try {
 			REPO_LIB_CONFIG: configPath,
 		}).stdout.trim();
 	if (cli('--version') !== version) throw new Error('Packaged CLI version does not match this build.');
+	if (
+		!cli('whats-new').includes('Repo Lib ' + version + ' · ' + (version.includes('-nightly-') ? 'Nightly' : 'Stable'))
+	)
+		throw new Error('Packaged release highlights do not match the running build.');
 	const profile = {
 		id: '1c03d580-f197-40f4-abd0-2ed7f1479522',
 		name: 'Staging',
@@ -161,6 +165,24 @@ try {
 		if (!blocked.stdout.includes('requires an interactive terminal'))
 			throw new Error('Packaged CLI failed to request explicit transfer approval.');
 	}
+	run(
+		{executable: 'git', prefix: [], label: 'git'},
+		['remote', 'add', 'origin', 'https://user:fixture-credential@example.invalid/project?ticket=private'],
+		projectRoot,
+	);
+	const refused = run(
+		pnpmCommand(),
+		['exec', 'repo-lib', 'push'],
+		projectRoot,
+		{...smokeEnv, REPO_LIB_CONFIG: configPath},
+		1,
+	);
+	if (
+		!refused.stdout.includes('credential helper') ||
+		/fixture-credential|ticket=private/u.test(refused.stdout + refused.stderr) ||
+		existsSync(path.join(libraryProject, 'remote-repo.txt'))
+	)
+		throw new Error('Packaged CLI did not protect the configured credentials.');
 	// Deliver exactly the archive installed above. Never replace a previous build.
 	if (destination) await copyFile(tarballPath, destination, constants.COPYFILE_EXCL);
 	process.stdout.write(`Verified ${report.filename} (${report.files.length} files).\n`);

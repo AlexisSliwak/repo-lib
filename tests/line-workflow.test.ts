@@ -1,4 +1,5 @@
 import {afterEach, expect, it, vi} from 'vitest';
+import {GitCommandError} from '../src/core/git.js';
 import {AtomicCleanupError} from '../src/core/atomic-file.js';
 import {runLineWorkflow} from '../src/ui/line-workflow.js';
 
@@ -25,6 +26,47 @@ it('streams complete messages in order without terminal layout or styling', asyn
 	});
 	expect(result).toBe(0);
 	expect(output).toEqual(['repo-lib\n', `• ${name}\n`, '! warning\n', '✓ Finished\n']);
+});
+
+it.each([
+	['fetch', 'Authentication failed', /credential helper/],
+	['ls-remote', 'Unknown host', /connection/],
+	['config', 'Invalid ref', /repository status/],
+] as const)(
+	'shows a safe recovery step for %s without forwarding raw Git output',
+	async (command, detail, guidance) => {
+		const output = captureOutput();
+		const secret = 'https://user:fixture-credential@example.invalid/project?ticket=private';
+		const failure = new GitCommandError('/private', [command, secret], {
+			stdout: Buffer.from('sensitive'),
+			stderr: Buffer.from(detail + ' ' + secret),
+			exitCode: 128,
+		});
+		expect(
+			await runLineWorkflow(async () => {
+				throw failure;
+			}),
+		).toBe(1);
+		const text = output.join('');
+		expect(text).not.toMatch(/example\.invalid|fixture-credential|ticket=|sensitive/);
+		expect(text).toMatch(guidance);
+		expect(text).toContain('128');
+	},
+);
+
+it.each([
+	['ENOSPC', 'write file', /[Ff]ree some space/],
+	['EACCES', 'open file', /folder permissions/],
+	['EPERM', 'unlink file', /folder permissions/],
+	['ENOENT', 'spawn git', /[Ii]nstall Git.*PATH/],
+] as const)('gives actionable recovery guidance for %s in %s', async (code, message, advice) => {
+	const output = captureOutput();
+	expect(
+		await runLineWorkflow(async () => {
+			throw Object.assign(new Error(message + ' ' + code), {code});
+		}),
+	).toBe(1);
+	expect(output.join('')).toMatch(advice);
 });
 
 it('drains active work after losing stdout and preserves cleanup diagnostics on stderr', async () => {

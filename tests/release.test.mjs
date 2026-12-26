@@ -152,6 +152,7 @@ it.each([version, nightly])('delivers verified in-app updates alongside installe
 			target_commitish: sha,
 			prerelease: channel === 'Nightly',
 			assets: uploadedAssets(files, build),
+			body: downloadNotes(repository, build) + '\n\n## What’s New\n\n- **Better reviews** and faster checks.',
 		};
 		const signal = new AbortController().signal;
 		for (const [target, suffixes] of Object.entries(targets)) {
@@ -166,6 +167,13 @@ it.each([version, nightly])('delivers verified in-app updates alongside installe
 			const suffix = suffixes.find(name => name.endsWith('.zip') || name.endsWith('.tar.gz'));
 			const name = `repo-lib-${build}-${suffix}`;
 			expect(update.archive.name).toBe(name);
+			expect(update.notes).toContain('Better reviews');
+			expect(update.notes).not.toContain('releases/download');
+			expect(update.installers.map(asset => asset.url)).toEqual(
+				suffixes
+					.filter(file => /\.(exe|pkg|deb|rpm)$/u.test(file))
+					.map(file => base + 'repo-lib-' + build + '-' + file),
+			);
 			const saved = path.join(root, name);
 			await downloadVerified(
 				update,

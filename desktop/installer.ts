@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 import {RecoveryRequiredError} from '../src/core/errors.js';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {lstat, mkdtemp, readdir, readFile, unlink, rmdir} from 'node:fs/promises';
+import {lstat, mkdtemp, open, readdir, readFile, unlink, rmdir} from 'node:fs/promises';
 import {
 	assertOutsideGitAdministration,
 	assertSafePath,
@@ -23,11 +23,16 @@ function invalid(): never {
 	);
 }
 
-export function archiveContents(names: string[], platform: NodeJS.Platform, arch: string) {
+function appPaths(platform: NodeJS.Platform, arch: string) {
 	const mac = platform === 'darwin';
 	const base = mac ? 'Repo Lib.app' : `Repo Lib-${platform}-${arch}`;
 	const binary = base + '/' + (mac ? 'Contents/MacOS/Repo Lib' : platform === 'win32' ? 'Repo Lib.exe' : 'Repo Lib');
 	const manifest = base + '/' + (mac ? 'Contents/Resources' : 'resources') + '/app/package.json';
+	return {base, binary, manifest};
+}
+export function archiveContents(names: string[], platform: NodeJS.Platform, arch: string) {
+	const mac = platform === 'darwin';
+	const {base, binary, manifest} = appPaths(platform, arch);
 	if (!names.includes(binary) || !names.includes(manifest)) invalid();
 	for (const name of names) {
 		const parts = name.replace(/\/$/u, '').split('/');
@@ -55,17 +60,44 @@ const changed = () =>
 
 // Include the Electron runtime and every staged resource. Bundle symlinks have
 // their own identity and must never lead the walk outside the new installation.
-async function installedFiles(root: string) {
-	const files = new Map<string, FileState>();
+async function installationStamp(root: string) {
+	const hash = createHash('sha256');
 	async function visit(name: string) {
-		const value = await lstat(name, {bigint: true});
-		files.set(name, value);
-		if (value.isDirectory()) {
-			for (const child of await readdir(name)) await visit(path.join(name, child));
+		const file = await lstat(name, {bigint: true});
+		const {dev, ino, mode, size, mtimeNs, ctimeNs} = file;
+		hash.update(JSON.stringify([name, ...[dev, ino, mode, size, mtimeNs, ctimeNs].map(String)]));
+		if (file.isDirectory()) {
+			for (const child of (await readdir(name)).sort()) await visit(path.join(name, child));
 		}
 	}
 	await visit(root);
-	return files;
+	return hash.digest('hex');
+}
+
+export interface InstallReceipt {
+	directory: string;
+	version: string;
+	stamp: string;
+}
+
+export function installation(receipt: InstallReceipt) {
+	const {directory, stamp} = receipt;
+	const files = appPaths(process.platform, process.arch);
+	const root = path.join(directory, files.base);
+	const binary = path.join(directory, files.binary);
+	return {
+		...receipt,
+		item: process.platform === 'darwin' ? root : binary,
+		async executable() {
+			try {
+				await assertSafePath(directory, binary, {allowMissing: false});
+				if ((await installationStamp(root)) !== stamp) throw changed();
+				return binary;
+			} catch {
+				throw new UpdateError('The installed files changed or are missing. Check the release again before opening it.');
+			}
+		},
+	};
 }
 
 async function unpack(
@@ -112,26 +144,7 @@ async function unpack(
 	const script = await fileState(main, 'source');
 	if (!script?.size) invalid();
 	const root = path.join(directory, files.base);
-	const approved = await installedFiles(root);
-	return {
-		directory,
-		version,
-		item: mac ? root : binary,
-		async executable() {
-			try {
-				await assertSafePath(directory, binary, {allowMissing: false});
-				const current = await installedFiles(root);
-				if (
-					approved.size !== current.size ||
-					[...approved].some(([file, state]) => !sameFileState(state, current.get(file) ?? null))
-				)
-					throw changed();
-				return binary;
-			} catch {
-				throw new UpdateError('The installed files changed or are missing. Check the release again before opening it.');
-			}
-		},
-	};
+	return installation({directory, version, stamp: await installationStamp(root)});
 }
 
 export async function safeInstallParent(parent: string, protectedRoots: readonly string[]) {
@@ -143,13 +156,22 @@ export async function safeInstallParent(parent: string, protectedRoots: readonly
 	return lstat(parent, {bigint: true});
 }
 
-export async function installRelease(
+export interface CachedDownload {
+	release: Release;
+	copy(destination: string, signal: AbortSignal, created: (identity: Identity) => void): Promise<void>;
+	discard(): Promise<void>;
+}
+
+// Background work stops at a verified archive. Extraction always uses a fresh
+// directory chosen by the user and rechecks the bytes written there.
+async function prepareDownload(
 	release: Release,
 	parent: string,
 	protectedRoots: readonly string[],
 	signal: AbortSignal,
-	progress: (status: string) => void,
-	get: Request = fetch,
+	progress: (percent: number) => void,
+	get: Request,
+	cached?: CachedDownload,
 	approvedParent?: Identity,
 ) {
 	if (
@@ -180,40 +202,7 @@ export async function installRelease(
 		if ((await readdir(directory)).length !== 1) throw changed();
 		signal.throwIfAborted();
 	};
-	let extracting = false;
-	try {
-		await checkDirectory();
-		let previous = -1;
-		await downloadVerified(
-			release,
-			archive,
-			signal,
-			loaded => {
-				const percent = Math.floor((loaded * 100) / release.archive.size);
-				if (percent !== previous) progress(`Downloading ${release.channel} · ${percent}%`);
-				previous = percent;
-			},
-			get,
-			identity => {
-				own = identity;
-			},
-		);
-		// The network digest alone cannot establish which bytes tar will read.
-		verified = await ownedArchive();
-		progress('Verifying the saved download…');
-		const digest = createHash('sha256');
-		for await (const chunk of createReadStream(archive, {signal})) digest.update(chunk);
-		if (digest.digest('hex') !== release.archive.digest) throw changed();
-		await checkDownload();
-		progress('Checksums match. Unpacking the portable app…');
-		extracting = true;
-		const installed = await unpack(directory, release.archive.name, release.version, signal, checkDownload);
-		await ownedArchive();
-		signal.throwIfAborted();
-		await unlink(archive);
-		return installed;
-	} catch (error) {
-		// Never remove a substituted file or recursively delete a partial install.
+	const discard = async () => {
 		try {
 			await checkDirectory();
 			if (own) {
@@ -225,14 +214,113 @@ export async function installRelease(
 			throw new RecoveryRequiredError(
 				`Installation stopped. Your running app is unchanged. Inspect the unfinished folder before removing it:\n${directory}`,
 				signal.aborted ? 130 : 1,
-				{cause: error},
 			);
 		}
+	};
+	try {
+		await checkDirectory();
+		const created = (identity: Identity) => {
+			own = identity;
+		};
+		if (cached) {
+			if (cached.release.archive.digest !== release.archive.digest || cached.release.version !== release.version)
+				throw changed();
+			await cached.copy(archive, signal, created);
+		} else {
+			let previous = -1;
+			await downloadVerified(
+				release,
+				archive,
+				signal,
+				loaded => {
+					const percent = Math.floor((loaded * 100) / release.archive.size);
+					if (percent !== previous) progress(percent);
+					previous = percent;
+				},
+				get,
+				created,
+			);
+		}
+		// The network digest alone cannot establish which bytes tar will read.
+		verified = await ownedArchive();
+		progress(100);
+		const digest = createHash('sha256');
+		for await (const chunk of createReadStream(archive, {signal})) digest.update(chunk);
+		if (digest.digest('hex') !== release.archive.digest) throw changed();
+		await checkDownload();
+		return {archive, directory, checkDownload, ownedArchive, discard};
+	} catch (error) {
+		await discard();
 		if (error instanceof UpdateError || signal.aborted) throw error;
 		throw new UpdateError(
-			extracting
-				? 'Could not unpack the build. Check that the system archive tool is available and try another folder.'
-				: 'Download stopped. Check your connection, available space and folder permissions, then try again.',
+			'Download stopped. Check your connection, available space and folder permissions, then try again.',
+		);
+	}
+}
+
+export async function cacheRelease(
+	release: Release,
+	parent: string,
+	protectedRoots: readonly string[],
+	signal: AbortSignal,
+	progress: (percent: number) => void,
+	get: Request = fetch,
+): Promise<CachedDownload> {
+	const stage = await prepareDownload(release, parent, protectedRoots, signal, progress, get);
+	return {
+		release,
+		discard: stage.discard,
+		async copy(destination, signal, created) {
+			await stage.checkDownload();
+			signal.throwIfAborted();
+			const file = await open(destination, 'wx', 0o600);
+			try {
+				created(await file.stat({bigint: true}));
+				await file.writeFile(createReadStream(stage.archive, {signal}), {signal});
+				await file.sync();
+			} finally {
+				await file.close();
+			}
+			await stage.checkDownload();
+		},
+	};
+}
+
+export async function installRelease(
+	release: Release,
+	parent: string,
+	protectedRoots: readonly string[],
+	signal: AbortSignal,
+	progress: (status: string) => void,
+	get: Request = fetch,
+	approvedParent?: Identity,
+	cached?: CachedDownload,
+) {
+	if (cached) progress('Copying the verified download…');
+	const stage = await prepareDownload(
+		release,
+		parent,
+		protectedRoots,
+		signal,
+		percent => {
+			progress(percent === 100 ? 'Verifying the saved download…' : `Downloading ${release.channel} · ${percent}%`);
+		},
+		get,
+		cached,
+		approvedParent,
+	);
+	try {
+		progress('Checksums match. Unpacking the portable app…');
+		const installed = await unpack(stage.directory, release.archive.name, release.version, signal, stage.checkDownload);
+		await stage.ownedArchive();
+		signal.throwIfAborted();
+		await unlink(stage.archive);
+		return installed;
+	} catch (error) {
+		await stage.discard();
+		if (error instanceof UpdateError || signal.aborted) throw error;
+		throw new UpdateError(
+			'Could not unpack the build. Check that the system archive tool is available and try another folder.',
 		);
 	}
 }

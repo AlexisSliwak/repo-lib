@@ -1,0 +1,49 @@
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+import {readFile, readdir} from 'node:fs/promises';
+import path from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+
+export async function checkRecovery({scratch, win, run, until, click, input}) {
+	const url = 'https://example.invalid/demo/private.git';
+	const configFile = path.join(scratch, 'config.json');
+	const config = await readFile(configFile, 'utf8');
+	const {worktreeRoot} = JSON.parse(config);
+	const before = await readdir(worktreeRoot);
+	const field = value => until(`document.querySelector('#question-value')?.value===${JSON.stringify(value)}`);
+	await click('Clone repository');
+	await input(url);
+	await input('../mistake');
+	await until("document.querySelector('#operation-prompt').innerText.includes('portable folder name')");
+	await click('Edit and retry');
+	await field(url);
+	await click('Continue');
+	await field('../mistake');
+	await run(
+		`{const input=document.getElementById('question-value');input.value='unsaved-name'; input.dispatchEvent(new Event('input'))}`,
+	);
+	await delay(350);
+	const file = path.join(scratch, 'profile', 'repo-lib-desktop.json');
+	assert.doesNotMatch(await readFile(file, 'utf8'), /unsaved-name|example\.invalid|mistake/);
+	// Kill only this fixture's renderer, while the main process is waiting for its answer.
+	const loaded = once(win.webContents, 'did-finish-load');
+	win.webContents.forcefullyCrashRenderer();
+	await loaded;
+	await until("document.querySelector('#recovery-notice')?.hidden === false");
+	assert.equal(await run("document.querySelector('dialog[open]')===null"), true);
+	await click('Recover draft');
+	await field(url);
+	await click('Continue');
+	await field('unsaved-name');
+	await click('Continue');
+	await until("document.querySelector('#operation-prompt').innerText.includes('Clone tracked source')");
+	await click('No', 'dialog button');
+	await click('Done', 'dialog button');
+	await until("!document.querySelector('dialog[open]') && document.querySelector('#recovery-notice').hidden");
+	assert.equal(await readFile(configFile, 'utf8'), config);
+	assert.deepEqual(await readdir(worktreeRoot), before);
+	assert.doesNotMatch(await run("window.repoLib.diagnostics('read')"), /example\.invalid|unsaved-name/);
+	console.log(
+		'Verified correction, renderer crash recovery, fresh confirmation, cancellation and private input isolation.',
+	);
+}
