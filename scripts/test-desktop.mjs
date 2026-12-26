@@ -70,10 +70,11 @@ try {
 				windowsHide: true,
 			},
 		);
-		const timer = setTimeout(() => child.kill(), 90_000);
+		const timer = setTimeout(() => child.kill('SIGKILL'), 90_000);
 		try {
-			const [status] = await once(child, 'exit');
-			if (status !== 0) throw new Error(`Desktop smoke test exited with status ${status}.`);
+			const [status, signal] = await once(child, 'exit');
+			if (child.killed) throw new Error(`Desktop smoke test ${mode} timed out.`);
+			if (status !== 0) throw new Error(`Desktop smoke test ${mode} exited with ${signal ?? status}.`);
 		} finally {
 			clearTimeout(timer);
 		}

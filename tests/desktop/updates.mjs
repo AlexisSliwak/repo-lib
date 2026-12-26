@@ -130,20 +130,23 @@ export async function updateFixture(mode, scratch) {
 		}
 		assert.equal(await run("document.querySelector('#update-consent').hidden"), true);
 		if (mode === 'download') {
+			// A hidden progress bar can still hold the cancelled transfer's value.
+			const started = () => until("document.querySelector('.portable-update progress:not([hidden])')?.value>0");
 			await until("!document.querySelector('#update-notice').hidden");
 			assert.equal(requests.length, 1);
 			await click('Review update');
 			assert.equal(await run("document.querySelector('#automaticChecks').checked"), true);
 			assert.equal(await run("document.querySelector('#automaticDownloads').checked"), false);
 			await run("document.querySelector('#automaticDownloads').click()");
-			await until("document.querySelector('.portable-update progress')?.value>0");
+			await started();
 			await run("document.querySelector('#automaticDownloads').click()");
 			await saved();
 			await until("!document.querySelector('.start-download').hidden");
 			assert.equal(aborted, 1);
 			assert.equal(requests.length, 3);
 			await run("document.querySelector('#automaticDownloads').click()");
-			await until("document.querySelector('.portable-update progress')?.value>0");
+			await started();
+			assert.equal(requests.length, 5);
 			await click('Project library');
 			await typing();
 			finishDownload();

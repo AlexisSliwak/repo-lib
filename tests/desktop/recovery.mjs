@@ -25,10 +25,15 @@ export async function checkRecovery({scratch, win, run, until, click, input}) {
 	await delay(350);
 	const file = path.join(scratch, 'profile', 'repo-lib-desktop.json');
 	assert.doesNotMatch(await readFile(file, 'utf8'), /unsaved-name|example\.invalid|mistake/);
-	// Kill only this fixture's renderer, while the main process is waiting for its answer.
-	const loaded = once(win.webContents, 'did-finish-load');
-	win.webContents.forcefullyCrashRenderer();
-	await loaded;
+	// Stop only this window's renderer so the test never waits for the OS crash reporter.
+	const renderer = win.webContents.getOSProcessId();
+	assert.ok(renderer > 1 && renderer !== process.pid);
+	const recovered = Promise.all([
+		once(win.webContents, 'render-process-gone'),
+		once(win.webContents, 'did-finish-load'),
+	]);
+	process.kill(renderer, 'SIGKILL');
+	await recovered;
 	await until("document.querySelector('#recovery-notice')?.hidden === false");
 	assert.equal(await run("document.querySelector('dialog[open]')===null"), true);
 	await click('Recover draft');

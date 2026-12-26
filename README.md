@@ -934,7 +934,7 @@ current and incoming Git revisions, and profile switching with shared files.
 It also tests both update channels with a simulated GitHub feed, consent,
 download cancellation, incompatible updates, redacted logs, remote retry,
 a backup round trip and reopening the project in a second Electron process.
-It deliberately crashes one isolated renderer to test form recovery and
+It forcibly stops one isolated renderer to test form recovery and
 checks both retention and confirmed deletion of synthetic desktop data. A separate multi-project fixture
 checks the minimum window size, local comparisons, pins, search, theme
 persistence, stale previews and file selection after the Git index, profile
