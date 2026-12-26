@@ -6,7 +6,7 @@ Keep local files such as `.env` alongside your Git projects, even after a fresh
 clone. Repo Lib stores the untracked files you select in a separate **library**
 and restores them to the matching project in your **worktree**.
 
-[Stable](https://github.com/AlexisSliwak/repo-lib/releases/latest) · [Nightlies](https://github.com/AlexisSliwak/repo-lib/releases) · [Desktop](#desktop-app) · [Profiles](#environment-profiles) · [Backups](#private-workspace-backups) · [CLI quick start](#quick-start) · [Development](#development) · [Builds](#continuous-integration-and-builds)
+[Stable](https://github.com/AlexisSliwak/repo-lib/releases/latest) · [Nightlies](https://github.com/AlexisSliwak/repo-lib/releases) · [Desktop](#desktop-app) · [Workspaces](#workspaces) · [Profiles](#environment-profiles) · [Backups](#private-workspace-backups) · [CLI quick start](#quick-start) · [Development](#development) · [Builds](#continuous-integration-and-builds)
 
 > [!WARNING]
 > The library is plain, unencrypted storage and may contain passwords, API keys,
@@ -22,8 +22,8 @@ Node.js **22.12 or newer**.
 
 Open the [latest stable release](https://github.com/AlexisSliwak/repo-lib/releases/latest)
 or choose a **Nightly** prerelease from [all releases](https://github.com/AlexisSliwak/repo-lib/releases).
-The file checks, quick switcher, profiles and change-aware Restore described
-below require a recent nightly or a build from current source. The **Nightly**
+Named workspaces, file checks, the quick switcher, profiles and change-aware
+Restore require a recent nightly or a build from current source. The **Nightly**
 badge identifies prereleases.
 **Workspace details → Updates** shows the running version, channel and
 **What’s New**. This guide follows current source. Older releases may lack
@@ -59,7 +59,37 @@ if the app reports a sandbox error.
 
 An existing CLI library appears on startup. On first use, choose **Import
 backup** or **Set up library**. Setup asks whether to discover existing Git
-projects and lets you browse to the library and worktree directories.
+projects and lets you browse to the library and worktree directories. Check
+both paths on the final screen before choosing **Create library**. Cancelling
+here leaves the directories and configuration untouched.
+
+### Workspaces
+
+A **workspace** pairs one worktree with one private library. For example,
+**Personal** and **Work** can each have a project called `website` with its own
+files, restore address and profiles. The desktop and [CLI](#repo-lib-workspace)
+share one active workspace per configuration file.
+
+1. Choose **Switch workspace** in the sidebar or **Workspace details →
+   Preferences → Manage workspaces**. Your existing pair appears as **Default**.
+2. Choose **Add workspace** and give it a unique name. Create an empty library,
+   discover projects in an existing worktree or import a [backup](#private-workspace-backups).
+   Use separate folders for every worktree and library. None may contain another.
+3. Review the folders and confirm. The new workspace becomes active. To return,
+   choose **Switch** beside the previous pair or find it with `Ctrl/Cmd+K`.
+   Switching leaves Git and private files untouched. If you switched in another
+   window or the CLI, choose **Reload workspace** in the desktop app.
+
+**Rename** changes the label. **Archive** hides an inactive workspace from quick
+switching and keeps its name, folders and settings reserved. Open **Archived
+workspaces** and choose **Unarchive** to make it available again. With multiple workspaces, you can search by name or either folder
+in **Switch workspace**. Results include archived pairs.
+
+> [!IMPORTANT]
+> Opening an existing configuration keeps its format. The first time you add
+> or rename a workspace, Repo Lib asks before saving a workspace list. Older
+> clients cannot open that list. Each workspace keeps its own configuration
+> version and [profiles](#environment-profiles).
 
 ### Find a project or file
 
@@ -79,23 +109,35 @@ uninitialized.
   see projects with differences, incomplete checks or unavailable checkouts.
   **In sync** includes only projects with at least one saved file and no
   differences or incomplete comparisons. Stopping keeps finished results.
-  Use **Not checked** after a partial check to find the remaining projects.
+  Choose **Check remaining** to finish a partial check or **Retry unavailable**
+  after reconnecting a drive. Both work across the library, including projects
+  hidden by the current filter.
 - Select a project's **to review** count to check it again and show the files
   that still need attention. If everything now matches, you see all files.
   Opening the project by name shows all files unless you entered a file search.
-- Type a project or checked filename in the search box. Press `/` or
-  `Ctrl/Cmd+F` to focus it. **Quick switcher** (`Ctrl/Cmd+K`) finds projects,
-  checked files and actions from any page. Use the arrow keys and Enter to
-  open a result or Esc to close it. Try a project name followed by `.env`.
-- Results reflect the last local check and stay in this window. Open a project
-  or reload it to check again. Searches look at names, never file contents.
+- Search for a project and a checked filename together, such as `website .env`.
+  Words can appear in any order. You can paste paths with either slash style.
+  Press `/` or `Ctrl/Cmd+F` to focus search. Press Enter to open the first
+  match on this page or Down to move into the list. Use Page Up and Page Down
+  for longer lists and Esc to return to search.
+- **Quick switcher** (`Ctrl/Cmd+K`) finds projects, checked files, other
+  workspaces, commands and settings. Choose **Files** to browse checked paths
+  or **Settings** to jump to a control. **Next project to review** opens
+  another project with outstanding changes and checks it again.
+- **Back** (`Alt+Left` or `Cmd+[` on macOS) returns to the previous project
+  or library page with its filters and search. Reopening a project checks its
+  files again. Searches use names, never file contents. Back history and
+  results stay in this window and clear when you switch workspaces. If a
+  different profile is active when you return, Repo Lib drops the previous
+  profile’s file search and checks that project again.
 
 ### Check and sync files
 
 The project view compares each saved file in the active profile with the
 worktree. A profile copy takes precedence over Shared. Choose **Needs review**
 to hide matching files, or filter by an individual status or scope. Select a
-filename for details and profile actions. The active profile and **Sync project**
+filename for details and profile actions. Sort by name, status or saved size
+to find large files. Unknown sizes come last. The active profile and **Sync project**
 controls sit beside the files or above them in a narrow window. List filters
 do not limit a project-wide sync. Choose which files to apply in the review.
 
@@ -108,8 +150,10 @@ do not limit a project-wide sync. Choose which files to apply in the review.
 | **Unavailable** | Check for links, conflicting directories, permissions or recent edits. Reload after resolving the issue. |
 | **Not checked** | Automatic content comparisons read up to 32 MiB per side per project. Choose **Check all sizes** to include the remaining files. |
 
-Comparisons show the local version first and the saved version second. To
-act on one file, choose **Review refresh** or **Review restore**. Repo Lib
+Comparisons show the local version first and the saved version second.
+Press `F7` for the next change or `Shift+F7` for the previous one. Switching
+between **Unified** and **Split** keeps the current change in view.
+To act on one file, choose **Review refresh** or **Review restore**. Repo Lib
 prepares a fresh plan. Only that file starts checked, and only if the same
 action and scope still apply and your selection preference allows it.
 Other changes, including cleanup, stay unchecked. Cancel to leave them all alone.
@@ -134,7 +178,10 @@ Other changes, including cleanup, stay unchecked. Cancel to leave them all alone
   For a project-wide sync, every proposed change starts checked by default.
   Uncheck any creation, overwrite or library removal you want to leave for later.
   **Select all files** works across pages. When you filter the list, **Select
-  matching files** affects only the matches. The footer counts selections
+  matching files** affects only the matches. A group checkbox changes only
+  matches in that group across pages. **Deselect others** clears selections
+  outside the filter and keeps checked matches on other pages.
+  The footer counts selections
   outside the current filter or page. Use **Show selected** to check the full
   selection before choosing **Apply**. The result lists files you left out.
   Identical files need no action. Cancellation at
@@ -147,12 +194,16 @@ Other changes, including cleanup, stay unchecked. Cancel to leave them all alone
   cancel the private-file review.
 - When a check needs no action, the project shows the result inline.
 - **Session activity** keeps the last 30 operation results in memory for this
-  window. Results can include local filenames. The separate diagnostic log
-  omits paths and content.
+  window. Filter by outcome or search by operation, project and filename.
+  Expand a result and choose **Open project** to check the files again.
+  **Clear activity** asks before removing all results, including hidden ones.
+  Switching workspaces clears activity and local checks. The separate
+  diagnostic log omits paths and content.
 - The connection indicator shows the device's network status. Local tools and
   local Git remotes still work offline. If a remote is unavailable, restore
   stops before overlaying private files. Check the address, connection or Git
-  credentials. **Retry Restore** rereads the project and requests fresh approval
+  credentials. From a failed Restore, open **Repository settings** to check
+  the source. **Retry Restore** rereads the project and requests fresh approval
   for changes. A failed clone can be started again after checking its destination.
 - Cancelling or closing the window during work asks the current operation to
   stop and waits for cleanup. Once application of an approved plan starts,
@@ -160,26 +211,31 @@ Other changes, including cleanup, stay unchecked. Cancel to leave them all alone
 
 ### Settings and recovery
 
-Open **Workspace details** in the sidebar.
+Open **Workspace details** in the sidebar. Use **Find a setting** to search
+across tabs and jump to a control.
 
 - **Preferences → Appearance** offers Dark, Light and System. System follows
   the device setting. New installations start in Dark.
 - **Preferences** sets the diff layout and initial file selection. Choose
   **All projects** or a project in the drop-down. A project can inherit either
   setting independently. **Review defaults** inside a project opens its overrides.
+  **Use global defaults** removes both overrides for just that project.
 - **Shortcuts** lets you select an action and press a key combination. Press
   Esc to cancel. Remapping Find replaces its `/` alias. Shortcuts use the same
-  reviews as the buttons.
+  reviews as the buttons. **Reset** restores just the selected shortcut.
 - **Resume the last view** reopens the last library or project page in the
-  same sort order, even after visiting **Workspace details** or **Session
+  same name sort direction, even after visiting **Workspace details** or **Session
   activity**. Turning it off clears the saved location. Searches, file previews,
   pending approvals and unfinished operations stay closed. Window size,
-  position and maximization follow the available displays.
+  position and maximization follow the available displays. Status and size
+  sorting last only for the current window.
 - If a form fails, use **Edit and retry** to correct your entries. After an
   interruption, **Recover draft** reopens the last form for review. It never
   submits an answer, repeats an approval or resumes a file operation. Check
   for completed changes first. Finishing, cancelling or discarding clears the
-  draft. Typing into another form replaces it.
+  draft. Typing into another form replaces it. Recovery checks the workspace,
+  project and relevant profile identities. A new profile with a reused name
+  cannot recover the old one’s form.
 - **Restore defaults** asks for confirmation before clearing pins and resetting
   appearance, shortcuts, review settings, project overrides, startup and update
   preferences. Your projects, profiles, private files, backups and unfinished
@@ -196,7 +252,9 @@ Keep `REPO_LIB_CONFIG` separate. On first launch, existing desktop review
 defaults carry over. **Help & logs** lets you read, copy or clear local
 diagnostics and open GitHub to report a bug or suggest an improvement.
 The log contains timestamps, operation names, outcomes and general failure
-categories. Copying it includes the version, OS and architecture. Review anything
+categories. **Needs attention** shows failures and partial results with recovery
+advice. **Refresh log** reads recent entries. Copy and clear always apply to the
+whole log. A copy includes the version, OS and architecture. Review anything
 you post. No diagnostics or crash reports are sent automatically.
 
 ### Updating the app
@@ -205,7 +263,8 @@ Open **Workspace details → Updates**. Choose **Stable** (the default) or
 **Nightly**, then **Check now**. Expand **What’s New** for the running version
 or the offered release. Switching back can offer an older Stable version.
 The running build stays the same until you launch the new one. Repo Lib
-blocks builds that cannot read your version 2 workspace. It also blocks
+blocks builds that cannot read your version 2 profiles or lack support for
+your workspace list, including inactive and archived entries. It also blocks
 four early 0.3.0 Nightlies that erase drafts and update choices on launch.
 If an offer is blocked, keep the current copy and check for a newer release.
 Opening an old copy manually bypasses these checks.
@@ -222,7 +281,7 @@ switches off.
   Repo Lib and run the installer. Stable and Nightly share the application
   menu location. Linux package managers may ask you to approve a downgrade.
 - **Keep a separate portable copy.** Choose **Install in new folder…** and
-  select a private parent folder outside Git, the workspace and app data.
+  select a private parent folder outside Git, all workspaces and app data.
   Review the version and destination. Repo Lib downloads, verifies and
   extracts the build there. The old app and its shortcuts stay in place.
 - **Download while you work.** Choose **Download in background** for one
@@ -266,9 +325,16 @@ caches untouched.
 > privately outside Git. A checksum can detect damage. Only import backups
 > from a source you trust.
 
+Export saves only the active workspace. Switch and export each pair separately.
+**Import backup** replaces the active pair's mapping and leaves other workspaces
+alone. To keep both pairs available, use **Add workspace → Import a workspace
+backup** with a separate worktree.
+
 1. Choose **Workspace details → Backups → Export backup** and select an
-   existing private folder. Review the projects, restore addresses, file count
-   and destination. Export creates a new dated folder with `repo-lib-backup.json`
+   existing private folder. Review each project and restore address, the file
+   counts for Shared and active, inactive and archived profiles, and the
+   destination. Payload sizes exclude metadata. Export creates a new dated
+   folder with `repo-lib-backup.json`
    and `library/`. Keep them together, including hidden files.
 2. Have each registered Git project checked out at its original relative
    path under the worktree you want to use. Export and import both check every
@@ -283,11 +349,11 @@ caches untouched.
 Backups include registered projects, shared files, private overrides, active
 and archived profiles and restore addresses. They exclude unregistered files,
 Git source, unsaved worktree edits, desktop preferences and diagnostics.
-The old library stays in place. When replacing a configuration, import saves
-`previous-config.json` beside the new `library/`. To reopen the former
-workspace, close Repo Lib and point `REPO_LIB_CONFIG` to that file. A failed
-transfer can leave an incomplete private folder. Check the reported location
-before deleting anything.
+The old library stays in place. If you already have a configuration, import saves
+it, including any workspace list, in `previous-config.json` beside the new `library/`.
+To reopen the former configuration, close Repo Lib and point `REPO_LIB_CONFIG`
+to that file. A failed transfer can leave an incomplete private folder.
+Check the reported location before deleting anything.
 
 ### Environment profiles
 
@@ -298,7 +364,7 @@ the current checkout and leaves the Git branch alone.
 
 > [!IMPORTANT]
 > [Export a workspace backup](#private-workspace-backups) before creating a profile.
-> Confirming the first profile upgrades the whole workspace to configuration
+> Confirming the first profile upgrades only the active workspace to configuration
 > version 2. Repo Lib 0.2.0 and older clients cannot open it. To try a nightly in
 > isolation, close the desktop app and choose a separate `REPO_LIB_CONFIG`,
 > library and worktree. Profiles are plaintext and provide no access control.
@@ -318,6 +384,11 @@ the current checkout and leaves the Git branch alone.
    specific to either environment. A file unique to the outgoing profile stays
    saved there when it leaves the worktree. Switching back brings it back.
    If no files need to change, the selection takes effect immediately.
+
+Open **Manage** to switch, rename or archive a profile. With more than five
+profiles, search by name or status (`active`, `available` or `archived`).
+You can also switch to a profile from **Quick switcher**. Both routes use
+the same review as the selector.
 
 **Refresh stored** updates each file in the scope shown beside it. Updating a
 shared copy affects every profile that inherits it. Customize it first to keep
@@ -349,14 +420,19 @@ Open a project and select **Repository settings** to see its local branch,
 upstream, configured fetch URLs, and the source used by **Restore**. Opening
 settings reads local Git state and can identify an uncommitted tracked change,
 detached checkout, missing upstream, or stale source association before a restore.
+**Check again** rereads local Git settings without contacting the remote.
 
 1. **Add remote** saves a name and fetch address in Git configuration shared by linked worktrees. Use an HTTPS,
    HTTP, SSH or `git://` URL, an SCP-style address such as `git@host:team/project.git`,
-   a file URL, or an absolute local repository path. Configure hosted access
+   a file URL, or an absolute local repository path. For a local repository,
+   **Browse…** fills the address in **Clone repository** or **Add remote**.
+   Configure hosted access
    with your Git credential helper or SSH agent. Embedded HTTP credentials,
    passwords and URL query strings are rejected for new connections.
 2. **Choose restore source** selects the exact fetch URL saved in the library.
-   Use this after a remote moves, or to switch between a fork and upstream.
+   You can also choose **Use as source** beside a fetch URL. Check the name and
+   address before confirming. If the URL changes, reopen settings and try again.
+   This leaves the current branch and upstream untouched.
    The change takes effect for both the desktop and CLI. Private documents stay
    on this machine.
 3. **Set upstream** fetches the named remote branch and sets the current local
@@ -378,6 +454,9 @@ the checkout is preserved. Inspect it and use **Add project** to register it.
   containing its selected Git fetch URL.
 - Tracked Git files are never stored in the library. This includes files staged
   for addition and files deleted from disk but still present in the index.
+  On a case-insensitive checkout, `secret.env` is protected if Git tracks
+  `Secret.env`. If your checkout can distinguish two names that the library
+  treats as one, check the spelling of the stored file before retrying cleanup.
 - Nested Git repositories, submodules, and linked worktrees are separate
   projects. Register a child checkout separately to store or restore its files.
   Parent operations also protect bare repositories and separate Git administration
@@ -393,6 +472,7 @@ the checkout is preserved. Inspect it and use **Add project** to register it.
   If the two roots disagree about case identity, correct the registered spelling
   or directory names before retrying; repo-lib does not merge different mirrors.
 - Project paths cannot contain reserved `.git`, `.repo-lib-profiles` or `remote-repo.txt` segments.
+  These names are reserved in any letter case in both project paths and saved files.
   Project commands stop if the library is inside a checkout, contains a `.git` entry
   or a mapped library project sits at or beneath a nested Git repository.
 - POSIX project directory names containing literal backslashes are rejected:
@@ -406,17 +486,19 @@ the checkout is preserved. Inspect it and use **Add project** to register it.
   instead of silently resolving to replacement-character names.
 - The current project is determined from the current directory with Git's
   project root. It must be beneath the configured worktree root. `add`, `push`,
-  and `pull` register projects on first use; `list` requires an existing entry.
+  and `pull` register projects on first use. `list` and `status` require an existing entry.
 
-One active library/worktree pair is stored in the operating system's user
-configuration directory.
+Repo Lib stores the [workspaces](#workspaces) and active selection in the
+operating system's user configuration directory. Changing directories never
+switches workspaces.
 
-`REPO_LIB_CONFIG` can select a different configuration file. Keep it outside
-both managed roots, including through directory aliases. Both the configuration
-file itself and the directory entry replaced during a save must be outside the roots. Configuration inside
-either root is rejected so registration cannot overwrite source or payload,
+`REPO_LIB_CONFIG` selects a different configuration file and its own workspace
+list. Keep the file and its adjacent `.sync-lock` directory outside every root,
+including through directory aliases. This applies to both the file and the
+directory entry replaced during a save. Configuration inside any root is
+rejected so registration cannot overwrite source or payload,
 and synchronization cannot copy or prune the active configuration. To relocate
-an existing configuration, move it outside both roots and update the override.
+an existing configuration, move it outside all roots and update the override.
 Configuration must be a regular file containing valid UTF-8 JSON. Devices,
 FIFOs, and directories are rejected before reading or replacement. Loading
 malformed bytes fails rather than silently changing project or root names.
@@ -433,7 +515,8 @@ staging the update. Changed, removed, or unreadable configuration stops the
 command before payload synchronization; newer contents are preserved. Retry
 after other writers have stopped. A remote marker already created remains.
 The desktop and CLI share a short write lock beside the configuration during
-registration, Git fast-forwards, sync writes, profile updates and backup transfers. An interrupted operation can
+initial setup, workspace changes, registration, Git fast-forwards, sync writes, profile updates
+and backup transfers. An interrupted operation can
 leave an empty `.sync-lock` directory. Close other instances, inspect the
 worktree, active profile and saved copies, then remove only that empty
 directory if no writer is running. Git clients and external editors do not use
@@ -497,7 +580,7 @@ cleanup cannot be confirmed, it preserves the path and reports it for inspection
 Directory input preserves significant spaces. `~` and `~/` expand to your home
 directory; enter directory names without surrounding shell quotes.
 
-Discovery recognizes case variants of `.git` on Windows and skips their contents.
+Discovery skips the contents of `.git` directories in any letter case.
 
 ## Commands
 
@@ -514,7 +597,7 @@ npx @alexissliwak/repo-lib init
 
 Initialization shows the plaintext-storage warning before configuration is
 saved. It imports no files and refuses to replace an existing configuration.
-Choose a different `REPO_LIB_CONFIG` path for a separate workspace.
+Use `repo-lib workspace add <name>` for another worktree and library.
 
 An existing empty library directory is retained, including its ownership and
 access permissions. Registration choices are collected before creating entries;
@@ -522,17 +605,38 @@ new directories and markers are created exclusively. If entry creation fails,
 completed entries remain and the command reports the preserved location. A failed
 new-marker write can leave an incomplete marker; inspect preserved entries before
 retrying. Configuration is not saved until all entries have been created.
-Remote discovery processes at most four repositories and four remotes per
-repository concurrently, keeping resource use bounded for large worktrees.
+Remote discovery checks up to four repositories at once. It reads ordinary
+fetch URLs together. If Git needs to expand addresses, Repo Lib asks Git to
+resolve up to four remotes per repository at a time.
 
 If configuration saving fails after the library directory is created, that
 directory and its contents are preserved. The command reports its location and
 fails; inspect the preserved files before retrying. A non-empty library still
 cannot be used as an initialization destination.
 
+### `repo-lib workspace`
+
+After setup, manage [workspaces](#workspaces) from any directory. Run
+`repo-lib workspace` or `repo-lib workspace list` to see both roots, project
+counts and the active or archived status of each pair.
+
+```sh
+repo-lib workspace list
+repo-lib workspace rename Default Personal
+repo-lib workspace add "Client work"
+repo-lib workspace switch Personal
+repo-lib workspace archive "Client work"
+repo-lib workspace unarchive "Client work"
+```
+
+`add` prompts for setup and activates the new pair. Names are case-insensitive
+and limited to 48 characters. To switch, both of the target folders must be
+available. You can still list workspaces and switch away from a disconnected
+drive. Project commands use the active worktree and reject checkouts outside it.
+
 ### `repo-lib export` and `repo-lib import`
 
-These interactive commands cover the whole workspace. Run either from any
+These interactive commands cover the active workspace. Run either from any
 directory in a terminal. Both use the same [backup checks and confirmation](#private-workspace-backups)
 as the desktop. Provide directories at the prompts.
 
@@ -543,8 +647,8 @@ repo-lib import
 
 Export asks for an existing destination parent. Import asks for the backup,
 an existing worktree with matching checkouts and a parent for the new library.
-You can import before setup. To try a backup without changing your usual
-configuration, use a new `REPO_LIB_CONFIG` path outside the managed roots.
+You can import before setup. To add a backup alongside existing workspaces,
+run `repo-lib workspace add <name>` and choose **Import a workspace backup**.
 
 ### `repo-lib add <path...>`
 
@@ -651,8 +755,9 @@ Any completed project registration stays in place.
 `--all` additionally previews and asks before copying new, non-ignored,
 untracked files. The preview lists eligible file names and their total size;
 links and other non-files are excluded from the approval count.
-After approval, Git checks the pending additions again. If one has become
-ignored or otherwise ineligible, the command stops before copying any payload.
+After approval, Repo Lib rechecks the files and Git’s ignore rules. If a file
+changed, disappeared or became ineligible, the command stops before removing
+tracked copies or copying any payload.
 Retry to preview the current additions. Use `repo-lib add` to select an ignored
 file explicitly.
 Bulk discovery checks directory boundaries in both trees, skips Git-ignored
@@ -733,6 +838,32 @@ Unregistered nested Git worktrees are excluded from the overlay as well.
 For a local-only project, no Git pull is attempted. The command warns that
 tracked source cannot be restored and offers the same payload overlay flow.
 
+### `repo-lib status [--full] [--json]`
+
+Run inside a registered project to compare the active profile and inherited
+shared files with your checkout. The check reads local files and the Git index.
+It never fetches, writes files, registers projects or discovers new files.
+
+```sh
+repo-lib status
+repo-lib status --full
+repo-lib status --json
+```
+
+The text report groups differences and files that need attention. The default
+comparison budget is 32 MiB per side. Add `--full` to lift it, including in
+JSON mode. A completed check exits `0` even when files differ or some paths
+could not be compared. Check the counts before acting on the result.
+
+`--json` writes one object to standard output. `profile` holds the current
+name or `Shared`. `counts` gives a total for each condition. `files` contains
+every effective saved path in project-relative order, with `file`, `scope`
+(`shared` or `profile`) and `condition` (`same`, `different`, `missing`, `tracked`,
+`blocked` or `unchecked`). `missing` means the worktree copy is absent.
+`blocked` means the path was unavailable or unsafe to compare. `unchecked`
+means the size budget prevented comparison. Errors go to standard error.
+Keep the output private. It includes filenames and the profile name.
+
 ### `repo-lib list`
 
 Lists the current project's stored payload files in stable, project-relative
@@ -744,7 +875,7 @@ npx @alexissliwak/repo-lib list
 
 The listing omits the reserved marker and nested projects. Each path is written
 once, at full length, on terminals and in redirected output. If either input or
-output is redirected, all commands write plain status lines. A command that
+output is redirected, text commands write plain lines. `status --json` keeps its JSON format. A command that
 needs confirmation exits with an error when either stream is redirected.
 If the output pipe closes, the command reports the write failure on stderr and
 finishes any cleanup already in progress.
@@ -756,8 +887,11 @@ npx @alexissliwak/repo-lib --help
 npx @alexissliwak/repo-lib --version
 npx @alexissliwak/repo-lib whats-new
 npx @alexissliwak/repo-lib push --help
+npx @alexissliwak/repo-lib help status
 ```
 
+Use `repo-lib <command> --help` or `repo-lib help <command>` for examples.
+Press Esc in a terminal prompt to cancel the current operation.
 `whats-new` shows this build's version, channel and release highlights offline.
 `--version` prints just the version. Help, version, highlights and invalid-usage
 responses load without initializing the terminal UI or project workflows.
@@ -841,8 +975,9 @@ matching first block, comparisons use larger blocks for payloads over 128 KiB,
 capped at 1 MiB per file.
 Matching partial final blocks already establish EOF; comparisons do not issue
 another redundant read of each file.
-Payload planning inspects at most four paths concurrently, using up to eight
-comparison file handles. Started inspections finish before an error is returned
+Payload planning checks metadata for up to 48 paths at once. It compares up to
+four file pairs concurrently, using up to eight file handles. Started checks
+finish before an error is returned
 or an overwrite prompt is shown. Preview order stays stable, and payload copying
 remains sequential with the same state and boundary rechecks.
 Directory scans
@@ -938,10 +1073,12 @@ It forcibly stops one isolated renderer to test form recovery and
 checks both retention and confirmed deletion of synthetic desktop data. A separate multi-project fixture
 checks the minimum window size, local comparisons, pins, search, theme
 persistence, stale previews and file selection after the Git index, profile
-scope or worktree changes.
+scope or worktree changes. The workspace fixture switches between identically
+named projects and checks that pins, search results and approvals stay separate.
 
 Package verification installs the tarball once in a temporary project with the
-same pnpm pin, then exercises help, release highlights, listing, profiles, skipped-file output
+same pnpm pin, then exercises command help, workspace listing, JSON status,
+release highlights, listing, profiles, skipped-file output
 and rejection of redirected backup prompts there.
 It may need registry access. The failure-cleanup test disables Corepack downloads.
 On Windows, verification invokes the active pnpm launcher or Corepack directly
@@ -1013,16 +1150,20 @@ reports, private files and local configuration out of Git.
   `desktop/preload.cts` exposes the desktop API to a sandboxed renderer.
   `desktop/operations.ts` coordinates workflow prompts, previews and cancellation.
   `desktop/renderer.ts` connects navigation to the file and project lists in
-  `desktop/catalog.ts`, keyboard search in `desktop/switcher.ts` and private
-  comparisons and approvals in `desktop/review.ts`.
+  `desktop/catalog.ts`, workspace selection and keyboard search in `desktop/switcher.ts` and private
+  comparisons and approvals in `desktop/review.ts`. `desktop/profile-controls.ts`
+  manages profile choices and `desktop/activity.ts` shows session results.
   `desktop/services.ts` connects local preferences, diagnostics and help to the
   renderer. `desktop/updater.ts` manages checks and offers. `desktop/installer.ts`
   extracts verified downloads into a new portable app directory.
   `scripts/stage-desktop.mjs` lists the runtime files included in desktop builds.
 
-- `src/cli.tsx` dispatches commands. `src/ui/` owns interactive rendering,
-  prompts, and line output for listings and redirected commands.
+- `src/cli.tsx` dispatches commands. The CLI and desktop share the workspace and
+  profile request types in `src/core/requests.ts`. `src/ui/` renders prompts and
+  writes line output for listings, status (`src/ui/status.ts`), workspace switches, archive and unarchive
+  commands, and redirected streams.
 - `src/core/workflows.ts` owns command decisions through `WorkflowUi`.
+- `src/core/config.ts` validates the workspace list and saves changes to the active pair.
 - `src/core/backups.ts` verifies and transfers private workspaces.
 - `src/core/profiles.ts` resolves shared and profile-specific files.
   `src/core/profile-files.ts` checks snapshots and recovers interrupted switches.

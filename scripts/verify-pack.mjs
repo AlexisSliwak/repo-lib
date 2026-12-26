@@ -60,7 +60,11 @@ try {
 	await writeFile(path.join(projectRoot, 'package.json'), smokeManifest, 'utf8');
 	run(pnpmCommand(), ['add', '--ignore-scripts', tarballPath], projectRoot);
 	const smoke = run(pnpmCommand(), ['exec', 'repo-lib', '--help'], projectRoot, smokeEnv);
-	if (!['repo-lib export', 'repo-lib import', 'repo-lib push'].every(line => smoke.stdout.includes(line))) {
+	if (
+		!['repo-lib export', 'repo-lib import', 'repo-lib push', 'repo-lib workspace', 'repo-lib status'].every(line =>
+			smoke.stdout.includes(line),
+		)
+	) {
 		throw new Error('Packaged CLI help did not run successfully.');
 	}
 	await writeFile(path.join(libraryProject, '.env'), 'PACKAGED_SMOKE=1\n', 'utf8');
@@ -153,6 +157,48 @@ try {
 	const active = cli('list');
 	if (!active.includes('• .env') || !active.includes('• staging-only') || active.includes('PACKAGED_PROFILE'))
 		throw new Error('Packaged CLI did not list the expected shared and private file names.');
+	const help = cli('status', '--help');
+	if (!help.includes('status [--full] [--json]') || cli('help', 'status') !== help)
+		throw new Error('Packaged CLI status help is missing or inconsistent.');
+	const status = cli('status', '--full', '--json');
+	const {profile: nameInReport, counts, files} = JSON.parse(status);
+	if (
+		nameInReport !== 'Staging' ||
+		counts.tracked !== 1 ||
+		counts.missing !== 2 ||
+		files.length !== 3 ||
+		!files.some(item => item.file === 'staging-only' && item.scope === 'profile') ||
+		!files.some(item => item.file === '.env' && item.scope === 'shared') ||
+		/private library copy|PACKAGED_/u.test(status) ||
+		status.includes('\u001B') ||
+		existsSync(path.join(projectRoot, '.env')) ||
+		(await readFile(privateCopy, 'utf8')) !== 'private library copy'
+	)
+		throw new Error('Packaged CLI status must report local differences without changing or exposing file contents.');
+	if (!cli('workspace', 'list').includes('Default (active)')) throw new Error('Missing original workspace.');
+	const second = {
+		schemaVersion: 1,
+		libraryRoot: path.join(installRoot, 'other-library'),
+		worktreeRoot: path.join(installRoot, 'other-worktree'),
+		projects: [],
+	};
+	await mkdir(second.libraryRoot);
+	await mkdir(second.worktreeRoot);
+	await writeFile(
+		configPath,
+		JSON.stringify({
+			format: 'repo-lib-workspaces-1',
+			active: 'Default',
+			workspaces: [
+				{name: 'Default', archived: false, config: {...config, schemaVersion: 2, profiles: [profile]}},
+				{name: 'Other', archived: false, config: second},
+			],
+		}),
+	);
+	cli('workspace', 'switch', 'Other');
+	if (!cli('workspace').includes('Other (active)')) throw new Error('Packaged CLI failed to switch workspaces.');
+	cli('workspace', 'switch', 'Default');
+	if (cli('list') !== active) throw new Error('Packaged CLI lost the original workspace or profile.');
 	// Redirected input must never supply implicit approval for a transfer.
 	for (const mode of ['export', 'import']) {
 		const blocked = run(

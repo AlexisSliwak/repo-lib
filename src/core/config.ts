@@ -1,15 +1,17 @@
-import {constants as fsConstants, realpathSync} from 'node:fs';
-import {access, chmod, lstat, mkdir, readFile, realpath, rmdir, stat, writeFile} from 'node:fs/promises';
+import {realpathSync} from 'node:fs';
+import {chmod, lstat, mkdir, readFile, realpath, rmdir, writeFile} from 'node:fs/promises';
 import {homedir, platform as currentPlatform} from 'node:os';
 import path from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
 import {AtomicCleanupError, replaceFileAtomic} from './atomic-file.js';
-import {assertOutsideGitAdministration} from './filesystem.js';
+import {drainAll, mapConcurrent} from './concurrency.js';
+import {checkedPath, concurrentChecks, METADATA_CONCURRENCY} from './filesystem.js';
 import {
+	containsPath,
 	decodePathBytes,
-	isPathInside,
-	isReservedPayloadPath,
+	isReservedSegment,
 	isWellFormedUnicode,
+	payloadPathIdentity,
 	rootsOverlap,
 	sortPayloadPaths,
 } from './path-policy.js';
@@ -33,6 +35,97 @@ export interface RepoLibConfig {
 	worktreeRoot: string;
 	projects: string[];
 }
+
+export interface NamedWorkspace {
+	name: string;
+	config: RepoLibConfig;
+	archived: boolean;
+}
+
+// Older writers must reject a collection instead of silently dropping all the
+// other workspaces when they save a project or profile. Each pair keeps its
+// original v1/v2 schema, including the independent profile upgrade decision.
+export interface WorkspaceRegistry {
+	format: 'repo-lib-workspaces-1';
+	active: string;
+	workspaces: NamedWorkspace[];
+}
+export type ConfigFile = RepoLibConfig | WorkspaceRegistry;
+
+export function workspaceRegistry(file: ConfigFile): WorkspaceRegistry {
+	if ('workspaces' in file) return file;
+	return {
+		format: 'repo-lib-workspaces-1',
+		active: 'Default',
+		workspaces: [{name: 'Default', config: file, archived: false}],
+	};
+}
+
+export function withWorkspace(previous: ConfigFile, name: string, config: RepoLibConfig): WorkspaceRegistry {
+	const registry = workspaceRegistry(previous);
+	return {...registry, active: name, workspaces: [...registry.workspaces, {name, config, archived: false}]};
+}
+
+export function activeConfig(file: ConfigFile): RepoLibConfig {
+	if (!('workspaces' in file)) return file;
+	return file.workspaces.find(entry => entry.name === file.active)!.config;
+}
+
+export function workspaceRoots(file: ConfigFile) {
+	return workspaceRegistry(file).workspaces.flatMap(({config}) => [config.worktreeRoot, config.libraryRoot]);
+}
+
+async function rootAliases(roots: string[]) {
+	const resolved = await mapConcurrent(roots, METADATA_CONCURRENCY, root => resolveAncestor(root, true));
+	return resolved.filter((root, index) => root !== roots[index]);
+}
+
+/** Protect both the registered path and the current destination of a moved drive or directory link. */
+export async function protectedWorkspaceRoots(file: ConfigFile, librariesOnly = false) {
+	const roots = librariesOnly
+		? workspaceRegistry(file).workspaces.map(({config}) => config.libraryRoot)
+		: workspaceRoots(file);
+	return [...new Set(roots.concat(await rootAliases(roots)))];
+}
+
+function workspaceOverlap() {
+	return new ConfigError(
+		'Choose separate folders. Worktrees and libraries cannot overlap another workspace, including archived workspaces.',
+		'ROOTS_OVERLAP',
+	);
+}
+
+/** The active pair is checked for canonical paths separately. Return any additional inactive locations to protect. */
+export async function assertWorkspaceIsolation(file: ConfigFile, options?: ConfigPathOptions) {
+	if (!('workspaces' in file)) return [];
+	const active = activeConfig(file);
+	const others = file.workspaces.flatMap(({config}) =>
+		config === active ? [] : [config.worktreeRoot, config.libraryRoot],
+	);
+	const aliases = await rootAliases(others);
+	if (
+		others
+			.concat(aliases)
+			.some(root => rootsOverlap(root, active.worktreeRoot) || rootsOverlap(root, active.libraryRoot))
+	)
+		throw workspaceOverlap();
+	// The stored paths were checked on load. Recheck new locations before saving.
+	if (options && aliases.length) await assertConfigLocations(aliases, options);
+	return aliases;
+}
+
+export function workspaceSummary(file: ConfigFile) {
+	const {active, workspaces} = workspaceRegistry(file);
+	return workspaces.map(({name, archived, config}) => ({
+		name,
+		archived,
+		active: name === active,
+		worktreeRoot: config.worktreeRoot,
+		libraryRoot: config.libraryRoot,
+		projectCount: config.projects.length,
+	}));
+}
+export type WorkspaceSummary = ReturnType<typeof workspaceSummary>[number];
 
 export interface ConfigPathOptions {
 	/** An explicit config file, primarily useful for embedding and tests. */
@@ -62,11 +155,6 @@ export class ConfigError extends Error {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function comparable(value: string): string {
-	const normalized = path.normalize(value);
-	return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
 // Node decodes process.cwd() to text. When the replacement character occurs,
@@ -101,7 +189,12 @@ export async function canonicalizePath(input: string, cwd = '.'): Promise<string
 		throw new ConfigError('Paths must contain well-formed Unicode.', 'CONFIG_PATH_INVALID');
 	}
 
-	const absolute = resolveConfigInput(input, cwd);
+	return resolveAncestor(resolveConfigInput(input, cwd));
+}
+
+const offlineErrors = new Set(['ENODEV', 'ENXIO', 'ENETDOWN', 'EHOSTUNREACH', 'ENETUNREACH', 'ETIMEDOUT', 'ESTALE']);
+
+async function resolveAncestor(absolute: string, saved = false): Promise<string> {
 	const missingParts: string[] = [];
 	let cursor = absolute;
 
@@ -111,16 +204,30 @@ export async function canonicalizePath(input: string, cwd = '.'): Promise<string
 			return path.resolve(resolvedAncestor, ...missingParts.reverse());
 		} catch (error) {
 			const nodeError = error as NodeJS.ErrnoException;
+			if (saved && nodeError.code && offlineErrors.has(nodeError.code)) return absolute;
 			if (nodeError.code !== 'ENOENT' && nodeError.code !== 'ENOTDIR') {
-				throw new ConfigError(`Cannot resolve path "${input}": ${nodeError.message}`, 'CONFIG_PATH_INVALID', {
+				throw new ConfigError(`Cannot resolve path "${absolute}": ${nodeError.message}`, 'CONFIG_PATH_INVALID', {
 					cause: error,
 				});
 			}
 		}
 
+		if (saved) {
+			// A missing drive keeps its registered boundary. A dangling link could
+			// silently reconnect to a new workspace as soon as its target is created.
+			const entry = await lstat(cursor).catch((error: NodeJS.ErrnoException) => {
+				if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+			});
+			if (entry?.isSymbolicLink())
+				throw new ConfigError(
+					'A saved workspace has a broken directory link. Restore the link before continuing.',
+					'CONFIG_PATH_INVALID',
+				);
+		}
 		const parent = path.dirname(cursor);
 		if (parent === cursor) {
-			throw new ConfigError(`Cannot find an existing ancestor for "${input}".`, 'CONFIG_PATH_INVALID');
+			if (saved) return absolute;
+			throw new ConfigError(`Cannot find an existing ancestor for "${absolute}".`, 'CONFIG_PATH_INVALID');
 		}
 
 		missingParts.push(path.basename(cursor));
@@ -132,6 +239,9 @@ export function normalizeProjectRelativePath(project: string): string {
 	if (typeof project !== 'string' || project.includes('\0')) {
 		throw new ConfigError('Project paths must be non-empty strings.');
 	}
+	// Common normalized repository names need no splitting or case folding.
+	// All reserved components contain a dot and take the full validation path.
+	if (/^[\w-]+(?:\/[\w-]+)*$/u.test(project)) return project;
 	if (!isWellFormedUnicode(project)) {
 		throw new ConfigError('Project paths must contain well-formed Unicode.');
 	}
@@ -141,7 +251,7 @@ export function normalizeProjectRelativePath(project: string): string {
 		return '.';
 	}
 
-	if (slashPath.startsWith('/') || /^[a-zA-Z]:/u.test(slashPath) || slashPath.startsWith('//')) {
+	if (slashPath.startsWith('/') || /^[a-zA-Z]:/u.test(slashPath)) {
 		throw new ConfigError(`Project path "${project}" must be relative.`);
 	}
 	if (process.platform === 'win32' && slashPath.includes(':')) {
@@ -156,23 +266,27 @@ export function normalizeProjectRelativePath(project: string): string {
 	if (parts.some(part => part === '..')) {
 		throw new ConfigError(`Project path "${project}" cannot leave the configured root.`);
 	}
-	if (isReservedPayloadPath(parts.join('/'))) {
+	if (parts.some(isReservedSegment)) {
 		throw new ConfigError(`Project path "${project}" contains a reserved metadata segment.`);
 	}
 
 	return parts.join('/');
 }
 
-export function normalizeProfileName(value: string) {
+function normalizeName(value: string, kind: 'profile' | 'workspace') {
 	if (typeof value !== 'string' || !isWellFormedUnicode(value) || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}/\\:]/u.test(value)) {
-		throw new ConfigError('Use a profile name without slashes, colons or control characters.');
+		throw new ConfigError(`Use a ${kind} name without slashes, colons or control characters.`);
 	}
 	const name = value.normalize('NFC').trim();
-	if (!name || [...name].length > 48 || name === '.' || name === '..' || name.toLowerCase() === 'shared') {
+	if (!name || (name.length > 48 && [...name].length > 48) || name === '.' || name === '..')
+		throw new ConfigError(`Choose a ${kind} name of 1–48 characters.`);
+	if (kind === 'profile' && name.toLowerCase() === 'shared')
 		throw new ConfigError('Choose a profile name of 1–48 characters. “Shared” is reserved.');
-	}
 	return name;
 }
+
+export const normalizeProfileName = (value: string) => normalizeName(value, 'profile');
+export const normalizeWorkspaceName = (value: string) => normalizeName(value, 'workspace');
 
 function validateProfiles(value: unknown, projects: ReadonlySet<string>) {
 	if (!Array.isArray(value) || !value.length)
@@ -186,7 +300,7 @@ function validateProfiles(value: unknown, projects: ReadonlySet<string>) {
 			typeof profile.id !== 'string' ||
 			!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u.test(profile.id) ||
 			typeof profile.project !== 'string' ||
-			!projects.has(comparable(profile.project)) ||
+			!projects.has(payloadPathIdentity(profile.project)) ||
 			normalizeProjectRelativePath(profile.project) !== profile.project ||
 			typeof profile.name !== 'string' ||
 			normalizeProfileName(profile.name) !== profile.name ||
@@ -196,7 +310,7 @@ function validateProfiles(value: unknown, projects: ReadonlySet<string>) {
 		) {
 			throw new ConfigError('Invalid profile entry or project association.');
 		}
-		const project = comparable(profile.project);
+		const project = payloadPathIdentity(profile.project);
 		const key = project + '\0' + profile.name.toLowerCase();
 		if (ids.has(profile.id) || names.has(key) || (profile.active && active.has(project))) {
 			throw new ConfigError(
@@ -213,6 +327,8 @@ export function validateConfig(value: unknown): asserts value is RepoLibConfig {
 	if (!isRecord(value)) {
 		throw new ConfigError('Configuration must be a JSON object.');
 	}
+	if ('workspaces' in value || 'format' in value)
+		throw new ConfigError('A workspace registry cannot be used as a single workspace.');
 
 	if (value.schemaVersion !== CONFIG_SCHEMA_VERSION && value.schemaVersion !== 2) {
 		throw new ConfigError(`Unsupported configuration schema version "${String(value.schemaVersion)}".`);
@@ -220,7 +336,7 @@ export function validateConfig(value: unknown): asserts value is RepoLibConfig {
 
 	for (const key of ['libraryRoot', 'worktreeRoot'] as const) {
 		const root = value[key];
-		if (typeof root !== 'string' || root.trim() === '' || !path.isAbsolute(root)) {
+		if (typeof root !== 'string' || root.trim() === '' || root.includes('\0') || !path.isAbsolute(root)) {
 			throw new ConfigError(`Configuration field "${key}" must be an absolute path.`);
 		}
 		if (!isWellFormedUnicode(root)) {
@@ -250,7 +366,7 @@ export function validateConfig(value: unknown): asserts value is RepoLibConfig {
 		if (project !== normalized) {
 			throw new ConfigError(`Project path "${String(project)}" must be normalized.`);
 		}
-		const identity = comparable(normalized);
+		const identity = payloadPathIdentity(normalized);
 		if (seen.has(identity)) {
 			throw new ConfigError(`Duplicate project path "${normalized}".`);
 		}
@@ -260,18 +376,48 @@ export function validateConfig(value: unknown): asserts value is RepoLibConfig {
 	else if (value.profiles !== undefined) throw new ConfigError('A profile registry requires configuration version 2.');
 }
 
+export function validateWorkspaceRegistry(value: unknown): asserts value is WorkspaceRegistry {
+	if (
+		!isRecord(value) ||
+		value.format !== 'repo-lib-workspaces-1' ||
+		!Array.isArray(value.workspaces) ||
+		Object.keys(value).some(key => !['format', 'active', 'workspaces'].includes(key))
+	)
+		throw new ConfigError('Invalid or unsupported workspace registry.');
+	const names = new Set<string>();
+	const roots: string[] = [];
+	let selected = false;
+	for (const entry of value.workspaces) {
+		if (
+			!isRecord(entry) ||
+			typeof entry.name !== 'string' ||
+			normalizeWorkspaceName(entry.name) !== entry.name ||
+			typeof entry.archived !== 'boolean' ||
+			Object.keys(entry).some(key => !['name', 'config', 'archived'].includes(key))
+		)
+			throw new ConfigError('Invalid workspace entry.');
+		const key = entry.name.toLowerCase();
+		if (names.has(key)) throw new ConfigError('Choose a unique workspace name.');
+		names.add(key);
+		if (entry.name === value.active && !entry.archived) selected = true;
+		validateConfig(entry.config);
+		for (const directory of [entry.config.libraryRoot, entry.config.worktreeRoot]) {
+			const root = payloadPathIdentity(path.resolve(directory));
+			roots.push(root.endsWith(path.sep) ? root : root + path.sep);
+		}
+	}
+	if (!selected) throw new ConfigError('The active workspace is missing or archived.');
+	// In code-unit order a root immediately precedes its first descendant.
+	// Include the separator so a sibling such as "work-old" cannot intervene.
+	roots.sort();
+	if (roots.some((root, i) => i > 0 && root.startsWith(roots[i - 1]!))) throw workspaceOverlap();
+}
+
 export async function createConfig(options: CreateConfigOptions): Promise<RepoLibConfig> {
 	const [libraryRoot, worktreeRoot] = await Promise.all([
 		canonicalizePath(options.libraryRoot, options.cwd),
 		canonicalizePath(options.worktreeRoot, options.cwd),
 	]);
-
-	if (rootsOverlap(libraryRoot, worktreeRoot)) {
-		throw new ConfigError(
-			'The library and worktree directories cannot be the same or contain one another.',
-			'ROOTS_OVERLAP',
-		);
-	}
 
 	const projects = sortPayloadPaths([...new Set((options.projects ?? []).map(normalizeProjectRelativePath))]);
 
@@ -343,7 +489,7 @@ export async function lockWorkspace(options: ConfigPathOptions = {}) {
 
 export async function configExists(options: ConfigPathOptions = {}): Promise<boolean> {
 	try {
-		await access(getConfigPath(options), fsConstants.F_OK);
+		await lstat(getConfigPath(options));
 		return true;
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
@@ -354,29 +500,53 @@ export async function configExists(options: ConfigPathOptions = {}): Promise<boo
 }
 
 /** Configuration must never become payload or overwrite managed source files. */
-export async function assertConfigOutsideRoots(config: RepoLibConfig, options: ConfigPathOptions = {}): Promise<void> {
+export async function assertConfigOutsideRoots(
+	file: ConfigFile,
+	options: ConfigPathOptions = {},
+	previous?: ConfigFile | null,
+) {
+	// Import can change the active roots. Both sets protect private files.
+	const roots = workspaceRoots(file);
+	await assertConfigLocations(previous ? new Set(roots.concat(workspaceRoots(previous))) : roots, options);
+}
+
+async function assertConfigLocations(folders: Iterable<string>, options: ConfigPathOptions) {
 	const configPath = getConfigPath(options);
 	const canonical = await canonicalizePath(configPath);
-	// Reads follow the final symlink, while a staging rename replaces the entry
-	// in its parent. Those locations can be on opposite sides of a managed root.
+	// Check the parent as well. It may be an alias into a managed root.
 	const locations = [configPath];
 	if (canonical !== configPath) {
 		locations.push(canonical, path.join(await canonicalizePath(path.dirname(configPath)), path.basename(configPath)));
 	}
-	for (const root of [config.libraryRoot, config.worktreeRoot]) {
-		if (locations.some(location => isPathInside(root, location))) {
+	const targets = locations.map(location => ({
+		config: payloadPathIdentity(path.resolve(location)),
+		lock: payloadPathIdentity(path.resolve(location + '.sync-lock')),
+	}));
+	for (const folder of folders) {
+		const root = payloadPathIdentity(path.resolve(folder));
+		if (
+			targets.some(
+				({config, lock}) => containsPath(root, config) || containsPath(root, lock) || containsPath(lock, root),
+			)
+		) {
 			throw new ConfigError(
-				'Configuration must be stored outside the library and worktree roots. Move the config file and update REPO_LIB_CONFIG.',
+				'Keep the configuration and its .sync-lock directory outside the library and worktree roots. Move the config file and update REPO_LIB_CONFIG.',
 				'CONFIG_PATH_INVALID',
 			);
 		}
 	}
 }
 
-/** Reject devices and FIFOs before reads can block or replacement can remove them. */
+/** A link has a different writer lock, and atomic replacement would detach it from the original config. */
 async function assertConfigFile(configPath: string, allowMissing = false): Promise<void> {
 	try {
-		if (!(await stat(configPath)).isFile()) {
+		const entry = await lstat(configPath);
+		if (entry.isSymbolicLink())
+			throw new ConfigError(
+				'Use a regular configuration file outside the library and worktree roots. Point REPO_LIB_CONFIG to the file itself instead of a symbolic link.',
+				'CONFIG_PATH_INVALID',
+			);
+		if (!entry.isFile()) {
 			throw new ConfigError(`Configuration at "${configPath}" must be a regular file.`);
 		}
 	} catch (error) {
@@ -385,12 +555,14 @@ async function assertConfigFile(configPath: string, allowMissing = false): Promi
 	}
 }
 
-export async function loadConfig(options: ConfigPathOptions = {}): Promise<RepoLibConfig> {
+class InvalidConfigEncoding extends ConfigError {}
+
+async function readConfig(options: ConfigPathOptions): Promise<unknown> {
 	const configPath = getConfigPath(options);
-	let raw: string;
+	let bytes: Buffer;
 	try {
 		await assertConfigFile(configPath);
-		raw = decodePathBytes(await readFile(configPath));
+		bytes = await readFile(configPath);
 	} catch (error) {
 		if (error instanceof ConfigError) throw error;
 		if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
@@ -407,37 +579,62 @@ export async function loadConfig(options: ConfigPathOptions = {}): Promise<RepoL
 		);
 	}
 
-	let parsed: unknown;
+	let raw: string;
 	try {
-		parsed = JSON.parse(raw) as unknown;
+		raw = decodePathBytes(bytes);
+	} catch (error) {
+		throw new InvalidConfigEncoding(`Configuration at "${configPath}" must be valid UTF-8 JSON.`, 'CONFIG_INVALID', {
+			cause: error,
+		});
+	}
+	try {
+		return JSON.parse(raw);
 	} catch (error) {
 		throw new ConfigError(`Configuration at "${configPath}" is not valid JSON.`, 'CONFIG_INVALID', {cause: error});
 	}
+}
 
-	validateConfig(parsed);
+/** Listing and switching must still work with a disconnected drive. Check the
+ * selected roots on use, without walking the other workspaces. */
+export async function loadConfigFile(options: ConfigPathOptions = {}): Promise<ConfigFile> {
+	const parsed = await readConfig(options);
+	if (isRecord(parsed) && ('workspaces' in parsed || 'format' in parsed)) validateWorkspaceRegistry(parsed);
+	else validateConfig(parsed);
+	await assertConfigOutsideRoots(parsed, options);
+	return parsed;
+}
+
+export async function assertCanonicalConfig(config: RepoLibConfig): Promise<void> {
 	// Projects are already validated and their stored order is preserved below.
 	// Only roots need canonicalization; rebuilding the registry would sort and
 	// validate every project again, then discard all of that work.
 	const canonical = await createConfig({
-		libraryRoot: parsed.libraryRoot,
-		worktreeRoot: parsed.worktreeRoot,
+		libraryRoot: config.libraryRoot,
+		worktreeRoot: config.worktreeRoot,
 	});
-	await assertConfigOutsideRoots(canonical, options);
 
-	if (canonical.libraryRoot !== parsed.libraryRoot || canonical.worktreeRoot !== parsed.worktreeRoot) {
-		throw new ConfigError(`Configuration at "${configPath}" contains non-canonical root paths.`);
+	if (canonical.libraryRoot !== config.libraryRoot || canonical.worktreeRoot !== config.worktreeRoot) {
+		throw new ConfigError('The workspace configuration contains non-canonical root paths.');
 	}
-
-	return parsed;
 }
 
-export async function saveConfig(
-	config: RepoLibConfig | CreateConfigOptions,
-	options: ConfigPathOptions = {},
-	previousConfig?: RepoLibConfig | null,
-): Promise<RepoLibConfig> {
-	const normalized = await createConfig(config);
-	await assertConfigOutsideRoots(normalized, options);
+export async function loadConfig(options: ConfigPathOptions = {}): Promise<RepoLibConfig> {
+	const file = await loadConfigFile(options);
+	const config = activeConfig(file);
+	await drainAll([assertCanonicalConfig(config), assertWorkspaceIsolation(file, options)]);
+	return config;
+}
+
+async function writeConfigFile(
+	file: ConfigFile,
+	options: ConfigPathOptions,
+	previousConfig?: ConfigFile | null,
+): Promise<void> {
+	if ('workspaces' in file) {
+		validateWorkspaceRegistry(file);
+		await assertWorkspaceIsolation(file, options);
+	}
+	await assertConfigOutsideRoots(file, options, previousConfig);
 	const configPath = getConfigPath(options);
 	const directory = path.dirname(configPath);
 	// Registration is a read-modify-write operation; never replace newer settings
@@ -453,7 +650,9 @@ export async function saveConfig(
 			return;
 		}
 		try {
-			if (isDeepStrictEqual(await loadConfig(options), previousConfig)) return;
+			// The expected value was validated on load. Compare the entire file,
+			// including inactive workspaces, without normalizing every name again.
+			if (isDeepStrictEqual(await readConfig(options), previousConfig)) return;
 		} catch (error) {
 			throw new ConfigError(
 				'Configuration changed or became unreadable during registration. Its current contents were preserved; retry after other writers have stopped.',
@@ -468,14 +667,19 @@ export async function saveConfig(
 
 	try {
 		await assertUnchanged();
-		await assertConfigFile(configPath, true);
+		if (previousConfig === undefined) await assertConfigFile(configPath, true);
 		await mkdir(directory, {recursive: true, mode: 0o700});
 		await replaceFileAtomic(configPath, async temporaryPath => {
-			await writeFile(temporaryPath, `${JSON.stringify(normalized, null, 2)}\n`, {
+			await writeFile(temporaryPath, `${JSON.stringify(file, null, 2)}\n`, {
 				encoding: 'utf8',
 				mode: 0o600,
 				flag: 'wx',
 			});
+			await drainAll([
+				assertCanonicalConfig(activeConfig(file)),
+				assertWorkspaceIsolation(file, options),
+				assertConfigOutsideRoots(file, options, previousConfig),
+			]);
 			await assertUnchanged();
 		});
 		try {
@@ -491,29 +695,75 @@ export async function saveConfig(
 			{cause: error},
 		);
 	}
+}
 
+/** Callers hold the shared lock only for the publication phase. */
+export async function saveWorkspaceRegistry(
+	registry: WorkspaceRegistry,
+	options: ConfigPathOptions,
+	previous: ConfigFile,
+) {
+	await writeConfigFile(registry, options, previous);
+}
+
+export async function saveConfig(
+	config: RepoLibConfig | CreateConfigOptions,
+	options: ConfigPathOptions = {},
+	previousConfig?: ConfigFile | null,
+): Promise<RepoLibConfig> {
+	const normalized = await createConfig(config);
+	let previous: ConfigFile | null | undefined = previousConfig;
+	if (previousConfig === undefined) {
+		// Direct writes may replace a legacy file, but must never flatten a
+		// workspace list. Interactive workflows always supply a precondition.
+		await assertConfigOutsideRoots(normalized, options);
+		try {
+			previous = await loadConfigFile(options);
+		} catch (error) {
+			if (error instanceof ConfigError && error.code === 'CONFIG_NOT_FOUND') previous = null;
+			else if (!(error instanceof InvalidConfigEncoding)) throw error;
+		}
+	} else if (previousConfig && !('workspaces' in previousConfig)) {
+		try {
+			previous = await loadConfigFile(options);
+			if (!isDeepStrictEqual(activeConfig(previous), previousConfig)) throw new ConfigError('Workspace changed.');
+			await assertCanonicalConfig(previousConfig);
+		} catch (error) {
+			throw new ConfigError(
+				'Configuration changed during registration. Reload the workspace and try again.',
+				'CONFIG_INVALID',
+				{cause: error},
+			);
+		}
+	}
+	if (previous && 'workspaces' in previous) {
+		const {active} = previous;
+		const selected = activeConfig(previous);
+		if (
+			previousConfig === undefined &&
+			(selected.libraryRoot !== normalized.libraryRoot || selected.worktreeRoot !== normalized.worktreeRoot)
+		)
+			throw new ConfigError('The active workspace changed. Reload before saving.');
+		const workspaces = previous.workspaces.map(entry =>
+			entry.name === active ? {...entry, config: normalized} : entry,
+		);
+		await writeConfigFile({...previous, workspaces}, options, previous);
+	} else await writeConfigFile(normalized, options, previous);
 	return normalized;
 }
 
 /** Read-only validation useful to callers that need clear missing-root errors. */
 export async function assertConfiguredRootsExist(config: RepoLibConfig): Promise<void> {
-	for (const [label, root] of [
-		['library', config.libraryRoot],
-		['worktree', config.worktreeRoot],
-	] as const) {
-		await assertOutsideGitAdministration(root, label === 'library');
-		try {
-			const rootStat = await stat(root);
-			if (!rootStat.isDirectory()) {
-				throw new ConfigError(`The configured ${label} root is not a directory: "${root}".`);
-			}
-		} catch (error) {
-			if (error instanceof ConfigError) {
-				throw error;
-			}
-			throw new ConfigError(`The configured ${label} root is unavailable: "${root}".`, 'CONFIG_PATH_INVALID', {
-				cause: error,
-			});
-		}
-	}
+	const checks = concurrentChecks();
+	const check = async (label: 'library' | 'worktree', root: string) => {
+		const {type} = await checkedPath(root, root, {
+			allowRoot: true,
+			location: label === 'library' ? 'library' : 'outside-metadata',
+			checks,
+		});
+		if (type === 'missing')
+			throw new ConfigError(`The configured ${label} root is unavailable: "${root}".`, 'CONFIG_PATH_INVALID');
+		if (type !== 'directory') throw new ConfigError(`The configured ${label} root is not a directory: "${root}".`);
+	};
+	await drainAll([check('library', config.libraryRoot), check('worktree', config.worktreeRoot)]);
 }

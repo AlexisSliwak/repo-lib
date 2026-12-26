@@ -334,7 +334,7 @@ describe('filesystem safety and payload operations', () => {
 		},
 	);
 
-	it.runIf(process.platform === 'win32')('reserves metadata names regardless of casing', () => {
+	it('reserves metadata names regardless of casing', () => {
 		expect(isReservedPayloadPath('.GIT/config')).toBe(true);
 		expect(isReservedPayloadPath('nested/REMOTE-REPO.TXT')).toBe(true);
 	});

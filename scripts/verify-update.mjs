@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {Readable} from 'node:stream';
 import {cacheRelease, installation, installRelease} from '../desktop-out/app/desktop/installer.js';
-import {platformAsset, releaseChannel} from '../desktop-out/app/desktop/releases.js';
+import {platformAsset, releaseChannel, workspaceFormat} from '../desktop-out/app/desktop/releases.js';
 import {releaseFiles} from './release-assets.mjs';
 import {output} from './stage-desktop.mjs';
 import {verifyDesktop} from './verify-desktop.mjs';
@@ -29,6 +29,7 @@ try {
 	const metadata = {
 		version,
 		channel: releaseChannel(version),
+		workspaceFormat,
 		archive: {name, url: 'archive', size: (await stat(archive)).size, digest},
 		sums: {
 			url: 'sums',
@@ -59,6 +60,7 @@ try {
 	);
 	await cached.discard();
 	const reopened = installation(JSON.parse(JSON.stringify(installed)));
+	for (const copy of [direct, installed, reopened]) assert.equal(copy.workspaceFormat, workspaceFormat);
 	const binary = await installed.executable();
 	assert.notEqual(original, binary);
 	assert.equal(await reopened.executable(), binary);

@@ -26,9 +26,9 @@ it.each(['replaced', 'redirected'].flatMap(change => [false, true].map(existing 
 		await initRepository(path.join(sandbox.worktree, 'project'), {commit: false});
 		if (existing) await mkdir(sandbox.library);
 		await mkdir(path.dirname(sandbox.configPath));
-		await writeFile(sandbox.configPath, 'previous configuration');
 		const ui = new FakeUi({select: ['existing'], text: [sandbox.library, sandbox.worktree]});
 		ui.confirm = async () => {
+			await writeFile(sandbox.configPath, 'previous configuration');
 			const original = path.join(sandbox.root, 'original');
 			await rename(sandbox.worktree, original);
 			if (change === 'replaced') await mkdir(sandbox.worktree);
@@ -49,9 +49,9 @@ it('preserves the published library and previous configuration if the worktree c
 	await using sandbox = await createSandbox();
 	await initRepository(path.join(sandbox.worktree, 'project'), {commit: false});
 	await mkdir(path.dirname(sandbox.configPath));
-	await writeFile(sandbox.configPath, 'previous configuration');
 	publication.afterRename = async to => {
 		if (to === sandbox.library) {
+			await writeFile(sandbox.configPath, 'previous configuration');
 			await rename(sandbox.worktree, path.join(sandbox.root, 'original'));
 			await mkdir(sandbox.worktree);
 		}

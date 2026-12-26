@@ -2,7 +2,8 @@ import {mkdir, rename, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {afterEach, expect, it, vi} from 'vitest';
 import {collectSelectedFiles, walkRegularFiles} from '../src/core/filesystem.js';
-import {createSandbox, linkDirectory} from './helpers.js';
+import {discoverGitRepositories} from '../src/core/git.js';
+import {createSandbox, linkDirectory, initRepository} from './helpers.js';
 
 const inspection = vi.hoisted(() => ({
 	stats: [] as string[],
@@ -37,6 +38,23 @@ it('lists ordinary files from their directory entries without a metadata request
 	expect(inspection.stats.filter(target => leaves.has(target))).toHaveLength(0);
 });
 
+it('shares live mirror checks across sibling folders and stops at a newly nested checkout', async () => {
+	await using box = await createSandbox();
+	const files = Array.from({length: 48}, (_, n) => 'packages/item-' + n + '/.env');
+	for (const file of files) {
+		for (const root of [box.library, box.worktree]) await mkdir(path.dirname(path.join(root, file)), {recursive: true});
+		await writeFile(path.join(box.library, file), 'local');
+	}
+	const inspect = () => walkRegularFiles(box.library, {mirrorRoot: box.worktree});
+	expect((await inspect()).files).toEqual(files.sort());
+	const boundary = path.join(box.worktree, 'packages', '.git');
+	const probes = inspection.stats.filter(file => file === boundary).length;
+	expect(probes).toBeGreaterThan(0);
+	expect(probes).toBeLessThan(files.length / 2);
+	await mkdir(boundary);
+	expect(await inspect()).toEqual({files: [], skipped: [{relativePath: 'packages', reason: 'nested-project'}]});
+});
+
 it('delivers cancellation while classifying a wide directory of ordinary files', async () => {
 	await using sandbox = await createSandbox();
 	const controller = new AbortController();
@@ -65,6 +83,44 @@ it('rechecks a directory that changed since enumeration before descending', asyn
 		files: [],
 		skipped: [{relativePath: 'child', reason: 'link'}],
 	});
+});
+
+it('skips a worktree folder replaced by a link during repository discovery', async () => {
+	await using box = await createSandbox();
+	const folder = path.join(box.worktree, 'child');
+	const sibling = path.join(box.worktree, 'sibling');
+	await mkdir(folder);
+	await initRepository(sibling, {commit: false});
+	await initRepository(box.library, {commit: false});
+	inspection.afterRead = async parent => {
+		if (parent !== box.worktree) return;
+		await rename(folder, path.join(box.root, 'old'));
+		await linkDirectory(box.library, folder);
+	};
+	expect(await discoverGitRepositories(box.worktree)).toEqual([sibling]);
+	expect(inspection.stats.some(target => target.startsWith(folder + path.sep))).toBe(false);
+});
+
+it.each(['payload', 'discovery'])('refuses a redirected parent before reading its children during %s', async mode => {
+	await using box = await createSandbox();
+	const parent = path.join(box.worktree, 'team');
+	const child = path.join(parent, 'app');
+	await mkdir(child, {recursive: true});
+	await mkdir(box.library);
+	const outside = path.join(box.library, 'app');
+	if (mode === 'discovery') await initRepository(outside, {commit: false});
+	else {
+		await mkdir(outside);
+		await writeFile(path.join(outside, 'private-name'), 'synthetic');
+	}
+	inspection.afterRead = async dir => {
+		if (dir !== parent) return;
+		await rename(parent, path.join(box.root, 'previous'));
+		await linkDirectory(box.library, parent);
+	};
+	const scan = mode === 'discovery' ? discoverGitRepositories(box.worktree) : walkRegularFiles(box.worktree);
+	await expect(scan).rejects.toThrow(/links|junctions/u);
+	expect(inspection.stats).not.toContain(child);
 });
 
 it('validates the ancestors of a missing walk root before inspecting the root', async () => {

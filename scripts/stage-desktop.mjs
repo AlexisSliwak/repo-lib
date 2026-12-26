@@ -33,6 +33,7 @@ export async function stageDesktop(target) {
 			'profiles',
 			'profile-files',
 			'remote-url',
+			'requests',
 			'whats-new',
 			'workflows',
 		].map(name => `src/core/${name}.js`),
@@ -51,6 +52,8 @@ export async function stageDesktop(target) {
 		'desktop/settings.js',
 		'desktop/diff.js',
 		'desktop/elements.js',
+		'desktop/activity.js',
+		'desktop/profile-controls.js',
 		'desktop/catalog.js',
 		'desktop/switcher.js',
 		'desktop/review.js',
@@ -75,6 +78,7 @@ export async function stageDesktop(target) {
 		JSON.stringify(
 			{
 				name: 'repo-lib-desktop',
+				workspaceFormat: 'repo-lib-workspaces-1',
 				productName: 'Repo Lib',
 				version,
 				license,

@@ -15,7 +15,8 @@ import {
 	type ReadReviewFile,
 	type SyncReview,
 } from '../src/core/workflows.js';
-import {isProfileRequest, profileRoot, type ProfileRequest} from '../src/core/profiles.js';
+import {profileRoot} from '../src/core/profiles.js';
+import {isProfileRequest, type ProfileRequest} from '../src/core/requests.js';
 import {parseCliArguments} from '../src/core/cli-args.js';
 import {createSandbox, FakeUi, git, linkDirectory, readText, type Sandbox} from './helpers.js';
 import {createProjectPair, registerProjects} from './workflow-fixture.js';
@@ -322,6 +323,32 @@ it('keeps a new workspace selection from redirecting an operation that showed an
 		profileWorkflow(desktop(), {action: 'create', name: 'Wrong'}, {...f.options, selectedProject}),
 	).rejects.toThrow(/profile changed/);
 	expect((await f.inspect()).files).toEqual([]);
+});
+
+it('refuses a desktop profile switch if a name was reused for a different saved profile', async () => {
+	await using box = await createSandbox();
+	const f = await fixture(box);
+	await f.create('Preview');
+	await f.switchTo('Shared');
+	const seen = await loadConfig(f.options);
+	await f.profile({action: 'rename', target: 'Preview', name: 'Previous preview'});
+	await f.create('Preview');
+	await f.switchTo('Shared');
+	const current = await loadConfig(f.options);
+	expect(current.profiles?.find(entry => entry.name === 'Preview')?.id).not.toBe(seen.profiles?.[0]?.id);
+	const selectedProject = {
+		root: f.project,
+		libraryRoot: box.library,
+		worktreeRoot: box.worktree,
+		activeProfile: '',
+		profiles: seen.profiles!,
+	};
+	const ui = desktop();
+	await expect(
+		profileWorkflow(ui, {action: 'switch', target: 'Preview'}, {...f.options, selectedProject}),
+	).rejects.toThrow(/profiles changed/iu);
+	expect(ui.messagesOf('prompt:confirm')).toEqual([]);
+	expect(await loadConfig(f.options)).toEqual(current);
 });
 
 it('treats profile storage as reserved in a root checkout, inside selections, in cleanup, and in bulk discovery', async () => {

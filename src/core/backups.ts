@@ -3,30 +3,45 @@ import {createReadStream} from 'node:fs';
 import {lstat, mkdir, readFile, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
+import {AtomicCleanupError} from './atomic-file.js';
+import {drainAll, mapConcurrent} from './concurrency.js';
 import {
+	activeConfig,
+	assertCanonicalConfig,
 	assertConfigOutsideRoots,
 	assertConfiguredRootsExist,
+	assertWorkspaceIsolation,
+	ConfigError,
 	getConfigPath,
-	loadConfig,
+	loadConfigFile,
+	protectedWorkspaceRoots,
 	saveConfig,
+	saveWorkspaceRegistry,
 	validateConfig,
+	validateWorkspaceRegistry,
+	withWorkspace,
+	workspaceRoots,
+	type ConfigFile,
 	type ConfigPathOptions,
 	type RepoLibConfig,
 } from './config.js';
-import {RecoveryRequiredError, RepoLibError, errorMessage} from './errors.js';
+import {RecoveryRequiredError, RepoLibError} from './errors.js';
 import {
 	assertOutsideGitAdministration,
 	assertSafePath,
+	concurrentChecks,
 	copyFileAtomic,
-	crossesNestedGitWorktree,
 	fileState,
 	getPathType,
 	hasGitProjectBoundary,
+	maxReviewBytes,
+	payloadInspector,
+	readCapturedBytes,
 	sameFileState,
 	walkRegularFiles,
 	type FileState,
 } from './filesystem.js';
-import {createTrackedPathMatcher, findGitRoot, getTrackedFileSet} from './git.js';
+import {checkoutTrackedPathMatcher, findGitRoot, GitRepositoryNotFoundError} from './git.js';
 import {readRemoteMarker, writeRemoteMarker} from './markers.js';
 import {
 	decodePathBytes,
@@ -37,29 +52,39 @@ import {
 	rootsOverlap,
 	toPortablePath,
 } from './path-policy.js';
-import {assertLayer, layerExclusions, libraryLayers} from './profiles.js';
-import {getProjectBoundaries, projectPaths, resolveCurrentProject} from './projects.js';
+import {assertLayer, layerExclusions, libraryLayers, SHARED} from './profiles.js';
+import {getProjectBoundaries, projectPaths, resolveCurrentProject, ProjectError} from './projects.js';
 import {connectionAddress} from './remote-url.js';
 
 const manifest = 'repo-lib-backup.json';
 const maxManifest = 16 * 1024 * 1024;
 
+// Never let a project or a local restore path add lines or change text direction in a review.
+export const transferText = (value: string) =>
+	value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, char => '\\u{' + char.codePointAt(0)!.toString(16) + '}');
+
 interface Entry {
 	name: string;
 	state: FileState;
 }
+const scopeTotals = () => ({profiles: 0, files: 0, bytes: 0n});
+type ScanProgress = (project: number, projects: number, files: number, bytes: bigint) => void;
 interface Snapshot {
 	config: RepoLibConfig;
 	entries: Entry[];
 	sources: [string, string][];
 	directories: string[];
+	bytes: bigint;
+	projects: {name: string; files: number; bytes: bigint; selected?: string}[];
+	scopes: Record<'shared' | 'active' | 'inactive' | 'archived', ReturnType<typeof scopeTotals>>;
 	checksum: string;
 }
 export interface Transfer {
 	source: Snapshot;
-	previous: RepoLibConfig | null;
+	previous: ConfigFile | null;
 	destination: string;
 	importing: boolean;
+	addAs?: string;
 	parent: {dev: bigint; ino: bigint};
 }
 const changed = () => new RepoLibError('The workspace, project index or backup changed. Start a fresh review.');
@@ -87,8 +112,10 @@ async function backupConfig(root: string, worktreeRoot: string) {
 	const file = path.join(root, manifest);
 	await assertSafePath(root, file);
 	const state = await fileState(file, 'source');
-	if (!state || state.size > BigInt(maxManifest))
-		throw new RepoLibError('Choose a complete Repo Lib backup folder containing its manifest.');
+	if (!state)
+		throw new RepoLibError(`Choose the dated backup folder containing both ${manifest} and the library folder.`);
+	if (state.size > BigInt(maxManifest))
+		throw new RepoLibError('The backup manifest is too large for this format. Choose another copy.');
 	let data: unknown;
 	try {
 		data = JSON.parse(decodePathBytes(await readFile(file)));
@@ -111,40 +138,82 @@ async function backupConfig(root: string, worktreeRoot: string) {
 	// Never use roots supplied by a backup. Resolve all payload paths from an
 	// independent filesystem walk, never from a list of filenames in the manifest.
 	const config = {...data.registry, worktreeRoot, libraryRoot: path.join(root, 'library')};
-	validateConfig(config);
+	try {
+		validateConfig(config);
+	} catch {
+		// A malformed registry can place arbitrary private text in validation errors.
+		throw new RepoLibError('The backup project or profile list is invalid or unsupported. Choose another copy.');
+	}
 	if (!isDeepStrictEqual(data.registry, registry(config)))
 		throw new RepoLibError('Unexpected settings in the backup manifest.');
 	return {config, checksum: data.checksum};
 }
 
-async function snapshot(config: RepoLibConfig, signal?: AbortSignal): Promise<Snapshot> {
+async function matchingCheckout(config: RepoLibConfig, project: string, signal?: AbortSignal) {
+	const {worktreePath} = projectPaths(config, project);
+	const advice = `Check out the matching Git project at “${transferText(worktreePath)}” and retry the transfer.`;
+	try {
+		await assertSafePath(config.worktreeRoot, worktreePath, {allowRoot: true, allowMissing: false});
+		const context = await resolveCurrentProject(config, worktreePath, findGitRoot, signal);
+		if (context.relativePath === project) return context;
+	} catch (error) {
+		signal?.throwIfAborted();
+		if (error instanceof RepoLibError)
+			throw new RepoLibError(`${transferText(error.message)} ${advice}`, 1, {cause: error});
+		if (!(error instanceof GitRepositoryNotFoundError || error instanceof ProjectError)) throw error;
+	}
+	throw new RepoLibError(advice);
+}
+
+async function snapshot(config: RepoLibConfig, signal?: AbortSignal, scan?: ScanProgress): Promise<Snapshot> {
+	signal?.throwIfAborted();
 	await assertConfiguredRootsExist(config);
-	const {libraryRoot, worktreeRoot} = config;
-	await privateDirectory(libraryRoot);
+	const {libraryRoot} = config;
 	const entries: Entry[] = [],
 		sources: [string, string][] = [],
 		directories: string[] = [];
 	const hash = createHash('sha256').update(JSON.stringify(registry(config)));
 	const recordedProjects = new Set(config.projects);
+	const projects: Snapshot['projects'] = [];
+	const scopes = {shared: scopeTotals(), active: scopeTotals(), inactive: scopeTotals(), archived: scopeTotals()};
+	let totalBytes = 0n;
+	if (!config.projects.length) scan?.(0, 0, 0, 0n);
 	for (const project of config.projects) {
+		const startFiles = entries.length;
+		const startBytes = totalBytes;
+		const progress = (partial = 0n) =>
+			scan?.(projects.length + 1, config.projects.length, entries.length, totalBytes + partial);
+		progress();
 		signal?.throwIfAborted();
-		const projectPath = projectPaths(config, project);
-		await assertSafePath(worktreeRoot, projectPath.worktreePath, {allowRoot: true, allowMissing: false});
-		const context = await resolveCurrentProject(config, projectPath.worktreePath, findGitRoot, signal);
-		if (context.relativePath !== project)
-			throw new RepoLibError(`Open the matching Git checkout for “${project}” before transferring the workspace.`);
-		context.nestedProjects = await getProjectBoundaries(config, project, signal, context.nestedProjects);
-		const tracked = createTrackedPathMatcher(await getTrackedFileSet(context, signal));
-		for (const layer of libraryLayers(config, context)) {
+		const context = await matchingCheckout(config, project, signal);
+		const index = new Set<string>();
+		context.nestedProjects = await getProjectBoundaries(config, project, signal, context.nestedProjects, index);
+		const tracked = await checkoutTrackedPathMatcher(context.worktreePath, index);
+		const layers = libraryLayers(config, context);
+		for (const layer of layers) {
+			signal?.throwIfAborted();
+			const initialBytes = totalBytes;
+			const {profile} = layer;
+			const status = !profile ? 'shared' : profile.active ? 'active' : profile.archived ? 'archived' : 'inactive';
+			const scope = profile ? `${status} profile “${profile.name}”` : SHARED;
 			await assertLayer(config, layer);
 			if ((await getPathType(layer.root)) !== 'directory')
 				throw new RepoLibError(
-					`Storage for project “${project}” is unavailable. Check the library or choose a complete backup.`,
+					`Storage for project “${transferText(project)}” is unavailable. Check the library or choose a complete backup.`,
 				);
 			directories.push(path.relative(libraryRoot, layer.root));
-			if (!layer.profile) {
-				const url = await readRemoteMarker(layer.root);
-				if (url !== undefined) sources.push([project, connectionAddress(url)]);
+			if (!profile) {
+				try {
+					const url = await readRemoteMarker(layer.root);
+					if (url !== undefined) sources.push([project, connectionAddress(url)]);
+				} catch (error) {
+					if (!(error instanceof RepoLibError)) throw error;
+					throw new RepoLibError(
+						`Check the restore address for “${transferText(project)}”. ${transferText(error.message)}`,
+						1,
+						{cause: error},
+					);
+				}
 			}
 			const excludedRoots = layerExclusions(context, layer.root);
 			const list = await walkRegularFiles(layer.root, {excludedRoots, mirrorRoot: context.worktreePath}, signal);
@@ -164,67 +233,129 @@ async function snapshot(config: RepoLibConfig, signal?: AbortSignal): Promise<Sn
 				)
 					continue;
 				throw new RepoLibError(
-					`Cannot safely transfer “${skip.relativePath}” (${skip.reason}). Inspect the library before trying again.`,
+					`Cannot safely transfer “${transferText(skip.relativePath)}” in “${transferText(project)}” (${scope}, ${skip.reason}). Inspect the library before trying again.`,
 				);
 			}
-			for (const file of list.files) {
-				signal?.throwIfAborted();
-				const local = fromPortablePath(file);
-				const target = path.join(context.worktreePath, local);
+			const inspect = payloadInspector();
+			const read = async (file: string) => {
 				if (tracked(file))
 					throw new RepoLibError(
-						`Git already tracks “${file}” in “${project}”. Review tracked copies or use a matching checkout first.`,
+						`Git already tracks “${transferText(file)}” in “${transferText(project)}” (${scope}). Review tracked copies or use a matching checkout first.`,
 					);
-				if (await crossesNestedGitWorktree(context.worktreePath, target))
-					throw new RepoLibError(`“${file}” belongs to a nested project.`);
-				const source = path.join(layer.root, local);
-				await assertSafePath(libraryRoot, source, {allowMissing: false});
-				const state = await fileState(source, 'source');
-				if (!state) throw changed();
+				if ((await inspect(context.worktreePath, file)) === 'nested-project')
+					throw new RepoLibError(`“${transferText(file)}” belongs to a nested project.`);
+				const source = path.join(layer.root, fromPortablePath(file));
+				const state = await inspect(layer.root, file);
+				if (typeof state === 'string') throw changed();
 				const name = toPortablePath(path.relative(libraryRoot, source));
-				hash.update(JSON.stringify([name, state.size.toString()]));
-				for await (const chunk of createReadStream(source, {signal})) hash.update(chunk);
-				if (!sameFileState(state, await fileState(source, 'source'))) throw changed();
-				entries.push({name, state});
+				const bytes = state.size <= maxReviewBytes ? await readCapturedBytes(source, state, signal) : undefined;
+				return {name, source, state, bytes};
+			};
+			// Keep the original checksum order, buffering at most 16 small files.
+			const batch = 16;
+			for (let offset = 0; offset < list.files.length; offset += batch) {
+				const rows = await mapConcurrent(list.files.slice(offset, offset + batch), batch, read, signal);
+				for (const {name, source, state, bytes} of rows) {
+					hash.update(JSON.stringify([name, state.size.toString()]));
+					if (bytes) hash.update(bytes);
+					else {
+						await assertSafePath(libraryRoot, source, {allowMissing: false, rejectNested: true});
+						if (!sameFileState(state, await fileState(source, 'source'))) throw changed();
+						let readBytes = 0n;
+						for await (const chunk of createReadStream(source, {signal})) {
+							hash.update(chunk);
+							if (scan) {
+								readBytes += BigInt(chunk.length);
+								progress(readBytes);
+							}
+						}
+					}
+					if (!sameFileState(state, await fileState(source, 'source'))) throw changed();
+					entries.push({name, state});
+					totalBytes += state.size;
+				}
+				progress();
 			}
+			const totals = scopes[status];
+			if (profile) totals.profiles++;
+			totals.files += list.files.length;
+			totals.bytes += totalBytes - initialBytes;
 		}
+		projects.push({
+			name: project,
+			files: entries.length - startFiles,
+			bytes: totalBytes - startBytes,
+			...(layers.length > 1 && {selected: layers.find(layer => layer.profile?.active)?.profile?.name ?? SHARED}),
+		});
 	}
 	hash.update(JSON.stringify(sources));
-	return {config, entries, directories, sources, checksum: hash.digest('hex')};
+	return {config, entries, directories, sources, projects, scopes, bytes: totalBytes, checksum: hash.digest('hex')};
 }
 
-export async function prepareTransfer(
-	previous: RepoLibConfig | null,
+// An inactive library can be redirected without changing the registry. Resolve
+// current locations again at each review and before publishing the result.
+async function checkTransferLocations(
+	previous: ConfigFile | null,
 	destination: string,
 	backup?: {root: string; worktree: string},
-	signal?: AbortSignal,
-): Promise<Transfer> {
-	const parentPath = path.dirname(destination);
-	const parent = await privateDirectory(parentPath);
-	if ((await getPathType(destination)) !== 'missing')
-		throw new RepoLibError('Choose a new destination. Existing folders are never replaced.');
-	if (previous && [previous.worktreeRoot, previous.libraryRoot].some(root => rootsOverlap(root, destination)))
-		throw new RepoLibError('Choose a destination outside the current library and worktree.');
+	addAs?: string,
+	options?: ConfigPathOptions,
+) {
+	const current = previous && activeConfig(previous);
+	let roots: string[] = [];
+	if (previous && current) {
+		// On import the old active pair may be offline and is not the source
+		// of the snapshot. Protect its actual locations separately as well.
+		const [active, aliases] = await drainAll([
+			protectedWorkspaceRoots(current),
+			assertWorkspaceIsolation(previous, options),
+		]);
+		roots = 'workspaces' in previous ? [...new Set(workspaceRoots(previous).concat(active, aliases))] : active;
+	}
+	if (roots.some(root => rootsOverlap(root, destination)))
+		throw new RepoLibError('Choose a destination outside every saved library and worktree.');
 	if (
 		backup &&
 		(rootsOverlap(destination, backup.root) ||
 			rootsOverlap(backup.root, backup.worktree) ||
 			rootsOverlap(destination, backup.worktree) ||
-			(previous &&
-				[previous.libraryRoot, previous.worktreeRoot].some(
-					root =>
-						rootsOverlap(root, backup.root) || (rootsOverlap(root, backup.worktree) && root !== previous.worktreeRoot),
-				)))
+			roots.some(
+				root =>
+					rootsOverlap(root, backup.root) ||
+					(rootsOverlap(root, backup.worktree) && (addAs !== undefined || root !== current?.worktreeRoot)),
+			))
 	)
 		throw new RepoLibError('Keep the backup, worktree and libraries separate.');
+	return current;
+}
+
+export async function prepareTransfer(
+	previous: ConfigFile | null,
+	destination: string,
+	backup?: {root: string; worktree: string},
+	signal?: AbortSignal,
+	addAs?: string,
+	review?: {paths: ConfigPathOptions; scan?: ScanProgress | undefined},
+): Promise<Transfer> {
+	const parentPath = path.dirname(destination);
+	const parent = await privateDirectory(parentPath);
+	if ((await getPathType(destination)) !== 'missing')
+		throw new RepoLibError('Choose a new destination. Existing folders are never replaced.');
+	const current = await checkTransferLocations(previous, destination, backup, addAs, review?.paths);
 	const incoming = backup ? await backupConfig(backup.root, backup.worktree) : undefined;
-	const config = incoming?.config ?? previous;
+	const config = incoming?.config ?? current;
 	if (!config) throw new RepoLibError('Set up a library before exporting.');
-	const source = await snapshot(config, signal);
+	if (addAs !== undefined) {
+		if (!incoming || !previous) throw changed();
+		validateWorkspaceRegistry(withWorkspace(previous, addAs, config));
+	}
+	await assertCanonicalConfig(config);
+	const source = await snapshot(config, signal, review?.scan);
+	signal?.throwIfAborted();
 	if (!isDeepStrictEqual(parent, await privateDirectory(parentPath))) throw changed();
 	if (incoming && incoming.checksum !== source.checksum)
 		throw new RepoLibError('The backup checksum does not match. Use an intact copy and a matching checkout.');
-	return {source, previous, destination, importing: !!backup, parent};
+	return {source, previous, destination, importing: !!backup, parent, ...(addAs && {addAs})};
 }
 
 function ensureSame(before: Transfer, after: Transfer) {
@@ -236,11 +367,36 @@ function ensureSame(before: Transfer, after: Transfer) {
 		throw changed();
 }
 
+function recoveryAdvice(error: unknown, cancelled: boolean) {
+	const cause = error instanceof Error ? error.cause : undefined;
+	const cleanup = error instanceof AtomicCleanupError ? error : cause instanceof AtomicCleanupError ? cause : undefined;
+	if (cleanup) return `Cleanup failed. Check for private data at “${transferText(cleanup.temporaryPath)}”.`;
+	if (cancelled) return 'Transfer cancelled.';
+	if (error instanceof RepoLibError) return transferText(error.message);
+	for (const failure of [error, cause]) {
+		if (!(failure instanceof Error) || !('code' in failure)) continue;
+		if (failure.code === 'ENOSPC' || failure.code === 'EDQUOT')
+			return 'Storage is full. Free some space or choose another private destination.';
+		if (failure.code === 'EACCES' || failure.code === 'EPERM' || failure.code === 'EROFS')
+			return 'Check folder permissions, close apps using the files and choose a writable destination.';
+	}
+	if (error instanceof ConfigError)
+		return 'Check the workspace configuration and make sure the saved folders are still separate.';
+	return 'Check the private folders, Git checkouts and available space.';
+}
+
 export async function applyTransfer(
 	plan: Transfer,
 	options: ConfigPathOptions,
 	signal?: AbortSignal,
-	copied?: (done: number) => void,
+	copied?: (done: number, bytes: bigint) => void,
+	progress?: {
+		recheck: ScanProgress;
+		startCopy(): void;
+		verifyCopy: ScanProgress;
+		verifySource: ScanProgress;
+		finish(): void;
+	},
 ) {
 	const {previous, destination, importing, source} = plan;
 	const {config, entries, sources} = source;
@@ -253,16 +409,41 @@ export async function applyTransfer(
 	)
 		throw new RepoLibError('Keep the configuration outside the transfer folders.');
 	await assertConfigOutsideRoots(next, options);
-	if (previous && !isDeepStrictEqual(await loadConfig(options), previous)) throw changed();
-	if (!previous && (await getPathType(configPath)) !== 'missing') throw changed();
 	const backup = importing ? {root: path.dirname(config.libraryRoot), worktree: config.worktreeRoot} : undefined;
-	ensureSame(plan, await prepareTransfer(previous, destination, backup, signal));
+	const checkConfig = async () => {
+		if (
+			previous
+				? !isDeepStrictEqual(await loadConfigFile(options), previous)
+				: (await getPathType(configPath)) !== 'missing'
+		)
+			throw changed();
+	};
+	// A disconnected drive can reconnect during either long scan. Check the
+	// current root locations again just before creating or publishing files.
+	const beforeWrite = async () => {
+		signal?.throwIfAborted();
+		await checkConfig();
+		if (!previous) return;
+		await checkTransferLocations(previous, destination, backup, plan.addAs, options);
+		// Replacing the active pair removes it from the new registry. Check it
+		// separately even if both old roots now resolve to the same directory.
+		await assertCanonicalConfig(activeConfig(previous));
+	};
+	await checkConfig();
+	ensureSame(
+		plan,
+		await prepareTransfer(previous, destination, backup, signal, plan.addAs, {paths: options, scan: progress?.recheck}),
+	);
 	signal?.throwIfAborted();
 	const metadata = importing
 		? ''
 		: JSON.stringify({format: 'repo-lib-1', registry: registry(config), checksum: source.checksum}, null, 2);
 	if (Buffer.byteLength(metadata) > maxManifest)
 		throw new RepoLibError('Project registry is too large for this backup format.');
+	progress?.startCopy();
+	await beforeWrite();
+	if (!isDeepStrictEqual(plan.parent, await privateDirectory(path.dirname(destination)))) throw changed();
+	signal?.throwIfAborted();
 	await mkdir(destination, {mode: 0o700});
 	try {
 		const created = await privateDirectory(destination);
@@ -278,26 +459,40 @@ export async function applyTransfer(
 			signal?.throwIfAborted();
 			await writeRemoteMarker(projectPaths(next, project).libraryPath, url, {exclusive: true});
 		}
-		for (const [index, {name, state}] of entries.entries()) {
-			signal?.throwIfAborted();
-			const local = fromPortablePath(name);
-			await copyFileAtomic(
-				path.join(config.libraryRoot, local),
-				path.join(next.libraryRoot, local),
-				next.libraryRoot,
-				{source: state, destination: null},
-				config.libraryRoot,
-			);
-			copied?.(index + 1);
-		}
+		// The destination is new and private. Drain in-flight copies before
+		// reporting an interruption. Never publish a partial transfer.
+		let done = 0;
+		let bytes = 0n;
+		const checks = concurrentChecks();
+		await mapConcurrent(
+			entries,
+			4,
+			async ({name, state}) => {
+				const local = fromPortablePath(name);
+				await copyFileAtomic(
+					path.join(config.libraryRoot, local),
+					path.join(next.libraryRoot, local),
+					next.libraryRoot,
+					{source: state, destination: null},
+					config.libraryRoot,
+					{checks},
+				);
+				signal?.throwIfAborted();
+				bytes += state.size;
+				copied?.(++done, bytes);
+			},
+			signal,
+		);
 		// Re-read Git ownership and both copies after all transfers. No workspace
 		// becomes active, and no backup is declared complete, until they agree.
-		if (
-			(await snapshot(next, signal)).checksum !== source.checksum ||
-			(await snapshot(config, signal)).checksum !== source.checksum
-		)
-			throw changed();
-		if (previous && !isDeepStrictEqual(await loadConfig(options), previous)) throw changed();
+		const verified = await drainAll([
+			snapshot(next, signal, progress?.verifyCopy),
+			snapshot(config, signal, progress?.verifySource),
+		]);
+		if (verified.some(copy => copy.checksum !== source.checksum)) throw changed();
+		signal?.throwIfAborted();
+		progress?.finish();
+		await beforeWrite();
 		if (!isDeepStrictEqual(created, await privateDirectory(destination))) throw changed();
 		signal?.throwIfAborted();
 		if (importing) {
@@ -313,15 +508,20 @@ export async function applyTransfer(
 				);
 			}
 			signal?.throwIfAborted();
-			await saveConfig(next, options, previous);
+			if (plan.addAs && previous)
+				await saveWorkspaceRegistry(withWorkspace(previous, plan.addAs, next), options, previous);
+			else await saveConfig(next, options, previous);
 		} else {
 			await writeFile(path.join(destination, manifest), metadata, {flag: 'wx', mode: 0o600});
 		}
 	} catch (error) {
 		// A different process could have written new data into this directory.
 		// A partial transfer has no usable manifest or active configuration.
+		const advice = importing
+			? 'The new library was not activated. Retry from the original backup.'
+			: 'Do not use it as a backup. Start a new export.';
 		throw new RecoveryRequiredError(
-			`${errorMessage(error)} Transfer incomplete. Inspect this private folder before removing it:\n${destination}`,
+			`${recoveryAdvice(error, !!signal?.aborted)}\nIncomplete transfer · ${transferText(destination)}\nThis folder may contain plaintext files. Keep it private and inspect it before removing anything.\n${advice}`,
 			signal?.aborted ? 130 : 1,
 			{cause: error},
 		);

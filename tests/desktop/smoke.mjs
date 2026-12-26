@@ -7,6 +7,10 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {app, BrowserWindow, dialog, safeStorage} from 'electron';
 import {setupBrowsing, checkBrowsing} from './browsing.mjs';
 import {checkDesktopControls} from './controls.mjs';
+import {checkWorkspaces} from './workspaces.mjs';
+import {checkCatalog} from './catalog.mjs';
+import {checkReview} from './review.mjs';
+import {checkActivity} from './activity.mjs';
 import {checkRecovery} from './recovery.mjs';
 import {updateFixture} from './updates.mjs';
 
@@ -95,6 +99,21 @@ async function smoke() {
 		await click('No thanks');
 		await until("document.querySelector('#update-consent').hidden && !document.querySelector('#refresh').disabled");
 	}
+	if (mode === 'workspaces') {
+		await checkWorkspaces({
+			scratch,
+			win,
+			run,
+			until,
+			click,
+			input,
+			select: folder => {
+				selection = [folder];
+			},
+		});
+		app.quit();
+		return;
+	}
 	if (mode === 'recovery') {
 		await checkRecovery({scratch, win, run, until, click, input});
 		await click('Workspace details');
@@ -122,6 +141,8 @@ async function smoke() {
 	}
 	if (browsing) {
 		await checkBrowsing({scratch, win, run, until, click});
+		await checkCatalog({scratch, win, run, until, click});
+		await checkReview({scratch, win, run, until, click});
 		app.quit();
 		return;
 	}
@@ -185,10 +206,21 @@ async function smoke() {
 	}
 	await click('Set up library');
 	await until("document.querySelector('#question-value')?.tagName === 'SELECT'");
-	await run("document.querySelector('#question-value').value='existing'");
+	assert.match(await run("document.querySelector('#question-hint').innerText"), /one project at a time/u);
+	await run(
+		"{const mode=document.querySelector('#question-value');mode.value='existing';mode.dispatchEvent(new Event('change'));}",
+	);
+	assert.match(await run("document.querySelector('#question-hint').innerText"), /Scan your projects folder/u);
 	await click('Continue', 'dialog button');
+	await until("document.querySelector('#question-hint')?.innerText.includes('unencrypted')");
 	await input(library);
+	await until("document.querySelector('#question-hint')?.innerText.includes('separate from the library')");
 	await input(worktree);
+	await until("document.querySelector('.prompt-title')?.innerText.includes('Create your local library')");
+	const preview = await run("document.querySelector('.prompt-title').textContent");
+	assert.ok(preview.includes(library) && preview.includes(worktree));
+	assert.equal(await run('document.activeElement.textContent'), 'No');
+	await click('Create library', 'dialog button');
 	await click('Yes, continue', 'dialog button');
 	await click('Done', 'dialog button');
 	await until("document.querySelector('.project h3')?.textContent==='field-notes'");
@@ -309,6 +341,7 @@ async function smoke() {
 	await until("document.querySelectorAll('.activity-item').length===9");
 	assert.equal(await run("document.querySelector('main').innerText.includes('EXPORT_FORMAT=markdown')"), false);
 	assert.ok(await run("document.querySelector('.activity-item .pill.cancelled') !== null"));
+	await checkActivity({run, click, until});
 	const newProject = path.join(worktree, 'second-project');
 	await mkdir(newProject);
 	execFileSync('git', ['init', '-q', '-b', 'main'], {cwd: newProject});
@@ -462,7 +495,16 @@ async function smoke() {
 
 	await click('Project library');
 	await click('Clone repository');
+	await until("document.querySelector('#question-hint')?.innerText.includes('local Git repository')");
+	selection = [];
+	await click('Browse…', '#operation button');
+	assert.equal(await run("document.querySelector('#question-value').value"), '');
+	selection = [upstream];
+	await click('Browse…', '#operation button');
+	await until("document.querySelector('#question-value').value === " + JSON.stringify(upstream));
 	await input(pathToFileURL(upstream).href);
+	await until("document.querySelector('#question-hint')?.innerText.includes('new folder')");
+	assert.equal(await run("document.querySelector('#operation-prompt .input-row') === null"), true);
 	await input('remote-project');
 	await click('Clone repository', 'dialog button');
 	await click('Done', 'dialog button');
@@ -474,6 +516,14 @@ async function smoke() {
 	await input(pathToFileURL(backup).href);
 	await click('Add remote', 'dialog button');
 	await click('Done', 'dialog button');
+	await click('Use as source', '.fetch-url button');
+	await until("document.querySelector('#operation-prompt')?.innerText.includes('backup')");
+	await click('No', 'dialog button');
+	await until("!!document.querySelector('#operation-state .cancelled')");
+	await click('Done', 'dialog button');
+	await until(
+		"document.querySelector('.fetch-url .remote-source')?.closest('.fetch-url').innerText.includes('origin')",
+	);
 	await click('Choose restore source');
 	await until("document.querySelector('#question-value')?.tagName === 'SELECT'");
 	await run(
@@ -571,7 +621,12 @@ async function smoke() {
 		);
 		await until("!!document.querySelector('.profile-review')");
 	};
-	await chooseProfile('Shared');
+	await run("document.querySelector('#quick').click()");
+	await run(
+		"{const e=document.querySelector('.switcher input');e.value='switch profile shared';e.dispatchEvent(new Event('input'));}",
+	);
+	await click('Switch profile to Shared', '.quick-option .option-title');
+	await until("!!document.querySelector('.profile-review')");
 	assert.equal(await run("document.querySelector('.review-overview h3').textContent"), 'Changes to apply together');
 	assert.equal(await run("document.querySelector('.review-tally.replace strong').textContent"), '1');
 	assert.deepEqual(await run("Array.from(document.querySelectorAll('.review-root span'),el=>el.textContent)"), [

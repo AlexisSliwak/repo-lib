@@ -12,8 +12,17 @@ publish real library payload. See [README.md](README.md) for command semantics.
   relative paths. Keep canonical roots non-overlapping and operations inside the
   intended project. Never traverse symlinks, junctions, `.git`, or nested project
   boundaries, including submodules and linked worktrees.
+- A **workspace** pairs one worktree and library. Keep all roots disjoint,
+  including archived pairs. The CLI and desktop share the active selection.
+  Ask before converting a single configuration to a list. Preserve other
+  workspaces on every write and export only the active pair. Switching changes
+  selection without syncing files. Invalidate old reviews and private results
+  even when the new workspace has the same project names. Check registered
+  and resolved roots, configuration and lock before writing. A disconnected
+  drive must allow listing and switching to an available workspace.
 - **Tracked** means present in the Git index, including staged additions and
-  indexed files missing from disk. Never copy tracked files as payload.
+  indexed files missing from disk. Check native case aliases even on POSIX.
+  Reserve metadata segments in every letter case. Never copy tracked files as payload.
   `remote-repo.txt` is reserved fetch-URL metadata, never payload. Reject
   addresses with credentials or hidden parameters before creating a marker.
   Keep raw Git errors out of terminal output and desktop diagnostics.
@@ -21,17 +30,19 @@ publish real library payload. See [README.md](README.md) for command semantics.
   untracked files, including ignored files. Default `push` refreshes existing
   payload and preserves library files missing from the worktree; `push --all`
   discovers only non-ignored additions and requires confirmation before copying
-  them. Desktop **Discover new** is additions only. Exclude ignored, tracked and
+  them. Recheck reviewed additions and ignore rules before tracked cleanup.
+  Desktop **Discover new** is additions only. Exclude ignored, tracked and
   already stored files. Leave refreshes and tracked cleanup to the sync actions.
   Do not turn missing source files into library deletions.
 - Keep the library outside every Git checkout. Shared files remain in the project
   mirror. Reserve `.repo-lib-profiles` for profile overrides with validated IDs.
-  Keep workspace configuration at version 1 until explicit approval upgrades it
-  to version 2. Preserve the registry when adding projects. Never reinitialize
+  Keep each workspace at version 1 until explicit approval upgrades that
+  pair to version 2. Preserve the registry when adding projects. Never reinitialize
   over a configuration. Archive inactive profiles without deleting their files.
   Verify hidden, stale, tracked and conflicting paths in every affected scope.
-  A switch is a single reviewed change. Protect unsaved edits, check the index
-  and saved versions again, update the selection last and report failed recovery.
+  A profile switch is a single reviewed change. Protect unsaved edits, check
+  the index and saved versions again, update the selection last and report
+  failed recovery.
   Review tracked cleanup by scope, including inactive and archived copies.
 - A backup contains plaintext. Review the projects, restore addresses and
   destination. Include shared, inactive and archived copies. Check the matching
@@ -53,19 +64,27 @@ publish real library payload. See [README.md](README.md) for command semantics.
 - Desktop clone reserves a new checkout and mirrored library entry. Keep each
   project's approved restore URL independent of its named Git remotes. Changing
   a branch upstream requires a separate confirmation and must preserve HEAD.
-- Desktop browsing checks only the effective saved files against the local
-  checkout. Never fetch, discover additions or modify payload during a check.
+  Recheck the exact selected remote name and fetch URL after approval.
+- Desktop browsing and `repo-lib status` compare only the effective saved files
+  with a registered checkout. Never fetch, register, discover additions or
+  modify payload during a check. Keep `status --json` machine-readable on
+  stdout, with errors on stderr. Never include contents in the status report.
   Keep search results in memory. Revalidate both copies, scope and Git index
   before showing private contents. A comparison never grants approval. A new
   review may preselect only the same file, scope and action when launched from
   a comparison. Count selections hidden by filters and pagination.
+  Share only in-flight directory checks. Preserve the order of reviewed
+  changes and recheck live boundaries before each write. Discard stale scan
+  results and search keys when the workspace or profile changes. A reused
+  profile name must not restore another profile’s search or draft.
 - Keep desktop preferences separate from workspace data. Reset must preserve
   projects, profiles and payload. Scope overrides to the workspace and project.
   Remember the last project or library position through settings and activity.
   Clear it when resume is disabled. Reopen only an existing view within the
   available displays. Preserve layout without saving search results. Store
   unfinished form text only with secure OS encryption and in the matching
-  workspace and project. Keep invalid repository addresses in memory only.
+  workspace, project and applicable profile IDs. Keep invalid repository
+  addresses in memory only.
   Shortcuts, retries and crash recovery must never replay approvals, resume a
   mutation or bypass a fresh review. Keep desktop data on uninstall by default.
   Confirm deletion separately and remove only the verified desktop state file.
@@ -81,7 +100,9 @@ publish real library payload. See [README.md](README.md) for command semantics.
   Require approval for a new installation folder and an explicit restart.
   Protect unfinished work and the running copy. Block releases that erase
   desktop state or cannot read the workspace. Check compatibility before
-  delivery and revalidate postponed installs before launch.
+  delivery and revalidate postponed installs before launch. Require explicit
+  workspace list support in release metadata and the installed app. A saved
+  path alone never authorizes launching another program.
 - Keep Git execution shell-free and file replacement in the shared safety
   helpers. Preserve portable path handling and Windows behavior. Keep workflow
   decisions in [src/core/workflows.ts](src/core/workflows.ts), behind `WorkflowUi`,

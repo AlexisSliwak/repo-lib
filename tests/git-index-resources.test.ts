@@ -92,3 +92,18 @@ it('deduplicates unmerged gitlinks without decoding ordinary stage records as on
 	expect(links).toEqual(['submodule']);
 	expect(decodedWholeIndex).toBe(false);
 });
+
+it('respects the checkout spelling rules for missing paths and whole indexed ancestors', () => {
+	const indexed = new Set(['Data/É.env', 'Third-Party']);
+	const sensitive = createTrackedPathMatcher(indexed, false);
+	expect(sensitive('Data/é.env')).toBe(false);
+	expect(sensitive('Data/E\u0301.env')).toBe(false);
+	const normalized = createTrackedPathMatcher(indexed, false, true);
+	expect(normalized('Data/E\u0301.env')).toBe(true);
+	expect(normalized('data/E\u0301.env')).toBe(false);
+	const folded = createTrackedPathMatcher(indexed, true, true);
+	expect(folded('data/e\u0301.env')).toBe(true);
+	expect(folded('third-party/private.env')).toBe(true);
+	expect(folded('third-party-other/private.env')).toBe(false);
+	expect([...indexed]).toEqual(['Data/É.env', 'Third-Party']);
+});

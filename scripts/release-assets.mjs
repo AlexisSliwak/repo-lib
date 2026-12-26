@@ -45,6 +45,7 @@ export function downloadNotes(site, version) {
 		}),
 	);
 	return [
+		'<!-- repo-lib-workspaces-1 -->',
 		'## Desktop installers',
 		'',
 		'Download and run the installer for your system. Git must be on your PATH.',

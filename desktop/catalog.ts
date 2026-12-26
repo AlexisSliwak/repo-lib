@@ -1,8 +1,18 @@
 import type {FileCondition, StoredFile} from '../src/core/workflows.js';
 import type {ProfileView} from '../src/core/profiles.js';
 import type {ProjectCheck} from './contracts.js';
-import {button, group, icon, iconButton, node, visiblePath, type Icon} from './elements.js';
-import {size} from './review.js';
+import {
+	button,
+	group,
+	icon,
+	iconButton,
+	node,
+	paginate,
+	searchInput,
+	size,
+	visiblePath,
+	type Icon,
+} from './elements.js';
 
 export const conditions: Record<FileCondition, {label: string; glyph: Icon; description: string}> = {
 	different: {
@@ -55,11 +65,19 @@ export function fileIcon(file: string) {
 interface Page {
 	page: number;
 	descending: boolean;
+	sort: 'name' | 'status' | 'largest' | 'smallest';
 	query: string;
 	filter: string;
 	scope: string;
 }
-export const initialPage = (): Page => ({page: 0, descending: false, query: '', filter: 'all', scope: 'all'});
+export const initialPage = (): Page => ({
+	page: 0,
+	descending: false,
+	sort: 'name',
+	query: '',
+	filter: 'all',
+	scope: 'all',
+});
 
 export type FilterOption = [id: string, title: string, count: number];
 
@@ -99,106 +117,307 @@ interface ListOptions {
 	hint: string;
 	items: string[];
 	filter?: (item: string) => boolean;
-	matchedFile?: (item: string, query: string) => string | undefined;
-	render: (id: string, match?: string) => HTMLElement;
+	projectLabel?: (id: string) => string;
+	matchedFile?: (item: string, terms: string[]) => string | undefined;
+	render: (id: string) => {row: HTMLElement; showMatch?: (file: string | undefined, query: string) => void};
 	save: () => void;
 	clearFilters: () => void;
 	sortPinned?: (id: string) => boolean;
+	sortFiles?: (a: string, b: string) => number;
 }
 const order = new Intl.Collator(undefined, {numeric: true});
+const statusOrder = Object.keys(conditions);
+export function compareFiles(a: StoredFile, b: StoredFile, sort: Page['sort']) {
+	if (sort === 'status') {
+		const difference = statusOrder.indexOf(a.condition) - statusOrder.indexOf(b.condition);
+		if (difference) return difference;
+	} else if (sort === 'largest' || sort === 'smallest') {
+		// Unavailable and tracked files have no size. Never present those as zero-byte copies.
+		if (a.storedBytes === undefined || b.storedBytes === undefined) {
+			if (a.storedBytes !== b.storedBytes) return a.storedBytes === undefined ? 1 : -1;
+		} else if (a.storedBytes !== b.storedBytes) {
+			return (a.storedBytes - b.storedBytes) * (sort === 'largest' ? -1 : 1);
+		}
+	}
+	return order.compare(a.file, b.file);
+}
+
+export function searchKey(value: string) {
+	if (/^[a-z0-9./ _-]+$/u.test(value)) return value;
+	// Accept pasted Windows paths while preserving the visible escapes used for control characters.
+	return visiblePath(value)
+		.normalize()
+		.toLowerCase()
+		.replace(/\\(?!u\{[0-9a-f]+\})/gu, '/');
+}
+
+export function searchTerms(query: string) {
+	return query
+		.trim()
+		.split(/\s+/u)
+		.map(term => searchKey(term).replace(/^(?:\.\/)+/u, ''))
+		.filter(Boolean);
+}
+
+// Only the file part belongs in the filter after opening a project. Accept both
+// "atlas dev.yml" and "tools/atlas/dev.yml" without combining different filenames.
+export function fileTerms(project: string, terms: string[]) {
+	return terms
+		.filter(term => !project.includes(term))
+		.map(term => {
+			for (let slash = term.lastIndexOf('/'); slash > 0; slash = term.lastIndexOf('/', slash - 1)) {
+				const prefix = term.slice(0, slash);
+				if (prefix === project || project.endsWith('/' + prefix)) return term.slice(slash + 1);
+			}
+			return term;
+		})
+		.filter(Boolean);
+}
+
+// Index once when results arrive. Both searches drop their index with the
+// project check. visiblePath escapes newlines, so each row stays distinct.
+export function indexCheck(check: ProjectCheck | null) {
+	if (!check) return null;
+	const {files} = check;
+	const blockSize = 128;
+	const blocks: string[] = [];
+	for (let i = 0; i < files.length; i += blockSize)
+		blocks.push(
+			files
+				.slice(i, i + blockSize)
+				.map(searchKey)
+				.join('\n'),
+		);
+	function* matches(words: string[]): Generator<string, undefined> {
+		if (!words.length) {
+			yield* files;
+			return;
+		}
+		const terms = words.map(searchKey);
+		const longest = terms.reduce((a, b) => (a.length >= b.length ? a : b));
+		for (const [index, block] of blocks.entries()) {
+			if (!block.includes(longest)) continue;
+			const keys = block.split('\n');
+			for (let row = 0; row < keys.length; row++) {
+				const key = keys[row]!;
+				if (terms.length === 1 ? key.includes(longest) : terms.every(term => key.includes(term)))
+					yield files[index * blockSize + row]!;
+			}
+		}
+	}
+	return {...check, matches};
+}
+
 export function listView({
 	files,
 	state,
 	hint,
 	items,
 	filter,
+	projectLabel,
 	matchedFile,
 	render,
 	save,
 	clearFilters,
 	sortPinned,
+	sortFiles,
 }: ListOptions) {
-	const input = node('input');
-	input.type = 'search';
-	input.spellcheck = false;
-	input.autocomplete = 'off';
-	input.placeholder = files ? 'Find a file' : matchedFile ? 'Project or file' : 'Find a project';
-	input.setAttribute('aria-label', input.placeholder);
+	const input = searchInput(files ? 'Find a file' : matchedFile ? 'Project or file' : 'Find a project');
 	input.value = state.query;
+	const help = matchedFile ? 'Combine a project name and words from one saved path.' : 'Match words in any order.';
+	input.title = help + ' Use Down to focus results or Enter to open the first match.';
+	input.setAttribute('aria-description', input.title);
 	const search = group('search', icon('search'), input, node('kbd', '', hint));
 	const sort = button(
 		'',
 		() => {
 			state.descending = !state.descending;
-			reset();
+			arrange();
 		},
-		'small',
+		'small name-order',
 		'sort',
 	);
-	sort.title = 'Reverse sort order';
-	const controls = group('tools', search, sort);
+	const controls = group('tools catalog-tools', search, sort);
 	const list = group('row-list ' + (files ? 'file-list' : 'project-list'));
-	const pager = group('pager');
+	const pager = group('pager catalog-pager');
 	const count = node('span', 'count');
 	count.setAttribute('role', 'status');
-	const ordered = [...items].sort(order.compare);
+	const ordered = [...items];
 	const pageSize = files ? 60 : 36;
-	const update = () => {
-		const query = state.query.toLocaleLowerCase().trim();
-		sort.lastChild!.textContent = state.descending ? 'Z–A' : 'A–Z';
-		const candidates = ordered.filter(id => !filter || filter(id));
-		const fileMatches = new Map<string, string>();
-		const matches = !query
-			? candidates
-			: candidates.filter(id => {
-					if (visiblePath(id).toLocaleLowerCase().includes(query)) return true;
-					const file = matchedFile?.(id, query);
-					if (!file) return false;
-					fileMatches.set(id, file);
-					return true;
-				});
-		if (state.descending) matches.reverse();
-		if (sortPinned) matches.sort((a, b) => Number(sortPinned(b)) - Number(sortPinned(a)));
-		state.page = Math.max(0, Math.min(state.page, Math.ceil(matches.length / pageSize) - 1));
+	let normalized: string[] | undefined;
+	let visible = new Map<string, ReturnType<ListOptions['render']>>();
+	let matches: string[] = [];
+	const fileMatches = new Map<string, {file: string; query: string}>();
+	const primary = files ? '.file-name' : '.project';
+	function draw() {
+		const pages = Math.ceil(matches.length / pageSize);
+		state.page = Math.max(0, Math.min(state.page, pages - 1));
 		save();
 		count.textContent = matches.length === items.length ? String(items.length) : matches.length + ' / ' + items.length;
+		count.setAttribute(
+			'aria-label',
+			matches.length +
+				' of ' +
+				items.length +
+				(files ? ' files' : ' projects') +
+				(pages > 1 ? ', page ' + (state.page + 1) + ' of ' + pages : ''),
+		);
 		const start = state.page * pageSize;
-		list.replaceChildren(...matches.slice(start, start + pageSize).map(id => render(id, fileMatches.get(id))));
+		// Reuse only rows that stay on screen, never a prior inspection.
+		const previous = visible;
+		visible = new Map();
+		const rows = matches.slice(start, start + pageSize).map(id => {
+			const item = previous.get(id) ?? render(id);
+			const match = fileMatches.get(id);
+			item.showMatch?.(match?.file, match?.query ?? '');
+			visible.set(id, item);
+			return item.row;
+		});
+		if (rows.length !== list.childElementCount || rows.some((row, i) => list.children[i] !== row))
+			list.replaceChildren(...rows);
 		if (!matches.length)
 			list.append(
 				group(
 					'no-matches',
 					icon('search'),
 					node('strong', '', 'No matches'),
-					node('p', 'muted', 'Try another name or change the filters.'),
+					node(
+						'p',
+						'muted',
+						!files && !matchedFile && state.query.trim()
+							? 'Try another project name or use Check projects to search saved filenames.'
+							: 'Try another name or change the filters.',
+					),
 					button('Clear filters', clearFilters, 'small link'),
 				),
 			);
-		pager.replaceChildren();
-		if (matches.length > pageSize) {
-			const move = (step: number) => {
-				state.page += step;
-				update();
-				list.scrollIntoView({block: 'start'});
-				list.querySelector<HTMLElement>('button')?.focus({preventScroll: true});
+		paginate(pager, state.page, pages, step => focusAt((state.page + step) * pageSize));
+		if (pages > 2) {
+			const page = node('input', 'page-number');
+			page.type = 'number';
+			page.min = '1';
+			page.max = String(pages);
+			page.required = true;
+			page.value = String(state.page + 1);
+			page.setAttribute('aria-label', 'Jump to page');
+			const jump = () => {
+				if (page.reportValidity()) focusAt((page.valueAsNumber - 1) * pageSize);
 			};
-			const prev = button('Previous', () => move(-1), 'small');
-			const next = button('Next', () => move(1), 'small');
-			prev.disabled = state.page === 0;
-			next.disabled = start + pageSize >= matches.length;
-			pager.append(prev, node('span', '', state.page + 1 + ' / ' + Math.ceil(matches.length / pageSize)), next);
+			page.onkeydown = event => {
+				if (event.key === 'Enter' && !event.isComposing) {
+					event.preventDefault();
+					jump();
+				}
+			};
+			pager.append(page, button('Go', jump, 'small'));
 		}
-	};
+	}
+	function focusAt(index: number) {
+		if (!matches.length) return;
+		const at = Math.max(0, Math.min(index, matches.length - 1));
+		const page = Math.floor(at / pageSize);
+		if (page !== state.page) {
+			state.page = page;
+			draw();
+		}
+		const target = list.children[at % pageSize]?.querySelector<HTMLButtonElement>(primary);
+		target?.focus({preventScroll: true});
+		target?.scrollIntoView({block: 'nearest'});
+		return target;
+	}
+	function update() {
+		const terms = searchTerms(state.query);
+		const keys = terms.length && (normalized ??= ordered.map(id => searchKey(projectLabel?.(id) ?? id)));
+		fileMatches.clear();
+		matches = ordered.filter((id, i) => {
+			if (filter && !filter(id)) return false;
+			if (!keys) return true;
+			const key = keys[i]!;
+			if (terms.every(term => key.includes(term))) return true;
+			if (!matchedFile) return false;
+			const remaining = fileTerms(key, terms);
+			if (!remaining.length) return true;
+			const file = matchedFile(id, remaining);
+			if (!file) return false;
+			const query =
+				remaining.every((term, index) => term === terms[index]) && remaining.length === terms.length
+					? state.query
+					: remaining.join(' ');
+			fileMatches.set(id, {file, query});
+			return true;
+		});
+		// A quick-switcher file choice should land on its full path even when it is
+		// also a suffix of many other names. Keep all other matches available.
+		if (files && terms.length && state.sort === 'name' && matches.length > 1) {
+			const exact = matches.indexOf(state.query);
+			if (exact > 0) matches.unshift(...matches.splice(exact, 1));
+		}
+		draw();
+	}
 	function reset() {
 		state.page = 0;
+		update();
+	}
+	function arrange(keepPage = false) {
+		const byName = state.sort === 'name';
+		sort.hidden = !byName;
+		sort.title = state.descending ? 'Sort names A–Z' : 'Sort names Z–A';
+		sort.lastChild!.textContent = state.descending ? 'Z–A' : 'A–Z';
+		list.dataset.sort = state.sort;
+		ordered.sort((a, b) => {
+			const pinned = sortPinned && Number(sortPinned(b)) - Number(sortPinned(a));
+			if (pinned) return pinned;
+			if (!byName && sortFiles) return sortFiles(a, b);
+			return state.descending ? order.compare(b, a) : order.compare(a, b);
+		});
+		normalized = undefined;
+		if (!keepPage) state.page = 0;
 		update();
 	}
 	input.oninput = () => {
 		state.query = input.value;
 		reset();
 	};
-	update();
-	return {controls, list, pager, count, reset};
+	input.onkeydown = list.onkeydown = event => {
+		if (event.isComposing || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || !matches.length)
+			return;
+		const start = state.page * pageSize;
+		const searching = event.target === input;
+		const target = event.target;
+		if (!(target instanceof HTMLElement) || (!searching && !target.matches(primary))) return;
+		const index = searching ? start : start + Array.from(list.children).findIndex(row => row.contains(target));
+		switch (event.key) {
+			case 'ArrowDown':
+				focusAt(searching ? start : index + 1);
+				break;
+			case 'ArrowUp':
+				if (!index && !searching) input.focus();
+				else focusAt(searching ? start + Math.min(list.childElementCount, pageSize) - 1 : index - 1);
+				break;
+			case 'PageDown':
+			case 'PageUp':
+				focusAt(index + (event.key === 'PageDown' ? pageSize : -pageSize));
+				break;
+			case 'Home':
+			case 'End':
+				if (searching) return;
+				focusAt(event.key === 'Home' ? 0 : matches.length - 1);
+				break;
+			case 'Escape':
+				if (searching) return;
+				input.focus();
+				break;
+			case 'Enter':
+				if (!searching || !state.query.trim()) return;
+				if (!event.repeat) focusAt(start)?.click();
+				break;
+			default:
+				return;
+		}
+		event.preventDefault();
+	};
+	arrange(true);
+	return {controls, list, pager, count, reset, arrange};
 }
 
 export function fileBrowser(
@@ -236,6 +455,7 @@ export function fileBrowser(
 		items: rows.map(row => row.file),
 		clearFilters: actions.clearFilters,
 		save,
+		sortFiles: (a, b) => compareFiles(map.get(a)!, map.get(b)!, state.sort),
 		filter: file => {
 			const {condition} = map.get(file)!;
 			const matches =
@@ -278,7 +498,12 @@ export function fileBrowser(
 				compare.title = 'Display private contents in a read-only comparison';
 				preview.append(compare);
 			}
-			const content = group('file-summary', name, scope, status, preview, more);
+			const bytes = node(
+				'span',
+				'library-size',
+				storedBytes === undefined ? 'Size unavailable' : 'Library · ' + size(storedBytes),
+			);
+			const content = group('file-summary', group('file-identity', name, bytes), scope, status, preview, more);
 			const caption = group('details-text', node('p', '', details.description));
 			if (storedBytes !== undefined)
 				caption.append(
@@ -312,7 +537,7 @@ export function fileBrowser(
 				extra.append(controls);
 			}
 			row.append(content, extra);
-			return row;
+			return {row};
 		},
 	});
 	if (active) {
@@ -334,6 +559,28 @@ export function fileBrowser(
 		};
 		browser.controls.insertBefore(scope, browser.controls.lastChild);
 	}
+	const sort = node('select', 'file-sort');
+	sort.setAttribute('aria-label', 'Sort files by');
+	for (const [value, label] of [
+		['name', 'Name'],
+		['status', 'Status'],
+		['largest', 'Largest first'],
+		['smallest', 'Smallest first'],
+	] as const) {
+		const option = node('option', '', label);
+		option.value = value;
+		sort.append(option);
+	}
+	sort.value = state.sort;
+	sort.title = 'Sort by name, status or size in the library';
+	sort.onchange = () => {
+		const value = sort.value;
+		if (value === 'name' || value === 'status' || value === 'largest' || value === 'smallest') {
+			state.sort = value;
+			browser.arrange();
+		}
+	};
+	browser.controls.insertBefore(sort, browser.controls.lastChild);
 	const head = group(
 		'section-head files-head',
 		group('section-title', node('h2', '', 'Stored files'), browser.count),

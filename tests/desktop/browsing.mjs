@@ -54,6 +54,20 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	const local = path.join(scratch, 'projects', name),
 		shared = path.join(scratch, 'library', name);
 	const config = await readFile(path.join(scratch, 'config.json'), 'utf8');
+	// An inactive copy can be renamed and its old display name reused while the window stays open.
+	const replacement = JSON.parse(config);
+	const previous = replacement.profiles[0];
+	replacement.profiles = [
+		{...previous, active: false, name: 'Previous'},
+		{...previous, id: '22222222-2222-4222-8222-222222222222'},
+	];
+	await mkdir(path.join(scratch, 'library', '.repo-lib-profiles', replacement.profiles[1].id, name), {recursive: true});
+	const selectReplacement = enabled =>
+		writeFile(path.join(scratch, 'config.json'), enabled ? JSON.stringify(replacement) : config);
+	const reload = async () => {
+		await click('Reload workspace');
+		await until("!document.querySelector('#refresh').disabled");
+	};
 	const setInput = async (selector, value, event = 'input') => {
 		await run(
 			'{const e=document.querySelector(' +
@@ -170,6 +184,27 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	assert.equal(await run('document.querySelectorAll(".project").length'), 11);
 	await chooseFilter('all');
 	await click('Grid view');
+	// The unavailable project was already checked. Finish the rest, then retry only missing checkouts.
+	await click('Check remaining (11)');
+	await until(
+		"!document.querySelector('dialog[open]') && document.querySelectorAll('.project-result.blocked').length===9",
+	);
+	assert.equal(await run("document.querySelector('.check-status').textContent.includes('Check remaining')"), false);
+	const returned = path.join(scratch, 'projects', 'unavailable-1');
+	const moved = path.join(scratch, 'temporarily-away');
+	await mkdir(returned);
+	await mkdir(path.join(scratch, 'library', 'unavailable-1'));
+	execFileSync('git', ['init', '-q', '-b', 'main'], {cwd: returned});
+	const originalCheckout = path.join(scratch, 'projects', 'zephyr');
+	await rename(originalCheckout, moved);
+	await click('Retry unavailable (9)');
+	await until(
+		"!document.querySelector('dialog[open]') && document.querySelectorAll('.project-result.blocked').length===8",
+	);
+	assert.equal(await run('!!document.querySelector(\'[aria-label="2 to review in zephyr"]\')'), true);
+	await rename(moved, originalCheckout);
+	await rename(returned, path.join(scratch, 'returned'));
+	await fit();
 	await click('Check projects');
 	await click('Stop checking');
 	await close();
@@ -181,6 +216,18 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	assert.equal(await run("document.querySelectorAll('.project-result.same').length"), 0);
 	assert.equal(await run("document.querySelector('.check-status').innerText.includes('3 of 12 checked')"), true);
 	assert.equal(await run("document.querySelector('main').innerText.includes('worktree-local')"), false);
+	await selectReplacement(true);
+	await reload();
+	assert.equal(
+		await run("document.querySelector('.check-status').innerText.includes('Check remaining (1)')"),
+		true,
+		'Switching to a different profile with the same name must evict its old check',
+	);
+	await selectReplacement(false);
+	await click('Check remaining (1)');
+	await until(
+		"!document.querySelector('dialog[open]') && !!document.querySelector('[aria-label=\"4 to review in tools/atlas\"]')",
+	);
 	await fit();
 	await chooseFilter('attention');
 	assert.equal(await run("document.querySelectorAll('.project').length"), 11);
@@ -202,6 +249,22 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	assert.equal(await run("document.body.innerText.includes('profile-original')"), false);
 	await chooseFilter('all');
 	assert.equal((await rows()).length, 5);
+	await setInput('main input[type=search]', '.env');
+	await click('Repository settings');
+	await until("document.querySelector('main').innerText.includes('Local only')");
+	await selectReplacement(true);
+	await click('Project files');
+	await ready();
+	assert.equal(
+		await run("document.querySelector('main input[type=search]').value"),
+		'',
+		'Back must not carry a search over to a different profile, even if the display name matches',
+	);
+	await setInput('main input[type=search]', 'readme');
+	await selectReplacement(false);
+	await reload();
+	await ready();
+	assert.equal((await rows()).length, 5);
 	await click('Project library', '.nav-item');
 	// The old count is a shortcut to a fresh check. A project that now matches must not open an empty filter.
 	const zephyr = path.join(scratch, 'projects', 'zephyr');
@@ -216,9 +279,16 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	await chooseFilter('same');
 	assert.deepEqual(await run("Array.from(document.querySelectorAll('.project h3'), el=>el.textContent)"), ['zephyr']);
 	await chooseFilter('all');
+	await run('document.querySelector("main input[type=search]").focus()');
 	await setInput('main input[type=search]', 'find-this');
 	assert.equal(await run('document.querySelectorAll(".project").length'), 1);
 	assert.equal(await run('document.querySelector(".file-match .path").textContent'), 'find-this.toml');
+	await setInput('main input[type=search]', 'yaml');
+	assert.equal(await run('document.querySelector(".file-match .path").textContent'), 'find-this.yaml');
+	await setInput('main input[type=search]', 'zephyr');
+	assert.equal(await run('document.querySelectorAll(".file-match").length'), 0);
+	assert.equal(await run('document.activeElement === document.querySelector("main input[type=search]")'), true);
+	await setInput('main input[type=search]', 'find-this');
 	await click('List view');
 	await fit();
 	assert.equal(
@@ -234,6 +304,25 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	await until('!!document.querySelector(".file-row")');
 	assert.deepEqual(await rows(), ['find-this.toml', 'find-this.yaml']);
 	assert.equal(await run('document.querySelector("main input").value'), 'find-this');
+	await click('Project library', '#home-crumb');
+	assert.equal(await run('document.querySelector("main input[type=search]").value'), 'find-this');
+	assert.equal(await run('document.querySelectorAll(".project").length'), 1);
+	await run('document.querySelector(".project").click()');
+	await until('!!document.querySelector(".file-row")');
+	await setInput('main input[type=search]', 'yaml');
+	await click('Repository settings');
+	await until("document.querySelector('main').innerText.includes('Local only')");
+	await click('Project files');
+	await until('!!document.querySelector(".file-row")');
+	assert.deepEqual(await rows(), ['find-this.yaml']);
+	await click('Workspace details', '.nav-item');
+	await until('!!document.querySelector("#appearance")');
+	await run(
+		"document.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowLeft', altKey:true, bubbles:true,cancelable:true}))",
+	);
+	await until('!!document.querySelector(".file-row")');
+	assert.deepEqual(await rows(), ['find-this.yaml']);
+	await setInput('main input[type=search]', 'find-this');
 	await key('k', true);
 	await until('!!document.querySelector(".switcher[open]")');
 	await setInput('.switcher input', 'nothing-like-this');
@@ -243,6 +332,11 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	await close();
 	assert.equal(await run('document.querySelectorAll(".switcher").length'), 0);
 	await run('document.querySelector("#quick").click()');
+	await setInput('.switcher input', 'ZEPHYR YAML');
+	assert.deepEqual(
+		await run("Array.from(document.querySelectorAll('.quick-option .option-title'), el=>el.textContent)"),
+		['find-this.yaml'],
+	);
 	await setInput('.switcher input', 'atlas');
 	await key('ArrowDown');
 	await key('ArrowUp');
@@ -408,10 +502,26 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	assert.equal(await run("document.activeElement.classList.contains('pinned')"), true);
 	await click('Clear filters');
 	assert.equal(await run('document.querySelectorAll(".project").length'), 12);
+	// Search past several pages, preserving the original spelling and keeping
+	// separate words in different filenames from forming a spurious match.
+	const alpha = path.join(scratch, 'library', 'alpha');
+	await Promise.all(Array.from({length: 130}, (_, i) => writeFile(path.join(alpha, 'local-' + i), 'fixture')));
+	await writeFile(path.join(alpha, 'zz-Dev\u200bConfig.yaml'), 'synthetic data');
+	await click('Check projects');
+	await until("document.querySelectorAll('.project-result').length===12&&!document.querySelector('dialog[open]')");
+	await setInput('main input[type=search]', 'dev');
+	assert.equal(await run('document.querySelector(".file-match .path").textContent'), 'zz-Dev\\u{200b}Config.yaml');
+	await key('k', true);
+	await setInput('.switcher input', 'ALPHA LOCAL CONFIG');
+	assert.equal(await run('document.querySelectorAll(".quick-option").length'), 0);
+	await setInput('.switcher input', 'ALPHA DEV CONFIG');
+	await key('Enter');
+	await until("!!document.querySelector('.file-row') && !document.querySelector('dialog[open]')");
+	assert.deepEqual(await rows(), ['zz-Dev\\u{200b}Config.yaml']);
 	const preferences = await readFile(path.join(scratch, 'profile', 'repo-lib-desktop.json'), 'utf8');
 	assert.doesNotMatch(
 		preferences,
-		/checkProject|atlas|readme\.local|find-this|\.env|saved fixture|new local value|Development/,
+		/checkProject|atlas|readme\.local|find-this|\.env|saved fixture|new local value|Development|Config\.yaml/,
 	);
 	assert.equal(await readFile(path.join(scratch, 'config.json'), 'utf8'), config);
 	console.log(

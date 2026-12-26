@@ -1,3 +1,4 @@
+import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {mkdir, readdir, readFile, rename, writeFile} from 'node:fs/promises';
 import path from 'node:path';
@@ -15,17 +16,26 @@ import {
 	type Release,
 } from '../desktop/releases.js';
 import {Updater, type UpdateStatus} from '../desktop/updater.js';
-import {archiveContents, cacheRelease, installRelease, safeInstallParent} from '../desktop/installer.js';
+import {
+	archiveContents,
+	cacheRelease,
+	canOpenWorkspace,
+	installation,
+	installRelease,
+	safeInstallParent,
+	type InstallReceipt,
+} from '../desktop/installer.js';
+import {createConfig, protectedWorkspaceRoots, workspaceRegistry, workspaceRoots} from '../src/core/config.js';
 import {defaults} from '../desktop/preferences.js';
 
 const stable = '0.2.0',
 	nightly = '0.3.0-nightly-202612120922-gdddddddddd';
-const digest = (s: string) => createHash('sha256').update(s).digest('hex');
+const digest = (s: string | Buffer) => createHash('sha256').update(s).digest('hex');
 const sample = 'workspace-free archive';
-function fixture(version = stable, platform: NodeJS.Platform = 'linux', arch = 'x64') {
+function fixture(version = stable, platform: NodeJS.Platform = 'linux', arch = 'x64', bytes: string | Buffer = sample) {
 	const name = platformAsset(version, platform, arch);
-	const manifest = digest(sample) + ' *' + name + '\n';
-	const asset = (name: string, body: string) => ({
+	const manifest = digest(bytes) + ' *' + name + '\n';
+	const asset = (name: string, body: string | Buffer) => ({
 		name,
 		size: Buffer.byteLength(body),
 		digest: 'sha256:' + digest(body),
@@ -40,7 +50,7 @@ function fixture(version = stable, platform: NodeJS.Platform = 'linux', arch = '
 			published_at: '2026-12-12T12:00:00Z',
 			draft: false,
 			prerelease: version.includes('nightly'),
-			assets: [asset(name, sample), asset('SHA256SUMS', manifest)],
+			assets: [asset(name, bytes), asset('SHA256SUMS', manifest)],
 		},
 	};
 }
@@ -92,6 +102,40 @@ it('can look beyond the first page and reports no available builds without chang
 	await expect(
 		latestRelease('Nightly', new AbortController().signal, async () => Response.json([fixture().info])),
 	).rejects.toThrow(/No published Nightly/);
+});
+it.each(['0.3.0', nightly])('reads only the exact workspace marker from the selected %s release', async version => {
+	const {info} = fixture(version);
+	const marker = '<!-- repo-lib-workspaces-1 -->';
+	const check = (body: unknown) =>
+		latestRelease(
+			releaseChannel(version),
+			new AbortController().signal,
+			async () =>
+				Response.json(
+					info.prerelease
+						? [
+								{...info, body},
+								{...info, draft: true, body: marker},
+							]
+						: {...info, body},
+				),
+			'linux',
+			'x64',
+		);
+	const release = await check(`## What’s new\r\n**Faster** updates\r\n${marker}\r\n## Desktop installers\r\nTable`);
+	expect(release.workspaceFormat).toBe('repo-lib-workspaces-1');
+	expect(release.notes).toBe('Faster updates');
+	expect((await check('Changes\n<!-- unfinished comment')).notes).toBe('Changes');
+	expect((await check(`${marker}\n## Desktop installers\nTable\n## In this nightly\nChanges`)).notes).toBe('Changes');
+	for (const body of [
+		null,
+		[marker],
+		'repo-lib-workspaces-1',
+		'<!-- repo-lib-workspaces-10 -->',
+		'<!--repo-lib-workspaces-1-->',
+		'<!-- repo-lib-workspaces-1\u200b -->',
+	])
+		expect((await check(body)).workspaceFormat).toBeUndefined();
 });
 it('accepts each native target and rejects missing or mismatched downloads', async () => {
 	for (const platform of ['linux', 'win32', 'darwin'] as const) {
@@ -216,6 +260,45 @@ it('fails closed on corrupt manifests, wrong bytes, unexpected redirects, and ra
 		/limited/,
 	);
 });
+it('requires list support even for one workspace and protects active, inactive and archived roots', async () => {
+	await using box = await createSandbox();
+	const first = await createConfig({worktreeRoot: box.worktree, libraryRoot: box.library});
+	const registry = workspaceRegistry(first);
+	expect(canOpenWorkspace(null, {version: stable})).toBe(true);
+	expect(canOpenWorkspace(first, {version: stable})).toBe(true);
+	const profiles = {...first, schemaVersion: 2 as const, profiles: []};
+	expect(canOpenWorkspace(profiles, {version: stable})).toBe(false);
+	expect(canOpenWorkspace(registry, {version: stable, workspaceFormat: registry.format})).toBe(false);
+	for (const version of ['0.3.0', nightly]) {
+		expect(canOpenWorkspace(profiles, {version})).toBe(true);
+		expect(canOpenWorkspace(registry, {version})).toBe(false);
+		expect(canOpenWorkspace(registry, {version, workspaceFormat: 'unknown'})).toBe(false);
+		expect(canOpenWorkspace(registry, {version, workspaceFormat: registry.format})).toBe(true);
+	}
+	for (const name of ['Other', 'Archived']) {
+		const config = await createConfig({
+			worktreeRoot: path.join(box.root, name, 'worktree'),
+			libraryRoot: path.join(box.root, name, 'library'),
+		});
+		registry.workspaces.push({name, config, archived: name === 'Archived'});
+	}
+	for (const {config} of registry.workspaces) {
+		for (const root of [config.libraryRoot, config.worktreeRoot]) {
+			const inside = path.join(root, 'folder');
+			await mkdir(inside, {recursive: true});
+			await expect(safeInstallParent(root, workspaceRoots(registry))).rejects.toThrow(/outside/);
+			await expect(safeInstallParent(inside, workspaceRoots(registry))).rejects.toThrow(/outside/);
+		}
+	}
+	const archived = registry.workspaces.find(entry => entry.archived)!.config.libraryRoot;
+	const moved = path.join(box.root, 'relocated');
+	await rename(archived, moved);
+	await linkDirectory(moved, archived);
+	const protectedRoots = await protectedWorkspaceRoots(registry);
+	for (const target of [archived, moved, path.join(moved, 'folder')])
+		await expect(safeInstallParent(target, protectedRoots)).rejects.toThrow(/outside/);
+});
+
 it('protects all managed roots, links and Git projects, and cleans up a failed portable download', async () => {
 	await using box = await createSandbox();
 	await mkdir(box.library);
@@ -323,6 +406,84 @@ it('keeps a verified download separate and rechecks its identity before copying 
 	await expect(result.discard()).rejects.toThrow(/unfinished folder/);
 	expect(await readFile(location, 'utf8')).toBe('unrelated');
 });
+
+it('cancels and removes only its own partial download after writing bytes', async () => {
+	await using box = await createSandbox();
+	const controller = new AbortController();
+	const {info, manifest} = fixture(stable, process.platform, process.arch);
+	const release = await latestRelease('Stable', controller.signal, async () => Response.json(info));
+	await expect(cacheRelease(release, box.root, [box.root], controller.signal, () => {})).rejects.toThrow(/outside/);
+	const before = await readdir(box.root);
+	await expect(
+		cacheRelease(
+			release,
+			box.root,
+			[],
+			controller.signal,
+			() => controller.abort(),
+			async url => new Response(url === release.archive.url ? sample : manifest),
+		),
+	).rejects.toThrow();
+	expect(controller.signal.aborted).toBe(true);
+	expect(await readdir(box.root)).toEqual(before);
+});
+
+// The native packaging jobs exercise real signed bundles and Windows archives.
+// A disposable Linux archive lets us vary the manifest independently of the feed.
+it.runIf(process.platform === 'linux').each([
+	{format: 'repo-lib-workspaces-1', advertised: false, supported: true},
+	{format: undefined, advertised: true, supported: false},
+	{format: 'repo-lib-workspaces-2', advertised: true, supported: false},
+	{format: ['repo-lib-workspaces-1'], advertised: true, supported: false},
+])(
+	'verifies workspace support in the installed manifest and reopened receipt ($format)',
+	async ({format, advertised, supported}) => {
+		await using box = await createSandbox();
+		const version = '0.3.0';
+		const base = 'Repo Lib-linux-' + process.arch;
+		const resources = path.join(box.worktree, base, 'resources', 'app');
+		await mkdir(path.join(resources, 'desktop'), {recursive: true});
+		await writeFile(path.join(box.worktree, base, 'Repo Lib'), 'fixture only', {mode: 0o700});
+		await writeFile(path.join(resources, 'desktop', 'main.js'), '// test');
+		await writeFile(
+			path.join(resources, 'package.json'),
+			JSON.stringify({name: 'repo-lib-desktop', version, main: 'desktop/main.js', workspaceFormat: format}),
+		);
+		const bytes = execFileSync('/usr/bin/tar', ['-czf', '-', '-C', box.worktree, base]);
+		const {info, manifest} = fixture(version, process.platform, process.arch, bytes);
+		const signal = new AbortController().signal;
+		const release = await latestRelease('Stable', signal, async () =>
+			Response.json({...info, body: advertised ? '<!-- repo-lib-workspaces-1 -->' : ''}),
+		);
+		const installed = await installRelease(
+			release,
+			box.root,
+			[],
+			signal,
+			() => {},
+			async url => new Response(url === release.archive.url ? bytes : manifest),
+		);
+		const {directory, stamp} = installed;
+		const receipt = {
+			directory,
+			stamp,
+			version,
+			...(installed.workspaceFormat && {workspaceFormat: installed.workspaceFormat}),
+		};
+		const reopened = installation(receipt);
+		expect(installed.workspaceFormat).toBe(supported ? 'repo-lib-workspaces-1' : undefined);
+		expect(reopened.workspaceFormat).toBe(installed.workspaceFormat);
+		await expect(reopened.executable()).resolves.toBe(await installed.executable());
+		if (!supported) {
+			const saved: InstallReceipt = {...receipt, workspaceFormat: 'repo-lib-workspaces-1'};
+			const overstated = installation(saved);
+			delete saved.workspaceFormat;
+			await expect(overstated.executable()).rejects.toThrow(/installed files changed/);
+		}
+		await writeFile(path.join(directory, base, 'resources', 'app', 'package.json'), '{}');
+		await expect(reopened.executable()).rejects.toThrow(/installed files changed/);
+	},
+);
 
 it('cancels a manual background transfer even when its request resolves after cancellation', async () => {
 	const release = await valid(nightly);
@@ -444,6 +605,218 @@ it('does not remind again for a dismissed release and accepts a new release with
 		expect(updater.status.notify).toBe(true);
 	} finally {
 		updater.dispose();
+	}
+});
+
+it('keeps blocked offers visible without automatic work and uses the live workspace for a later manual download', async () => {
+	await using box = await createSandbox();
+	const first = await createConfig({worktreeRoot: box.worktree, libraryRoot: box.library});
+	const registry = workspaceRegistry(first);
+	let config: typeof registry | typeof first = registry;
+	const build = {...(await valid(nightly)), notes: 'Portable update'};
+	const source = vi.fn(async () => ({...build, blocked: !canOpenWorkspace(config, build)}));
+	const download = vi.fn(async (release: Release) => {
+		if (!canOpenWorkspace(config, release)) throw new Error('Incompatible workspace');
+		return {release, discard: async () => {}, copy: async () => {}};
+	});
+	const updater = new Updater(stable, () => {}, source, download);
+	const settings = {...defaults(), channel: 'Nightly' as const, automaticChecks: true, automaticDownloads: true};
+	try {
+		updater.configure(settings);
+		await vi.waitFor(() => expect(updater.status.phase).toBe('available'));
+		expect(updater.status).toMatchObject({version: nightly, notes: build.notes, notify: false, legacy: false});
+		expect(updater.status.incompatible).toBeUndefined();
+		expect(updater.status.workspaceFormat).toBeUndefined();
+		updater.configure({...settings, automaticDownloads: false});
+		updater.configure(settings);
+		expect(download).not.toHaveBeenCalled();
+		config = first;
+		updater.startDownload();
+		await vi.waitFor(() => expect(updater.status.download?.phase).toBe('ready'));
+		expect(source).toHaveBeenCalledOnce();
+		expect(download).toHaveBeenCalledOnce();
+	} finally {
+		await updater.dispose();
+	}
+});
+
+function heldDownload() {
+	const discard = vi.fn(async () => {});
+	let finish!: () => void;
+	const pending = new Promise<void>(resolve => {
+		finish = resolve;
+	});
+	const download = vi.fn(async (release: Release, _signal: AbortSignal, progress: (percent: number) => void) => {
+		progress(21);
+		await pending;
+		progress(99);
+		return {release, discard, copy: async () => {}};
+	});
+	return {download, discard, finish};
+}
+
+it('updates live compatibility without fetching, cancels only automatic work and respects dismissal', async () => {
+	await using box = await createSandbox();
+	const first = await createConfig({worktreeRoot: box.worktree, libraryRoot: box.library});
+	const registry = workspaceRegistry(first);
+	const build = await valid(nightly);
+	const source = vi.fn(async () => ({...build, blocked: true}));
+	const {download, discard, finish} = heldDownload();
+	const updater = new Updater(stable, () => {}, source, download);
+	try {
+		updater.configure({...defaults(), channel: 'Nightly', automaticChecks: true, automaticDownloads: true});
+		await vi.waitFor(() => expect(updater.status.phase).toBe('available'));
+		updater.workspaceChanged(registry);
+		expect(updater.status.notify).toBe(false);
+		expect(download).not.toHaveBeenCalled();
+		updater.workspaceChanged(first);
+		expect(updater.status.notify).toBe(true);
+		expect(download).toHaveBeenCalledOnce();
+		const original = updater.available;
+		updater.workspaceChanged(first);
+		expect(updater.available).toBe(original);
+		updater.workspaceChanged(registry);
+		expect(download.mock.calls[0]![1].aborted).toBe(true);
+		expect(updater.status.notify).toBe(false);
+		expect(updater.status.download).toBeUndefined();
+		finish();
+		await vi.waitFor(() => expect(discard).toHaveBeenCalledOnce());
+		updater.workspaceChanged(null);
+		await vi.waitFor(() => expect(updater.status.download?.phase).toBe('ready'));
+		updater.dismiss();
+		updater.workspaceChanged(registry);
+		updater.workspaceChanged(first);
+		expect(updater.status.notify).toBe(false);
+		expect(download).toHaveBeenCalledTimes(2);
+		expect(source).toHaveBeenCalledOnce();
+	} finally {
+		finish();
+		await updater.dispose();
+	}
+});
+
+it.each(['single', 'registry'])(
+	'uses the %s configuration selected during a pending release check',
+	async selection => {
+		await using box = await createSandbox();
+		const first = await createConfig({worktreeRoot: box.worktree, libraryRoot: box.library});
+		const registry = workspaceRegistry(first);
+		const build = await valid(nightly);
+		const compatible = selection === 'single';
+		// The request had checked the opposite configuration before the switch.
+		const source = vi.fn(async () => ({...build, blocked: compatible}));
+		const download = vi.fn(async (release: Release) => ({release, discard: async () => {}, copy: async () => {}}));
+		const updater = new Updater(stable, () => {}, source, download);
+		try {
+			updater.configure({...defaults(), channel: 'Nightly', automaticChecks: true, automaticDownloads: true});
+			expect(updater.status.phase).toBe('checking');
+			updater.workspaceChanged(compatible ? first : registry);
+			await vi.waitFor(() => expect(updater.status.phase).toBe('available'));
+			expect(updater.status.notify).toBe(compatible);
+			expect(download).toHaveBeenCalledTimes(compatible ? 1 : 0);
+			expect(source).toHaveBeenCalledOnce();
+			expect(JSON.stringify(updater.status)).not.toContain(box.root);
+		} finally {
+			await updater.dispose();
+		}
+	},
+);
+
+it('preserves manual work and explicit cancellation across workspace changes and rechecks', async () => {
+	await using box = await createSandbox();
+	const registry = workspaceRegistry(await createConfig({worktreeRoot: box.worktree, libraryRoot: box.library}));
+	const build = await valid(nightly);
+	const {download, finish} = heldDownload();
+	const updater = new Updater(
+		stable,
+		() => {},
+		async () => build,
+		download,
+	);
+	try {
+		const settings = {...defaults(), channel: 'Nightly' as const, automaticChecks: true};
+		updater.configure(settings);
+		await vi.waitFor(() => expect(updater.status.phase).toBe('available'));
+		updater.startDownload();
+		updater.workspaceChanged(registry);
+		expect(download.mock.calls[0]![1].aborted).toBe(false);
+		expect(updater.status.download?.phase).toBe('downloading');
+		updater.workspaceChanged(null);
+		updater.configure({...settings, automaticDownloads: true});
+		updater.cancelDownload();
+		updater.workspaceChanged(registry);
+		updater.workspaceChanged(null);
+		await updater.check();
+		expect(updater.status.download?.phase).toBe('cancelled');
+		expect(download).toHaveBeenCalledOnce();
+	} finally {
+		finish();
+		await updater.dispose();
+	}
+});
+
+it('cancels an automatic transfer if a recheck removes list support and discards late bytes', async () => {
+	const build = await valid(nightly);
+	let offer: Release = {...build, workspaceFormat: 'repo-lib-workspaces-1'};
+	const {download, discard, finish} = heldDownload();
+	const updater = new Updater(
+		stable,
+		() => {},
+		async () => offer,
+		download,
+	);
+	try {
+		updater.configure({...defaults(), channel: 'Nightly', automaticChecks: true, automaticDownloads: true});
+		await vi.waitFor(() => expect(updater.status.download).toMatchObject({percent: 21}));
+		expect(updater.status).toMatchObject({workspaceFormat: 'repo-lib-workspaces-1', notify: true});
+		offer = {...build, blocked: true};
+		await updater.check();
+		expect(download.mock.calls[0]![1].aborted).toBe(true);
+		finish();
+		await vi.waitFor(() => expect(discard).toHaveBeenCalledOnce());
+		expect(updater.status.workspaceFormat).toBeUndefined();
+		expect(updater.status.download).toBeUndefined();
+		expect(updater.cached).toBeUndefined();
+		expect(download).toHaveBeenCalledOnce();
+	} finally {
+		finish();
+		await updater.dispose();
+	}
+});
+
+it('keeps a failed automatic offer for a manual recheck and reuses the verified retry until switching channels', async () => {
+	const build = await valid(nightly);
+	const discard = vi.fn(async () => {});
+	const download = vi.fn(async () => ({release: build, discard, copy: async () => {}}));
+	download.mockRejectedValueOnce(new Error('private path'));
+	const updater = new Updater(
+		stable,
+		() => {},
+		async () => build,
+		download,
+	);
+	try {
+		updater.configure({
+			...defaults(),
+			channel: 'Nightly',
+			automaticChecks: true,
+			automaticDownloads: true,
+			notifications: false,
+		});
+		await vi.waitFor(() => expect(updater.status.download?.phase).toBe('error'));
+		expect(updater.status.notify).toBe(false);
+		expect(JSON.stringify(updater.status)).not.toContain('private path');
+		expect(updater.available).toBe(build);
+		await updater.check();
+		await vi.waitFor(() => expect(updater.status.download?.phase).toBe('ready'));
+		await updater.check(true);
+		expect(download).toHaveBeenCalledTimes(2);
+		expect(updater.cached?.release).toBe(build);
+		updater.configure(defaults());
+		await vi.waitFor(() => expect(discard).toHaveBeenCalledOnce());
+		expect(updater.cached).toBeUndefined();
+	} finally {
+		await updater.dispose();
 	}
 });
 

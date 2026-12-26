@@ -57,7 +57,7 @@ export function relativeProjectPath(config: RepoLibConfig, absoluteGitRoot: stri
 	const resolvedRoot = path.resolve(absoluteGitRoot);
 	if (!isPathInside(config.worktreeRoot, resolvedRoot)) {
 		throw new ProjectError(
-			`Git root "${absoluteGitRoot}" is outside the configured worktree "${config.worktreeRoot}".`,
+			`Git root "${absoluteGitRoot}" is outside the configured worktree "${config.worktreeRoot}". Run "repo-lib workspace list" to check the active workspace.`,
 			'PROJECT_OUTSIDE_WORKTREE',
 		);
 	}
@@ -147,9 +147,10 @@ export async function getProjectBoundaries(
 	relativePath: string,
 	signal?: AbortSignal,
 	registeredChildren?: readonly ProjectPaths[],
+	tracked?: Set<string>,
 ): Promise<ProjectPaths[]> {
 	const current = projectPaths(config, relativePath);
-	const indexed = await getGitlinkPaths({gitRoot: current.worktreePath}, signal);
+	const indexed = await getGitlinkPaths({gitRoot: current.worktreePath}, signal, tracked);
 	const boundaries = new Map(
 		(registeredChildren ?? getNestedProjects(config, relativePath)).map(project => [project.relativePath, project]),
 	);

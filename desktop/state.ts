@@ -1,13 +1,30 @@
-import {createHash} from 'node:crypto';
+import {hash} from 'node:crypto';
 import {lstat, readFile, unlink, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {replaceFileAtomic} from '../src/core/atomic-file.js';
 import {payloadPathIdentity} from '../src/core/path-policy.js';
-import {getConfigPath, type ProjectProfile, type ConfigPathOptions} from '../src/core/config.js';
-import {assertSafePath, fileState, sameFileState, type FileState} from '../src/core/filesystem.js';
+import {
+	activeConfig,
+	canonicalizePath,
+	getConfigPath,
+	workspaceRegistry,
+	workspaceSummary,
+	type ConfigFile,
+	type ConfigPathOptions,
+	type ProjectProfile,
+} from '../src/core/config.js';
+import {checkedPath, sameFileState, type FileState} from '../src/core/filesystem.js';
 import type {InstallReceipt} from './installer.js';
-import {isReleaseVersion} from './releases.js';
-import {commands, failureReasons, type FailureReason, type Workspace, type Outcome} from './contracts.js';
+import {isReleaseVersion, workspaceFormat} from './releases.js';
+import {
+	commands,
+	failureReasons,
+	type Command,
+	type Draft,
+	type FailureReason,
+	type Workspace,
+	type Outcome,
+} from './contracts.js';
 import {defaults, checkPreferences, record, validSession, type DesktopState, type SavedSession} from './preferences.js';
 
 interface Rectangle {
@@ -54,23 +71,59 @@ export function windowFrame(frame: Frame | null, [primary, ...others]: Rectangle
 	return {x, y, width, height, minWidth, minHeight};
 }
 
-const hash = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
-export function workspaceWithKeys(
-	{libraryRoot, worktreeRoot, projects}: Pick<Workspace, 'libraryRoot' | 'worktreeRoot' | 'projects'>,
-	usesProfiles = false,
-	profiles: readonly ProjectProfile[] = [],
-): Workspace {
-	const active = new Map(profiles.filter(p => p.active).map(p => [payloadPathIdentity(p.project), p.name]));
-	const key = hash(libraryRoot, worktreeRoot);
-	return {
+// Keep keys compatible with existing pins, sessions, encrypted drafts and review overrides.
+const identity = (...parts: string[]) => hash('sha256', JSON.stringify(parts), 'hex');
+export const profileKey = (id?: string) => (id ? identity(id) : '');
+// Keep inactive profile names and IDs in the main process, off the IPC snapshot.
+const profileRegistry = new WeakMap<Workspace, readonly ProjectProfile[]>();
+export function workspaceWithKeys(file: ConfigFile, previous?: Workspace | null): Workspace {
+	const {libraryRoot, worktreeRoot, projects, profiles = [], schemaVersion} = activeConfig(file);
+	const registry = workspaceRegistry(file);
+	const active = new Map(profiles.filter(p => p.active).map(p => [payloadPathIdentity(p.project), p]));
+	const key = identity(libraryRoot, worktreeRoot);
+	const unchanged =
+		previous?.key === key &&
+		previous.projects.length === projects.length &&
+		projects.every((project, index) => project === previous.projects[index]);
+	const workspace = {
+		name: registry.active,
+		workspaces: workspaceSummary(registry),
+		multiWorkspace: 'workspaces' in file,
 		libraryRoot,
 		worktreeRoot,
-		projects,
+		projects: unchanged ? previous.projects : [...projects],
 		key,
-		usesProfiles,
-		activeProfiles: projects.map(id => active.get(payloadPathIdentity(id)) ?? 'Shared'),
-		projectKeys: projects.map(project => hash(key, project)),
+		usesProfiles: schemaVersion === 2,
+		activeProfiles: projects.map(id => active.get(payloadPathIdentity(id))?.name ?? 'Shared'),
+		activeProfileKeys: projects.map(id => profileKey(active.get(payloadPathIdentity(id))?.id)),
+		projectKeys: unchanged ? previous.projectKeys : projects.map(project => identity(key, project)),
 	};
+	profileRegistry.set(workspace, profiles);
+	return workspace;
+}
+
+// A name can be reused after a rename. Bind the encrypted form to the original
+// root pair or profile IDs as well as the active workspace and project.
+export function draftScope(workspace: Workspace | null, {command, project, request}: Draft) {
+	const target = request && 'target' in request ? request.target : undefined;
+	if (command === 'workspace') {
+		if (!workspace) return;
+		if (!target) return '';
+		const entry = workspace.workspaces.find(item => item.name === target);
+		return entry && identity(entry.libraryRoot, entry.worktreeRoot);
+	}
+	if (!project) return '';
+	if (!workspace) return;
+	const name = workspace.activeProfiles[workspace.projects.indexOf(project)];
+	if (!name) return;
+	if (name === 'Shared' && !target) return name;
+	const key = payloadPathIdentity(project);
+	const profileId = (label: string) =>
+		profileRegistry.get(workspace)?.find(item => item.name === label && payloadPathIdentity(item.project) === key)?.id;
+	const activeId = name === 'Shared' ? '' : profileId(name);
+	const targetId = target ? profileId(target) : '';
+	if (activeId === undefined || targetId === undefined) return;
+	return identity(name, activeId, targetId);
 }
 
 // Reconstruct every log line from closed sets, even on reads. Paths, URLs, input,
@@ -151,6 +204,7 @@ function installReceipt(value: unknown): InstallReceipt | null {
 	if (
 		!record(value) ||
 		!isReleaseVersion(value.version) ||
+		(value.workspaceFormat !== undefined && value.workspaceFormat !== workspaceFormat) ||
 		typeof value.stamp !== 'string' ||
 		!/^[a-f0-9]{64}$/u.test(value.stamp) ||
 		typeof value.directory !== 'string' ||
@@ -165,7 +219,23 @@ function installReceipt(value: unknown): InstallReceipt | null {
 		!/^[a-zA-Z0-9]{6}$/u.test(name.slice(('Repo Lib ' + value.version + '-').length))
 	)
 		return null;
-	return {version: value.version, stamp: value.stamp, directory: value.directory};
+	return {
+		version: value.version,
+		stamp: value.stamp,
+		directory: value.directory,
+		...(value.workspaceFormat && {workspaceFormat: value.workspaceFormat}),
+	};
+}
+
+const mutating = commands.filter(command => !['list', 'compareAll', 'checkProject', 'repository'].includes(command));
+
+function encryptedDraft(value: unknown) {
+	return typeof value === 'string' &&
+		value.length > 0 &&
+		value.length <= 512 * 1024 &&
+		Buffer.from(value, 'base64').toString('base64') === value
+		? value
+		: null;
 }
 
 interface Stored {
@@ -178,6 +248,7 @@ interface Stored {
 	askedAboutUpdates: boolean;
 	pendingInstall: InstallReceipt | null;
 	encryptedDraft: string | null;
+	interrupted?: Command;
 }
 const initial = (): Stored => ({
 	version: 1,
@@ -190,6 +261,27 @@ const initial = (): Stored => ({
 	pendingInstall: null,
 	encryptedDraft: null,
 });
+const savedDefaults = storedSettings(defaults());
+const stateFields = [...Object.keys(initial()), ...Object.keys(savedDefaults), 'interrupted'];
+function unknownFields(value: unknown, allowed: readonly string[]) {
+	return record(value) && Object.keys(value).some(key => !allowed.includes(key));
+}
+// A launch event writes the whole file. Protect unfamiliar data before that
+// first write, otherwise a later removal could mistake it for our own state.
+function unsupportedState(data: Record<string, unknown>) {
+	return (
+		data.version !== 1 ||
+		unknownFields(data, stateFields) ||
+		unknownFields(data.preferences, Object.keys(savedDefaults.preferences)) ||
+		(record(data.preferences) &&
+			unknownFields(data.preferences.shortcuts, Object.keys(savedDefaults.preferences.shortcuts))) ||
+		unknownFields(data.navigation, Object.keys(savedDefaults.navigation)) ||
+		unknownFields(data.updates, Object.keys(savedDefaults.updates)) ||
+		unknownFields(data.frame, ['x', 'y', 'width', 'height', 'maximized']) ||
+		unknownFields(data.session, ['workspace', 'view', 'project', 'descending', 'page']) ||
+		unknownFields(data.pendingInstall, ['version', 'stamp', 'directory', 'workspaceFormat'])
+	);
+}
 const unavailable =
 	'Changes apply to this window only. Check free space and permissions in the app data folder, then try again.';
 const conflict =
@@ -199,9 +291,11 @@ const unreadable =
 
 export class DesktopStore {
 	private state = initial();
+	private draftOnDisk = false;
 	private warning = '';
-	private blocked = false;
+	private blocked: 'unsupported' | 'unreadable' | undefined;
 	private pending = Promise.resolve();
+	private scheduled = false;
 	private file: string;
 	private known: FileState | null | undefined;
 	private removed = false;
@@ -211,23 +305,36 @@ export class DesktopStore {
 	) {
 		this.file = path.join(root, 'repo-lib-desktop.json');
 	}
-	private async checkFile() {
+	private async checkFile(action: 'load' | 'write' | 'remove' = 'write') {
 		// An explicit REPO_LIB_CONFIG can point anywhere, including our JSON.
-		if (path.resolve(this.file).toLowerCase() === getConfigPath(this.options).toLowerCase()) throw new Error(conflict);
-		await assertSafePath(this.root, this.file);
-		const current = await fileState(this.file, 'destination');
-		if (this.known !== undefined && !sameFileState(this.known, current)) throw new Error('Desktop file changed.');
-		if (current && (await lstat(this.file)).nlink !== 1) throw new Error('Shared desktop file.');
+		const file = path.resolve(this.file).toLowerCase();
+		const config = getConfigPath(this.options);
+		if (file === config.toLowerCase() || file === (await canonicalizePath(config)).toLowerCase())
+			throw new Error(conflict);
+		const {entry} = await checkedPath(this.root, this.file, action === 'remove' ? {location: 'library'} : {});
+		const current = entry === 'missing' ? null : entry;
+		if (typeof current === 'string' || (current && current.nlink !== 1n)) throw new Error('Unsafe desktop file.');
+		if ((action !== 'load' || this.known !== undefined) && !sameFileState(this.known ?? null, current))
+			throw new Error('Desktop file changed.');
 		return current;
 	}
 	async load() {
 		try {
-			this.known = await this.checkFile();
+			this.known = await this.checkFile('load');
 			if (!this.known) return;
 			if (this.known.size > 4n * 1024n * 1024n) throw new Error();
 			const data: unknown = JSON.parse(await readFile(this.file, 'utf8'));
-			if (!record(data) || data.version !== 1 || typeof data.migrated !== 'boolean') throw new Error();
+			await this.checkFile();
+			if (!record(data)) throw new Error();
+			if (unsupportedState(data)) {
+				this.blocked = 'unsupported';
+				this.warning =
+					'The desktop file contains unsupported data. It was preserved. Changes apply to this window only.';
+				return;
+			}
+			if (typeof data.migrated !== 'boolean') throw new Error();
 			const preferences = loadSettings(data.preferences, data.navigation, data.updates);
+			const interrupted = mutating.find(command => command === data.interrupted);
 			this.state = {
 				version: 1,
 				preferences,
@@ -237,26 +344,29 @@ export class DesktopStore {
 				migrated: data.migrated,
 				askedAboutUpdates: data.askedAboutUpdates === true || preferences.automaticChecks,
 				pendingInstall: installReceipt(data.pendingInstall),
-				encryptedDraft:
-					typeof data.encryptedDraft === 'string' && data.encryptedDraft.length <= 512 * 1024
-						? data.encryptedDraft
-						: null,
+				encryptedDraft: encryptedDraft(data.encryptedDraft),
+				...(interrupted && {interrupted}),
 			};
+			this.draftOnDisk = !!this.state.encryptedDraft;
 		} catch (error) {
 			this.warning = error instanceof Error && error.message === conflict ? conflict : unreadable;
-			this.blocked = true;
+			this.blocked = 'unreadable';
 		}
 	}
 	// Before setup there are no workspace roots to identify a draft.
 	get setupKey() {
-		return hash('setup', getConfigPath(this.options));
+		return identity('setup', getConfigPath(this.options));
 	}
 	get encryptedDraft() {
 		return this.state.encryptedDraft;
 	}
+	get pendingDraftRemoval() {
+		return this.draftOnDisk && !this.state.encryptedDraft;
+	}
 	saveDraft(value: string | null) {
-		if (this.state.encryptedDraft === value) return this.pending;
-		this.state.encryptedDraft = value;
+		const draft = encryptedDraft(value);
+		if (this.state.encryptedDraft === draft && !this.warning) return this.pending;
+		this.state.encryptedDraft = draft;
 		return this.write();
 	}
 	get pendingInstall() {
@@ -312,31 +422,39 @@ export class DesktopStore {
 			(value.view !== 'library' && !current.projectKeys.includes(value.project))
 		)
 			return;
-		this.state.session = value;
+		this.state.session = {...value};
 		return this.write();
 	}
 	frameChanged(frame: Frame) {
 		if (!validFrame(frame)) return;
-		this.state.frame = frame;
+		this.state.frame = {...frame};
+		return this.write();
+	}
+	// A crash leaves only the operation name. An editable draft, if any, is
+	// protected separately and neither record supplies selections or approvals.
+	get interrupted() {
+		return this.state.interrupted;
+	}
+	begin(command: Command) {
+		if (!mutating.includes(command)) return this.pending;
+		this.state.interrupted = command;
+		return this.write();
+	}
+	acknowledge() {
+		if (!this.state.interrupted) return this.pending;
+		delete this.state.interrupted;
 		return this.write();
 	}
 	note(action: Action, result: Diagnostic['result'], reason?: FailureReason) {
 		const entry = {at: Date.now(), action, result, ...(reason && {reason})};
 		if (!diagnostic(entry)) return;
+		if (action === this.state.interrupted) delete this.state.interrupted;
 		this.state.log = [...this.state.log.slice(1 - maxEvents), entry];
 		return this.write();
 	}
 	async reset() {
-		this.blocked = false;
-		this.state = {
-			...initial(),
-			migrated: true,
-			askedAboutUpdates: this.state.askedAboutUpdates,
-			pendingInstall: this.state.pendingInstall,
-			encryptedDraft: this.state.encryptedDraft,
-			log: this.state.log,
-			frame: this.frame,
-		};
+		if (this.blocked === 'unreadable') this.blocked = undefined;
+		this.state = {...this.state, preferences: defaults(), session: null, migrated: true};
 		await this.note('resetPreferences', 'completed');
 		return this.current;
 	}
@@ -344,8 +462,13 @@ export class DesktopStore {
 		this.state.log = [];
 		return this.write();
 	}
-	flush() {
-		return this.pending;
+	async flush() {
+		// A final resize or draft can arrive while shutdown awaits an earlier save.
+		let last;
+		do {
+			last = this.pending;
+			await last;
+		} while (last !== this.pending);
 	}
 	// Serialize the confirmation with preference writes, including late resize
 	// events during shutdown. Removing a profile never means deleting its folder.
@@ -353,11 +476,12 @@ export class DesktopStore {
 		const removing = this.pending.then(async () => {
 			try {
 				if (this.blocked || this.warning || this.removed) throw new Error();
-				if (!this.known || !(await this.checkFile())) return false;
+				if (!(await this.checkFile('remove'))) return false;
 				if (!(await confirm())) return false;
-				await this.checkFile();
+				await this.checkFile('remove');
 				await unlink(this.file);
 				this.removed = true;
+				this.draftOnDisk = false;
 				return true;
 			} catch {
 				throw new Error(
@@ -372,18 +496,36 @@ export class DesktopStore {
 		return removing;
 	}
 	private write() {
-		if (this.blocked) return this.pending;
+		// Coalesce until the snapshot. Changes during replacement queue one
+		// more write behind it, in the same sequence as removal confirmations.
+		if (this.blocked || this.removed || this.scheduled) return this.pending;
+		this.scheduled = true;
 		this.pending = this.pending.then(async () => {
+			this.scheduled = false;
 			if (this.removed) return;
 			try {
-				await this.checkFile();
+				const hasDraft = !!this.state.encryptedDraft;
 				const data = JSON.stringify({...this.state, ...storedSettings(this.preferences)});
 				if (Buffer.byteLength(data) > 4 * 1024 * 1024) throw new Error();
+				await this.checkFile();
+				let staged: FileState | undefined;
 				await replaceFileAtomic(this.file, async temp => {
 					await writeFile(temp, data, {mode: 0o600, flag: 'wx'});
+					staged = await lstat(temp, {bigint: true});
 					await this.checkFile();
 				});
-				this.known = await fileState(this.file, 'destination');
+				// A rename can change ctime. Never adopt an unrelated replacement
+				// as the file we may subsequently update or delete.
+				const saved = await lstat(this.file, {bigint: true});
+				if (
+					!staged ||
+					!saved.isFile() ||
+					saved.nlink !== 1n ||
+					!sameFileState({...staged, ctimeNs: saved.ctimeNs}, saved)
+				)
+					throw new Error('Desktop file changed.');
+				this.known = saved;
+				this.draftOnDisk = hasDraft;
 				this.warning = '';
 			} catch (error) {
 				this.warning = error instanceof Error && error.message === conflict ? conflict : unavailable;

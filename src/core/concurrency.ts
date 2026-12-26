@@ -41,3 +41,16 @@ export async function mapConcurrent<T, R>(
 	signal?.throwIfAborted();
 	return results;
 }
+
+/** Concurrent siblings can share a read, but the next request must see fresh state. */
+export function sharePending<K, V>() {
+	const pending = new Map<K, Promise<V>>();
+	return (key: K, read: () => Promise<V>) => {
+		let result = pending.get(key);
+		if (!result) {
+			result = read().finally(() => pending.delete(key));
+			pending.set(key, result);
+		}
+		return result;
+	};
+}

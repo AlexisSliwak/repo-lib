@@ -10,13 +10,19 @@ vi.mock('../src/core/git.js', async importOriginal => {
 	const actual = await importOriginal<typeof import('../src/core/git.js')>();
 	return {
 		...actual,
-		getTrackedFileSet: async (...args: Parameters<typeof actual.getTrackedFileSet>) => {
-			if (failures.reader === 'index') throw new Error('fresh index unavailable');
-			return actual.getTrackedFileSet(...args);
-		},
 		getGitlinkPaths: async (...args: Parameters<typeof actual.getGitlinkPaths>) => {
-			if (failures.reader === 'boundaries') throw new Error('fresh boundaries unavailable');
+			if (failures.reader === 'index') throw new Error('fresh index unavailable');
 			return actual.getGitlinkPaths(...args);
+		},
+	};
+});
+vi.mock('../src/core/projects.js', async importOriginal => {
+	const actual = await importOriginal<typeof import('../src/core/projects.js')>();
+	return {
+		...actual,
+		getProjectBoundaries: async (...args: Parameters<typeof actual.getProjectBoundaries>) => {
+			if (failures.reader === 'boundaries') throw new Error('fresh boundaries unavailable');
+			return actual.getProjectBoundaries(...args);
 		},
 	};
 });

@@ -126,6 +126,53 @@ describe('WorkflowApp', () => {
 		expect(await waitForFrame(instance.frames, /first:second/u)).toContain('first:second');
 	});
 
+	it('keeps placeholder examples out of submitted values and preserves the safe confirmation default', async () => {
+		const answers: (string | boolean)[] = [];
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					answers.push(await ui.text('New name', 'Example', {initial: ''}));
+					answers.push(await ui.text('Edit name', 'Example', {initial: 'Current'}));
+					answers.push(await ui.confirm('Proceed?', 'Export backup'));
+					ui.info('Finished');
+				}}
+			/>,
+		);
+		expect(await waitForInputFrame(instance.frames, /New name/u)).toContain('Example');
+		instance.stdin.write('\r');
+		expect(await waitForInputFrame(instance.frames, /Edit name/u)).toContain('Current');
+		instance.stdin.write('\r');
+		const frame = await waitForInputFrame(instance.frames, /Proceed\?/u);
+		expect(frame).toContain('Export backup');
+		expect(frame).toMatch(/Enter.*No/u);
+		instance.stdin.write('\r');
+		await waitForFrame(instance.frames, /Finished/u);
+		expect(answers).toEqual(['', 'Current', false]);
+	});
+
+	it.each(['text', 'select', 'confirm'] as const)('cancels the %s prompt on Escape without answering', async kind => {
+		const answers: unknown[] = [];
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					const result =
+						kind === 'select'
+							? await ui.select('Question', [{label: 'Option', value: 'item'}])
+							: await ui[kind]('Question');
+					answers.push(result);
+				}}
+			/>,
+		);
+		const frame = await waitForInputFrame(instance.frames, /Question/u);
+		expect(frame).toContain('Esc');
+		if (kind === 'select') expect(frame).toMatch(/↑.*↓.*Enter/u);
+		instance.stdin.write('\u001b');
+		await waitForFrame(instance.frames, /Cancelled/u);
+		expect(answers).toEqual([]);
+	});
+
 	it('cancels a busy operation and does not report success', async () => {
 		let finish!: () => void;
 		const instance = render(

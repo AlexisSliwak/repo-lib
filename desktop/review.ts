@@ -1,5 +1,6 @@
 import type {SyncReview} from '../src/core/workflows.js';
 import type {Preview} from './contracts.js';
+import {searchKey, searchTerms} from './catalog.js';
 import {diffText, splitRows, type DiffLine, type TextDiff} from './diff.js';
 import {
 	button,
@@ -8,6 +9,9 @@ import {
 	node,
 	escapeControl,
 	visiblePath,
+	paginate,
+	searchInput,
+	size,
 	iconButton,
 	syncButton,
 	transientDialog,
@@ -46,6 +50,8 @@ function lineCell(line: DiffLine | undefined, side: 'old' | 'new' | 'both', show
 
 function renderLines(diff: TextDiff, layout: Layout) {
 	const body = group('diff-code ' + layout.toLowerCase());
+	if (diff.hunks.some(hunk => hunk.lines.some(line => (line.oldNumber ?? 0) > 9999 || (line.newNumber ?? 0) > 9999)))
+		body.classList.add('wide-line-numbers');
 	const changes = document.createDocumentFragment();
 	for (const hunk of diff.hunks) {
 		changes.append(node('div', 'diff-hunk', hunk.header));
@@ -63,11 +69,97 @@ function renderLines(diff: TextDiff, layout: Layout) {
 	return body;
 }
 
-export function size(bytes: number | null) {
-	if (bytes === null) return 'No file';
-	if (bytes < 1024) return `${bytes} B`;
-	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-	return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+function diffViewer(scope: HTMLElement, body: HTMLElement, layout: Layout) {
+	const layouts = group('diff-layout');
+	layouts.setAttribute('role', 'group');
+	layouts.setAttribute('aria-label', 'Diff layout');
+	const position = node('span', 'diff-position');
+	position.setAttribute('role', 'status');
+	let diff: TextDiff | null = null;
+	let headings: HTMLElement[] = [];
+	let current = 0;
+	let lastScroll = 0;
+	const highlight = (index: number) => {
+		headings[current]?.removeAttribute('aria-current');
+		current = (index + headings.length) % headings.length;
+		headings[current]!.setAttribute('aria-current', 'true');
+		position.textContent = `${current + 1} / ${headings.length}`;
+	};
+	const jump = (index: number) => {
+		if (headings.length < 2) return;
+		highlight(index);
+		// Scroll only the diff. The file list and the outer approval dialog have their own scroll positions.
+		body.scrollTop += headings[current]!.getBoundingClientRect().top - body.getBoundingClientRect().top;
+		lastScroll = body.scrollTop;
+	};
+	body.addEventListener('scroll', () => {
+		if (headings.length < 2 || body.scrollTop === lastScroll) return;
+		lastScroll = body.scrollTop;
+		const top = body.getBoundingClientRect().top + 1;
+		let index = current;
+		if (lastScroll + body.clientHeight >= body.scrollHeight - 1) index = headings.length - 1;
+		else {
+			while (index > 0 && headings[index]!.getBoundingClientRect().top > top) index--;
+			while (index + 1 < headings.length && headings[index + 1]!.getBoundingClientRect().top <= top) index++;
+		}
+		if (index !== current) highlight(index);
+	});
+	const previous = iconButton('Previous change', 'back', () => jump(current - 1));
+	const next = iconButton('Next change', 'right', () => jump(current + 1));
+	previous.title += ' (Shift+F7)';
+	next.title += ' (F7)';
+	previous.setAttribute('aria-keyshortcuts', 'Shift+F7');
+	next.setAttribute('aria-keyshortcuts', 'F7');
+	const navigation = group('diff-jump', previous, position, next);
+	navigation.setAttribute('role', 'group');
+	navigation.setAttribute('aria-label', 'Changes in this file');
+	const tools = group('diff-tools', navigation, layouts);
+	tools.hidden = true;
+	scope.addEventListener('keydown', event => {
+		if (
+			event.key !== 'F7' ||
+			event.isComposing ||
+			event.altKey ||
+			event.metaKey ||
+			event.ctrlKey ||
+			headings.length < 2 ||
+			(event.target instanceof HTMLInputElement && event.target.type === 'search')
+		)
+			return;
+		event.preventDefault();
+		jump(current + (event.shiftKey ? -1 : 1));
+	});
+	const draw = () => {
+		headings = [];
+		tools.hidden = !diff?.hunks.length;
+		body.scrollTop = 0;
+		if (!diff?.hunks.length) return;
+		for (const item of layouts.querySelectorAll('button'))
+			item.setAttribute('aria-pressed', String(item.textContent === layout));
+		body.replaceChildren(renderLines(diff, layout));
+		navigation.hidden = diff.hunks.length < 2;
+		if (!navigation.hidden) {
+			headings = [...body.querySelectorAll<HTMLElement>('.diff-hunk')];
+			jump(current);
+		}
+	};
+	for (const mode of ['Unified', 'Split'] as const)
+		layouts.append(
+			button(mode, () => {
+				if (layout === mode) return;
+				layout = mode;
+				draw();
+			}),
+		);
+	return {
+		tools,
+		show(value: TextDiff | null) {
+			diff = value;
+			current = 0;
+			position.textContent = '';
+			draw();
+		},
+	};
 }
 
 export function reviewPanel(
@@ -140,7 +232,7 @@ export function reviewPanel(
 	);
 	const count = all.length;
 	const overview = group('review-overview', node('h3', '', fixed ? 'Changes to apply together' : 'Selected changes'));
-	const tallies = groups
+	const sections = groups
 		.filter(item => item.paths.length)
 		.map(({action, title, paths}) => {
 			const amount = node('strong');
@@ -152,34 +244,50 @@ export function reviewPanel(
 					amount,
 				),
 			);
-			return {paths, amount};
+			const check = node('input');
+			check.type = 'checkbox';
+			const counter = node('span', 'group-count');
+			const selectedCount = paths.reduce((sum, path) => sum + Number(included.has(path)), 0);
+			let normalized: string[] | undefined;
+			const filterPaths = (terms: string[], selectedOnly: boolean) => {
+				const keys = terms.length && (normalized ??= paths.map(file => searchKey(labelFor(file))));
+				if (!keys && !selectedOnly) return paths;
+				return paths.filter(
+					(file, index) =>
+						(!selectedOnly || included.has(file)) && (!keys || terms.every(term => keys[index]!.includes(term))),
+				);
+			};
+			return {
+				action,
+				title,
+				paths,
+				amount,
+				check,
+				counter,
+				selectedCount,
+				filterPaths,
+				matches: paths,
+				matchingChecked: 0,
+				page: 0,
+			};
 		});
 	overview.append(group('preview-hint', icon('hide'), 'Choose a filename to view its private contents.'));
 	const updateOverview = () => {
-		for (const {paths, amount} of tallies) {
-			const total = paths.length;
-			const n = included.size === count ? total : paths.reduce((sum, path) => sum + Number(included.has(path)), 0);
-			amount.textContent = fixed ? String(total) : n + ' of ' + total;
-		}
+		for (const {paths, amount, selectedCount} of sections)
+			amount.textContent = fixed ? String(paths.length) : selectedCount + ' of ' + paths.length;
 	};
 	const list = group('change-files');
-	const nav = group(
-		'diff-nav',
-		group('diff-toolbar', node('h3', '', 'Changed files'), node('span', 'count', String(count))),
-	);
+	const matchCount = node('span', 'count');
+	matchCount.setAttribute('role', 'status');
+	const nav = group('diff-nav', group('diff-toolbar', node('h3', '', 'Changed files'), matchCount));
 	nav.setAttribute('role', 'navigation');
 	nav.setAttribute('aria-label', 'Changed files');
 	const title = node('h3', 'diff-filename', 'File diff');
 	const stats = group('diff-stats');
-	const controls = group('diff-layout');
-	controls.setAttribute('role', 'group');
-	controls.setAttribute('aria-label', 'Diff layout');
-	const header = group('diff-toolbar', icon('file'), title, stats, controls);
+	const header = group('diff-toolbar', icon('file'), title, stats);
 	const clearPreview = () => {
 		ticket++;
 		selected = undefined;
-		preview = undefined;
-		diff = null;
 		paint();
 	};
 	const hide = iconButton('Hide file contents', 'hide', () => {
@@ -188,7 +296,6 @@ export function reviewPanel(
 		clearPreview();
 		row?.focus();
 	});
-	header.append(hide);
 	const sides = group('diff-sides');
 	const body = group('diff-content');
 	body.tabIndex = 0;
@@ -196,6 +303,8 @@ export function reviewPanel(
 	body.setAttribute('aria-label', 'File differences');
 	const detail = group('diff-detail', header, sides, body);
 	const panel = group('review-panel', roots, group('diff-workspace', nav, detail));
+	const viewer = diffViewer(panel, body, preferences.layout);
+	header.append(viewer.tools, hide);
 	if (plan.profileChange)
 		panel.prepend(group('profile-review', icon('layers'), node('strong', '', plan.profileChange.explanation)));
 	if (plan.notice) panel.prepend(node('p', 'profile-review', plan.notice));
@@ -212,20 +321,13 @@ export function reviewPanel(
 					: 'This file or its scope changed. Nothing is checked. Review the new plan or cancel.',
 			),
 		);
-	const buttons = new Map<Layout, HTMLButtonElement>();
-	let layout: Layout = preferences.layout;
 	let selected: {file: string; action: Action} | undefined;
-	let preview: Preview | undefined;
-	let diff: TextDiff | null = null;
 	let ticket = 0;
-	const paint = () => {
-		for (const [key, control] of buttons) {
-			control.setAttribute('aria-pressed', String(key === layout));
-			control.disabled = !diff?.hunks.length;
-		}
+	const paint = (preview?: Preview) => {
+		const diff = preview?.kind === 'text' ? diffText(preview.before, preview.after) : null;
 		header.hidden = !selected;
 		body.setAttribute('aria-label', selected ? 'File differences' : 'Review summary');
-		body.scrollTop = 0;
+		viewer.show(diff);
 		if (!selected) {
 			title.textContent = '';
 			title.removeAttribute('title');
@@ -259,8 +361,7 @@ export function reviewPanel(
 				),
 			);
 		}
-		if (diff?.hunks.length) body.replaceChildren(renderLines(diff, layout));
-		else {
+		if (!diff?.hunks.length) {
 			let message: string;
 			if (!preview) message = 'Loading file differences…';
 			else if (preview.kind === 'unavailable') message = 'File unavailable or changed. Cancel and start a new review.';
@@ -271,28 +372,16 @@ export function reviewPanel(
 			body.replaceChildren(group('diff-empty', icon('file'), node('p', '', message)));
 		}
 	};
-	for (const mode of ['Unified', 'Split'] as const) {
-		const control = button(mode, () => {
-			layout = mode;
-			paint();
-		});
-		buttons.set(mode, control);
-		controls.append(control);
-	}
 	paint();
 	const select = async (file: string, action: Action, clicked: HTMLButtonElement) => {
 		const current = ++ticket;
 		list.querySelector('[aria-current]')?.removeAttribute('aria-current');
 		clicked.setAttribute('aria-current', 'true');
 		selected = {file, action};
-		preview = undefined;
-		diff = null;
 		paint();
 		const loaded = await read(file).catch((): Preview => ({kind: 'unavailable'}));
 		if (ticket !== current || !panel.isConnected) return;
-		preview = loaded;
-		diff = loaded.kind === 'text' ? diffText(loaded.before, loaded.after) : null;
-		paint();
+		paint(loaded);
 	};
 	const bulk = node('input');
 	bulk.type = 'checkbox';
@@ -300,7 +389,7 @@ export function reviewPanel(
 	const bulkLabel = node('label', 'review-bulk');
 	bulkLabel.append(bulk, bulkText);
 	let selectedOnly = false;
-	const filter = node('input', 'text-input diff-filter');
+	const filter = searchInput('Filter files…', 'Filter changed files', 'text-input diff-filter');
 	const hidden = node('span', 'hidden-selection');
 	hidden.setAttribute('role', 'status');
 	const toggle = button(
@@ -310,11 +399,24 @@ export function reviewPanel(
 			filter.value = '';
 			toggle.setAttribute('aria-pressed', String(selectedOnly));
 			toggle.textContent = selectedOnly ? 'Show all' : 'Show selected';
-			renderFiles('');
+			renderFiles();
 		},
 		'small link',
 	);
-	const selectionTools = group('selection-tools', hidden, toggle);
+	const narrow = button(
+		'Deselect others',
+		() => {
+			// Only remove checkmarks outside the filter. A match on another page still belongs to the result.
+			const keep = sections.flatMap(section => section.matches).filter(file => included.has(file));
+			included.clear();
+			for (const file of keep) included.add(file);
+			for (const section of sections) section.selectedCount = section.matchingChecked;
+			updateSelection();
+			filter.focus();
+		},
+		'small link',
+	);
+	const selectionTools = group('selection-tools', hidden, narrow, toggle);
 	const visibleCount = () => {
 		const outside = included.size - list.querySelectorAll('.review-paths input:checked').length;
 		hidden.textContent = outside ? outside + ' selected out of view' : '';
@@ -324,55 +426,92 @@ export function reviewPanel(
 	const checkPreview = () => {
 		if (selected && !list.querySelector('[aria-current]')) clearPreview();
 	};
-	let matching: string[] = [];
-	let matchingChecked = 0;
+	const mark = (box: HTMLInputElement, checked: number, length: number) => {
+		box.disabled = !length;
+		box.checked = length > 0 && checked === length;
+		box.indeterminate = checked > 0 && checked < length;
+	};
 	const updateSelection = () => {
-		bulk.disabled = matching.length === 0;
-		bulk.checked = matching.length > 0 && matchingChecked === matching.length;
-		bulk.indeterminate = matchingChecked > 0 && matchingChecked < matching.length;
+		let total = 0;
+		let checked = 0;
+		for (const {matches, matchingChecked, check, counter} of sections) {
+			total += matches.length;
+			checked += matchingChecked;
+			mark(check, matchingChecked, matches.length);
+			counter.textContent =
+				fixed || sections.length === 1 ? String(matches.length) : matchingChecked + ' / ' + matches.length;
+		}
+		mark(bulk, checked, total);
+		matchCount.textContent = total === count ? String(count) : total + ' / ' + count;
+		matchCount.setAttribute('aria-label', `${total} of ${count} changed files match`);
+		const outside = included.size - checked;
+		narrow.hidden = !checked || !outside;
+		narrow.title = `Uncheck ${outside} outside this filter. Keep checked matches on every page.`;
 		if (!selected) updateOverview();
 		visibleCount();
 		onSelection(included.size);
 	};
-	bulk.onchange = () => {
-		for (const file of matching) {
-			if (bulk.checked) included.add(file);
-			else included.delete(file);
+	const setMatching = (scope: typeof sections, checked: boolean) => {
+		for (const section of scope) {
+			for (const file of section.matches) {
+				if (checked) included.add(file);
+				else included.delete(file);
+			}
+			const next = checked ? section.matches.length : 0;
+			section.selectedCount += next - section.matchingChecked;
+			section.matchingChecked = next;
 		}
 		if (selectedOnly) {
-			renderFiles(filter.value.toLowerCase());
+			renderFiles(false);
+			toggle.focus();
 			return;
 		}
-		matchingChecked = bulk.checked ? matching.length : 0;
-		for (const box of list.querySelectorAll<HTMLInputElement>('input[type=checkbox]'))
+		for (const box of list.querySelectorAll<HTMLInputElement>('.review-paths input'))
 			box.checked = included.has(box.value);
 		updateSelection();
 	};
-	const renderFiles = (query: string) => {
+	bulk.onchange = () => setMatching(sections, bulk.checked);
+	const renderFiles = (reset = true) => {
+		const terms = searchTerms(filter.value);
+		const filtering = terms.length > 0 || selectedOnly;
 		list.replaceChildren();
-		matching = [];
-		matchingChecked = 0;
-		bulkText.textContent = query ? 'Select matching files' : 'Select all files';
-		for (const {action, paths, title: heading} of groups) {
-			const filtered = paths.filter(
-				file => (!selectedOnly || included.has(file)) && (!query || labelFor(file).toLowerCase().includes(query)),
-			);
+		if (reset) list.scrollTop = 0;
+		bulkText.textContent = filtering ? 'Select matching files' : 'Select all files';
+		for (const section of sections) {
+			const {action, paths, title: heading, check, counter} = section;
+			const filtered = section.filterPaths(terms, selectedOnly);
+			section.matches = filtered;
+			section.matchingChecked =
+				filtered === paths
+					? section.selectedCount
+					: filtered.reduce((sum, file) => sum + Number(included.has(file)), 0);
 			if (!filtered.length) continue;
-			for (const file of filtered) {
-				matching.push(file);
-				if (included.has(file)) matchingChecked++;
+			const header = group('review-heading', node('h3', '', heading), counter);
+			if (!fixed && sections.length > 1) {
+				check.setAttribute('aria-label', bulkText.textContent + ' · ' + heading);
+				check.title = 'Change the selection for this group across all matching pages.';
+				check.onchange = () => setMatching([section], check.checked);
+				header.prepend(check);
 			}
 			const rows = node('ul', 'review-paths');
-			const section = group(
-				'review-group',
-				group('review-heading', node('h3', '', heading), node('span', 'group-count', String(filtered.length))),
-				rows,
-			);
+			const files = group('review-group', header, rows);
 			const pager = group('pager');
 			const pageSize = 50;
-			let page = target && !query ? Math.max(0, Math.floor(filtered.indexOf(focus.file) / pageSize)) : 0;
+			const pages = Math.ceil(filtered.length / pageSize);
+			if (reset)
+				section.page = target && !terms.length ? Math.max(0, Math.floor(filtered.indexOf(focus.file) / pageSize)) : 0;
+			else section.page = Math.min(section.page, pages - 1);
+			const changePage = (by: number) => {
+				section.page += by;
+				update();
+				checkPreview();
+				visibleCount();
+				header.scrollIntoView({block: 'start'});
+				rows.querySelector<HTMLElement>('input,button')?.focus({preventScroll: true});
+			};
 			const update = () => {
 				rows.replaceChildren();
+				const page = section.page;
 				for (const file of filtered.slice(page * pageSize, (page + 1) * pageSize)) {
 					const label = labelFor(file);
 					const row = button(label, () => void select(file, action, row), 'diff-file ' + action, 'file');
@@ -388,12 +527,15 @@ export function reviewPanel(
 					box.onchange = () => {
 						if (box.checked) included.add(file);
 						else included.delete(file);
+						section.selectedCount += box.checked ? 1 : -1;
+						section.matchingChecked += box.checked ? 1 : -1;
 						if (selectedOnly) {
-							renderFiles(query);
-							toggle.focus();
+							const index = [...list.querySelectorAll('.review-paths input')].indexOf(box);
+							renderFiles(false);
+							const remaining = list.querySelectorAll<HTMLInputElement>('.review-paths input');
+							(remaining[index] ?? remaining[remaining.length - 1] ?? toggle).focus();
 							return;
 						}
-						matchingChecked += box.checked ? 1 : -1;
 						updateSelection();
 					};
 					const item = node('li');
@@ -401,49 +543,49 @@ export function reviewPanel(
 					else item.append(box, row);
 					rows.append(item);
 				}
-				visibleCount();
-				pager.replaceChildren();
-				if (filtered.length <= pageSize) return;
-				const prev = button(
-					'Previous',
-					() => {
-						page--;
-						update();
-						checkPreview();
-					},
-					'small',
-				);
-				const next = button(
-					'Next',
-					() => {
-						page++;
-						update();
-						checkPreview();
-					},
-					'small',
-				);
-				prev.disabled = !page;
-				next.disabled = (page + 1) * pageSize >= filtered.length;
-				pager.append(prev, node('span', '', `${page + 1} / ${Math.ceil(filtered.length / pageSize)}`), next);
+				paginate(pager, page, pages, changePage);
 			};
 			update();
-			if (filtered.length > pageSize) section.append(pager);
-			list.append(section);
+			if (pages > 1) files.append(pager);
+			list.append(files);
 		}
-		if (!list.childElementCount) list.append(node('p', 'diff-empty', 'No matching files.'));
+		if (!list.childElementCount) {
+			const message =
+				selectedOnly && !included.size ? 'Nothing selected. Choose Show all to include files.' : 'No matching files.';
+			list.append(node('p', 'diff-empty', message));
+		}
 		checkPreview();
 		updateSelection();
 	};
 	if (count > 8) {
-		filter.type = 'search';
-		filter.placeholder = 'Filter files…';
-		filter.setAttribute('aria-label', 'Filter changed files');
-		filter.oninput = () => renderFiles(filter.value.toLowerCase());
+		filter.title = 'Match words from a path or profile in any order. Press Down to focus the first match.';
+		filter.oninput = () => renderFiles();
+		filter.onkeydown = event => {
+			if (event.isComposing || event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return;
+			if (event.key === 'Escape' && filter.value) {
+				event.preventDefault();
+				filter.value = '';
+				renderFiles();
+			} else if (event.key === 'ArrowDown') {
+				event.preventDefault();
+				list.querySelector<HTMLElement>('.review-paths input, .diff-file')?.focus();
+			}
+		};
 		nav.append(filter);
 	}
-	renderFiles('');
+	renderFiles();
 	if (!fixed) nav.append(bulkLabel);
 	nav.append(list);
+	// The dialog attaches the panel synchronously. Reveal a comparison target without opening it or moving focus.
+	if (target)
+		queueMicrotask(() => {
+			const row = list.querySelector('.focused-file');
+			if (!row?.isConnected) return;
+			const frame = list.getBoundingClientRect();
+			const bounds = row.getBoundingClientRect();
+			if (bounds.top < frame.top || bounds.bottom > frame.bottom)
+				list.scrollTop += bounds.top - frame.top - Math.max(0, (frame.height - bounds.height) / 2);
+		});
 	return {panel, selectionTools: fixed || count < 2 ? undefined : selectionTools, selectedFiles: () => [...included]};
 }
 
@@ -464,13 +606,11 @@ export function openComparison(
 		group('compare-title', node('span', 'label', 'Read-only comparison · ' + scope), node('h2', '', visiblePath(file))),
 		close,
 	);
-	const controls = group('diff-layout');
 	const info = group('diff-stats');
-	controls.setAttribute('role', 'group');
-	controls.setAttribute('aria-label', 'Diff layout');
-	const title = group('diff-toolbar', node('h3', '', 'File differences'), info, controls);
 	const sides = group('diff-sides');
 	const body = group('diff-content', node('p', 'diff-empty', 'Comparing the saved and local copies…'));
+	const viewer = diffViewer(dialog, body, layout);
+	const title = group('diff-toolbar', node('h3', '', 'File differences'), info, viewer.tools);
 	body.tabIndex = 0;
 	body.setAttribute('role', 'region');
 	body.setAttribute('aria-label', 'File differences');
@@ -517,19 +657,7 @@ export function openComparison(
 			const diff = preview.kind === 'text' ? diffText(preview.before, preview.after) : null;
 			if (diff?.hunks.length) {
 				info.append(node('span', 'plus-lines', '+' + diff.added), node('span', 'minus-lines', '−' + diff.removed));
-				const draw = () => {
-					for (const item of controls.querySelectorAll('button'))
-						item.setAttribute('aria-pressed', String(item.textContent === layout));
-					body.replaceChildren(renderLines(diff, layout));
-				};
-				for (const mode of ['Unified', 'Split'] as const)
-					controls.append(
-						button(mode, () => {
-							layout = mode;
-							draw();
-						}),
-					);
-				draw();
+				viewer.show(diff);
 			} else {
 				const message =
 					preview.kind === 'binary'

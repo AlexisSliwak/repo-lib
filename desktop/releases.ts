@@ -3,6 +3,7 @@ import {open} from 'node:fs/promises';
 import {record, type Channel} from './preferences.js';
 
 export const repository = 'https://github.com/AlexisSliwak/repo-lib';
+export const workspaceFormat = 'repo-lib-workspaces-1';
 const api = 'https://api.github.com/repos/AlexisSliwak/repo-lib/releases';
 const releaseHosts = new Set(['github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com']);
 const stableVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
@@ -18,6 +19,9 @@ interface Asset {
 export interface Release {
 	version: string;
 	channel: Channel;
+	workspaceFormat?: typeof workspaceFormat;
+	/** Workspace compatibility at check time. Explicit actions recheck the live configuration. */
+	blocked?: boolean;
 	archive: Asset;
 	sums: Asset;
 	notes: string;
@@ -109,10 +113,13 @@ function checkedAsset(assets: unknown[], version: string, name: string, max: num
 // download table removed. Action URLs always come from checkedAsset.
 function releaseNotes(body: unknown) {
 	if (typeof body !== 'string') return '';
-	const text = body.slice(0, 64000).replace(/\r\n?/gu, '\n');
+	const text = body
+		.slice(0, 64000)
+		.replace(/\r\n?/gu, '\n')
+		.replace(/<!--[\s\S]*?(?:-->|$)/gu, '');
 	const changes = text.split(/^## (?:In this nightly|What[’']s new)\s*$/imu)[1];
-	const notes = changes ?? text.replace(/^## Desktop installers$[\s\S]*?(?=^## |(?![\s\S]))/gmu, '');
-	return notes
+	return (changes ?? text)
+		.replace(/^## Desktop installers$[\s\S]*?(?=^## |(?![\s\S]))/gmu, '')
 		.replace(/[\p{Cf}\p{Cc}]/gu, ch => (ch === '\n' ? ch : ' '))
 		.replace(/\[([^\]\n]{1,200})\]\([^)\n]{1,2048}\)/gu, '$1')
 		.replace(/\*\*|`/gu, '')
@@ -209,7 +216,7 @@ export async function latestRelease(
 			.filter(r => r !== undefined)
 			.sort((a, b) => b.published - a.published)[0];
 		if (selected) {
-			const {version, assets} = selected;
+			const {version, assets, body} = selected;
 			if (!Array.isArray(assets)) break;
 			const archive = checkedAsset(assets, version, platformAsset(version, platform, arch), 512 * 1024 * 1024);
 			const sums = checkedAsset(assets, version, 'SHA256SUMS', 64 * 1024);
@@ -226,7 +233,15 @@ export async function latestRelease(
 				if (assets.some(asset => record(asset) && asset.name === name))
 					installers.push({...checkedAsset(assets, version, name, 512 * 1024 * 1024), format});
 			}
-			return {version, channel, archive, sums, installers, notes: releaseNotes(selected.body)};
+			return {
+				version,
+				channel,
+				archive,
+				sums,
+				installers,
+				notes: releaseNotes(body),
+				...(typeof body === 'string' && body.includes(`<!-- ${workspaceFormat} -->`) && {workspaceFormat}),
+			};
 		}
 		if (channel === 'Stable' || releases.length < 100) break;
 	}

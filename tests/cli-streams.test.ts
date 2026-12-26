@@ -8,6 +8,8 @@ vi.mock('../src/ui/workflow-app.js', () => ({WorkflowApp: () => null}));
 vi.mock('../src/core/workflows.js', async importOriginal => ({
 	...(await importOriginal<typeof import('../src/core/workflows.js')>()),
 	initWorkflow: async (ui: WorkflowUi) => ui.confirm('Continue?'),
+	workspaceWorkflow: async (ui: WorkflowUi) => ui.success('Workspace updated'),
+	inspectProjectWorkflow: async () => ({rows: [], profile: {current: 'Shared', overrides: []}}),
 	listWorkflow: async (ui: WorkflowUi) => {
 		ui.info('first');
 		ui.info('second');
@@ -31,8 +33,8 @@ afterEach(() => {
 	vi.resetModules();
 });
 
-async function run(command: string, inputTerminal: boolean, outputTerminal: boolean) {
-	process.argv = ['node', 'repo-lib', command];
+async function run(command: string, inputTerminal: boolean, outputTerminal: boolean, ...args: string[]) {
+	process.argv = ['node', 'repo-lib', command, ...args];
 	Object.defineProperty(process.stdin, 'isTTY', {configurable: true, value: inputTerminal});
 	Object.defineProperty(process.stdout, 'isTTY', {configurable: true, value: outputTerminal});
 	const output: string[] = [];
@@ -63,6 +65,34 @@ it('enables visible Ink prompts when both terminal streams are attached', async 
 	await run('init', true, true);
 	expect(render).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({interactive: true}));
 	expect(process.exitCode).toBe(130);
+});
+
+it('uses plain JSON with no prompt or color even on an interactive terminal', async () => {
+	const output = await run('status', true, true, '--json');
+	expect(JSON.parse(output)).toMatchObject({profile: 'Shared', files: []});
+	expect(render).not.toHaveBeenCalled();
+	expect(process.exitCode).toBe(0);
+});
+
+it('prints the active workspace list directly on a terminal', async () => {
+	expect(await run('workspace', true, true)).toContain('Workspace updated');
+	expect(render).not.toHaveBeenCalled();
+	expect(process.exitCode).toBe(0);
+});
+
+it.each(['switch', 'archive', 'unarchive'])('runs workspace %s without starting the prompt UI', async action => {
+	const output = await run('workspace', true, true, action, 'Office');
+	expect(stripVTControlCharacters(output)).toContain('Workspace updated');
+	expect(render).not.toHaveBeenCalled();
+	expect(process.exitCode).toBe(0);
+});
+
+it.each([
+	['add', 'Office'],
+	['rename', 'Default', 'Office'],
+])('keeps approval available for workspace %s', async (...args) => {
+	await run('workspace', true, true, ...args);
+	expect(render).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({interactive: true}));
 });
 
 it.each([

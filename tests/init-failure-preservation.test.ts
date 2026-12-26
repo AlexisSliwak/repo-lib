@@ -33,8 +33,11 @@ it.each(['empty', 'existing'].flatMap(mode => [false, true].map(existing => ({mo
 			await git(project, 'remote', 'add', 'origin', 'https://example.invalid/repo');
 		}
 		await mkdir(path.dirname(sandbox.configPath));
-		await writeFile(sandbox.configPath, 'previous configuration');
-		const ui = new FakeUi({select: [mode], text: [sandbox.library, sandbox.worktree]});
+		const ui = new FakeUi({text: [sandbox.library, sandbox.worktree]});
+		ui.select = async () => {
+			await writeFile(sandbox.configPath, 'previous configuration');
+			return mode;
+		};
 		await expect(initWorkflow(ui, {configPath: sandbox.configPath})).rejects.toThrow(
 			'simulated configuration save failure',
 		);
@@ -60,13 +63,27 @@ it.each(['empty', 'existing'])('preserves initialized entries on a real config t
 		await initRepository(project, {commit: false});
 		await git(project, 'remote', 'add', 'origin', 'https://example.invalid/repo');
 	}
-	await mkdir(sandbox.configPath, {recursive: true});
-	await writeFile(path.join(sandbox.configPath, 'sentinel'), 'preserve configuration directory');
-	const ui = new FakeUi({select: [mode], text: [sandbox.library, sandbox.worktree]});
+	const ui = new FakeUi({text: [sandbox.library, sandbox.worktree]});
+	ui.select = async () => {
+		await mkdir(sandbox.configPath, {recursive: true});
+		await writeFile(path.join(sandbox.configPath, 'sentinel'), 'preserve configuration directory');
+		return mode;
+	};
 	await expect(initWorkflow(ui, {configPath: sandbox.configPath})).rejects.toThrow('regular file');
 	expect(await readdir(sandbox.library)).toEqual(mode === 'empty' ? [] : ['project']);
 	if (mode === 'existing')
 		expect(await readText(sandbox.library, 'project', 'remote-repo.txt')).toBe('https://example.invalid/repo\n');
 	expect(await readText(sandbox.configPath, 'sentinel')).toBe('preserve configuration directory');
 	expect(ui.messages.some(item => item.message.includes('was preserved'))).toBe(true);
+});
+
+it.each(['invalid', 'directory'])('does not start setup with an existing %s configuration', async type => {
+	await using box = await createSandbox();
+	await mkdir(path.dirname(box.configPath), {recursive: true});
+	if (type === 'invalid') await writeFile(box.configPath, 'configuration in progress');
+	else await mkdir(box.configPath);
+	const ui = new FakeUi({select: ['empty'], text: [box.library, box.worktree]});
+	await expect(initWorkflow(ui, box)).rejects.toThrow(/valid JSON|regular file/u);
+	expect(ui.messages).toEqual([]);
+	await expect(readdir(box.library)).rejects.toMatchObject({code: 'ENOENT'});
 });

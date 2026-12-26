@@ -15,6 +15,7 @@ interface Message {
 interface Prompt {
 	id: number;
 	message: string;
+	hint: string;
 	input: React.JSX.Element;
 }
 
@@ -49,7 +50,11 @@ export function WorkflowApp({
 		});
 	};
 
-	const ask = async <T,>(message: string, input: (answer: (value: T) => void) => React.JSX.Element): Promise<T> => {
+	const ask = async <T,>(
+		message: string,
+		hint: string,
+		input: (answer: (value: T) => void) => React.JSX.Element,
+	): Promise<T> => {
 		const {signal} = cancellation.current;
 		signal.throwIfAborted();
 		if (!interactive) throw new Error('This command requires an interactive terminal for input.');
@@ -62,23 +67,27 @@ export function WorkflowApp({
 				setPrompt(undefined);
 				resolve(value);
 			};
-			setPrompt({id: sequence.current++, message, input: input(answer)});
+			setPrompt({id: sequence.current++, message, hint, input: input(answer)});
 		});
 	};
 
 	const ui = useMemo<WorkflowUi>(
 		() => ({
 			signal: cancellation.current.signal,
-			text: (message, defaultValue) =>
-				ask<string>(message, answer => (
-					<TextInput {...(defaultValue === undefined ? {} : {defaultValue})} onSubmit={answer} />
+			text: (message, placeholder, field) =>
+				ask<string>(message, field?.detail ? field.detail + ' · Enter to submit' : 'Enter to submit', answer => (
+					<TextInput
+						defaultValue={field?.initial ?? placeholder ?? ''}
+						placeholder={field?.initial !== undefined ? (placeholder ?? '') : ''}
+						onSubmit={answer}
+					/>
 				)),
 			select: (message, options) =>
-				ask<string>(message, answer => (
+				ask<string>(message, '↑ ↓ to move · Enter to choose', answer => (
 					<Select options={[...options]} visibleOptionCount={Math.min(7, options.length)} onChange={answer} />
 				)),
-			confirm: message =>
-				ask<boolean>(message, answer => (
+			confirm: (message, acceptLabel) =>
+				ask<boolean>(message, `Y for ${acceptLabel ?? 'Yes'} · Enter for No`, answer => (
 					<ConfirmInput defaultChoice="cancel" onConfirm={() => answer(true)} onCancel={() => answer(false)} />
 				)),
 			info: message => append('info', message),
@@ -134,7 +143,7 @@ export function WorkflowApp({
 
 	useInput(
 		(input, key) => {
-			if (key.ctrl && input === 'c') {
+			if ((key.ctrl && input === 'c') || (key.escape && prompt)) {
 				const error = new CancelledError('Cancelled; any completed changes remain.');
 				cancellation.current.abort(error);
 				setPrompt(undefined);
@@ -161,6 +170,7 @@ export function WorkflowApp({
 				<Box key={prompt.id} flexDirection="column" marginTop={1}>
 					<Text bold>{prompt.message}</Text>
 					{prompt.input}
+					<Text color="gray">{prompt.hint} · Esc to cancel</Text>
 				</Box>
 			)}
 		</Box>

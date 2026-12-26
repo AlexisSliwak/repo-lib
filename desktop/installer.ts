@@ -4,17 +4,36 @@ import {createHash} from 'node:crypto';
 import {RecoveryRequiredError} from '../src/core/errors.js';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {lstat, mkdtemp, open, readdir, readFile, unlink, rmdir} from 'node:fs/promises';
+import {lstat, mkdtemp, open, readdir, unlink, rmdir} from 'node:fs/promises';
+import type {ConfigFile} from '../src/core/config.js';
 import {
 	assertOutsideGitAdministration,
 	assertSafePath,
+	checkedPath,
 	fileState,
 	hasGitProjectBoundary,
+	readCapturedBytes,
 	sameFileState,
 	type FileState,
 } from '../src/core/filesystem.js';
 import {isPathInside} from '../src/core/path-policy.js';
-import {downloadVerified, platformAsset, UpdateError, type Release, type Request} from './releases.js';
+import {record} from './preferences.js';
+import {
+	downloadVerified,
+	needsOlderWorkspace,
+	platformAsset,
+	UpdateError,
+	workspaceFormat,
+	type Release,
+	type Request,
+} from './releases.js';
+
+// Nightlies sharing a base version may predate support for workspace lists.
+export function canOpenWorkspace(file: ConfigFile | null, build: {version: string; workspaceFormat?: unknown}) {
+	if (!file) return true;
+	if ('workspaces' in file) return !needsOlderWorkspace(build.version) && build.workspaceFormat === file.format;
+	return file.schemaVersion === 1 || !needsOlderWorkspace(build.version);
+}
 
 const execute = promisify(execFile);
 function invalid(): never {
@@ -78,10 +97,20 @@ export interface InstallReceipt {
 	directory: string;
 	version: string;
 	stamp: string;
+	workspaceFormat?: typeof workspaceFormat;
+}
+
+async function installedFormat(directory: string, manifest: string, version: string) {
+	const {entry: metadata} = await checkedPath(directory, manifest, {allowMissing: false});
+	if (typeof metadata === 'string' || metadata.size > 16384n) invalid();
+	const pkg: unknown = JSON.parse((await readCapturedBytes(manifest, metadata)).toString());
+	if (!record(pkg) || pkg.name !== 'repo-lib-desktop' || pkg.version !== version || pkg.main !== 'desktop/main.js')
+		invalid();
+	return pkg.workspaceFormat === workspaceFormat ? workspaceFormat : undefined;
 }
 
 export function installation(receipt: InstallReceipt) {
-	const {directory, stamp} = receipt;
+	const {directory, stamp, version, workspaceFormat: expectedFormat} = receipt;
 	const files = appPaths(process.platform, process.arch);
 	const root = path.join(directory, files.base);
 	const binary = path.join(directory, files.binary);
@@ -91,6 +120,9 @@ export function installation(receipt: InstallReceipt) {
 		async executable() {
 			try {
 				await assertSafePath(directory, binary, {allowMissing: false});
+				// A saved receipt cannot grant workspace support absent from the app itself.
+				const format = await installedFormat(directory, path.join(directory, files.manifest), version);
+				if (expectedFormat && expectedFormat !== format) throw changed();
 				if ((await installationStamp(root)) !== stamp) throw changed();
 				return binary;
 			} catch {
@@ -132,19 +164,20 @@ async function unpack(
 	const binary = path.join(directory, files.binary),
 		manifest = path.join(directory, files.manifest);
 	await assertSafePath(directory, binary, {allowMissing: false});
-	await assertSafePath(directory, manifest, {allowMissing: false});
 	const before = await fileState(binary, 'source');
-	const metadata = await fileState(manifest, 'source');
-	if (!before || !before.size || !metadata || metadata.size > 16384n || (!windows && !(Number(before.mode) & 0o111)))
-		invalid();
-	const pkg = JSON.parse(await readFile(manifest, 'utf8'));
-	if (pkg?.name !== 'repo-lib-desktop' || pkg.version !== version || pkg.main !== 'desktop/main.js') invalid();
+	if (!before?.size || (!windows && !(Number(before.mode) & 0o111))) invalid();
+	const format = await installedFormat(directory, manifest, version);
 	const main = path.join(path.dirname(manifest), 'desktop/main.js');
 	await assertSafePath(directory, main, {allowMissing: false});
 	const script = await fileState(main, 'source');
 	if (!script?.size) invalid();
 	const root = path.join(directory, files.base);
-	return installation({directory, version, stamp: await installationStamp(root)});
+	return installation({
+		directory,
+		version,
+		stamp: await installationStamp(root),
+		...(format && {workspaceFormat: format}),
+	});
 }
 
 export async function safeInstallParent(parent: string, protectedRoots: readonly string[]) {

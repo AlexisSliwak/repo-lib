@@ -16,6 +16,18 @@
 	<body>
 		<aside class="sidebar" id="sidebar">
 			<div class="brand"><img src="./assets/icon.png" alt="" width="30" height="30" /><span>Repo Lib</span></div>
+			<button
+				hidden
+				id="workspaces"
+				type="button"
+				aria-label="Switch workspace"
+				aria-describedby="workspace-name"
+				aria-haspopup="dialog"
+			>
+				<i data-icon="drive"></i>
+				<span><strong id="workspace-name"></strong>Switch workspace</span>
+				<i data-icon="right"></i>
+			</button>
 			<nav aria-label="Workspace">
 				<button disabled class="nav-item" data-view="library"><i data-icon="library"></i>Project library</button>
 				<button disabled class="nav-item" data-view="activity"><i data-icon="activity"></i>Session activity</button>
@@ -25,10 +37,6 @@
 			<div class="side-bottom">
 				<button disabled class="nav-item" id="ready-update" hidden><i data-icon="refresh"></i>Restart ready</button>
 				<button disabled class="nav-item" data-view="settings"><i data-icon="settings"></i>Workspace details</button>
-				<div class="local">
-					<i data-icon="drive"></i>
-					<div><strong id="library-location">Local workspace</strong><span>On this device</span></div>
-				</div>
 			</div>
 		</aside>
 		<div class="shell">
@@ -43,6 +51,9 @@
 						title="Toggle sidebar"
 					>
 						<i data-icon="sidebar"></i>
+					</button>
+					<button id="go-back" type="button" hidden class="icon-button" aria-label="Go back">
+						<i data-icon="back"></i>
 					</button>
 					<button id="home-crumb" type="button" disabled><i data-icon="library"></i>Project library</button>
 					<i data-icon="right"></i><strong id="breadcrumb">Project library</strong>

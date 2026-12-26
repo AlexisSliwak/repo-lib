@@ -51,9 +51,18 @@ export function icon(name: Icon) {
 }
 export function node<K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', text = '') {
 	const el = document.createElement(tag);
-	el.className = cls;
-	el.textContent = text;
+	if (cls) el.className = cls;
+	if (text) el.textContent = text;
 	return el;
+}
+export function searchInput(placeholder: string, label = placeholder, cls = '') {
+	const field = node('input', cls);
+	field.type = 'search';
+	field.autocomplete = 'off';
+	field.spellcheck = false;
+	field.placeholder = placeholder;
+	field.setAttribute('aria-label', label);
+	return field;
 }
 export function group(cls: string, ...children: (Node | string)[]) {
 	const el = node('div', cls);
@@ -69,8 +78,30 @@ export function button(label: string, click: () => void, cls = '', glyph?: Icon)
 	return el;
 }
 
+export function errorText(error: unknown) {
+	return error instanceof Error
+		? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/u, '')
+		: 'Please try again.';
+}
+
 export const escapeControl = (char: string) => '\\u{' + char.codePointAt(0)!.toString(16) + '}';
 export const visiblePath = (file: string) => file.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, escapeControl);
+
+export function size(bytes: number | null) {
+	if (bytes === null) return 'No file';
+	if (bytes < 1024) return `${bytes} B`;
+	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+	return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+export function paginate(pager: HTMLElement, page: number, pages: number, move: (step: number) => void) {
+	if (pages <= 1) return pager.replaceChildren();
+	const prev = button('Previous', () => move(-1), 'small');
+	const next = button('Next', () => move(1), 'small');
+	prev.disabled = !page;
+	next.disabled = page + 1 >= pages;
+	pager.replaceChildren(prev, node('span', '', `${page + 1} / ${pages}`), next);
+}
 
 export function iconButton(label: string, glyph: Icon, action: () => void, extra = '') {
 	const el = button('', action, 'icon-button ' + extra, glyph);

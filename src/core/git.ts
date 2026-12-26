@@ -13,10 +13,12 @@ import {
 } from './path-policy.js';
 import {
 	assertSafePath,
+	caseInsensitiveCheckout,
 	crossesNestedGitWorktree,
 	getPathType,
 	hasGitProjectBoundary,
 	isGitAdministrativeDirectory,
+	scanDirectoryGuard,
 } from './filesystem.js';
 import {validateRemoteUrl} from './remote-url.js';
 import {drainAll, mapConcurrent} from './concurrency.js';
@@ -347,31 +349,34 @@ export async function isGitWorkTree(directory: string, signal?: AbortSignal): Pr
 export async function discoverGitRepositories(searchRoot: string, signal?: AbortSignal): Promise<string[]> {
 	signal?.throwIfAborted();
 	const canonicalSearchRoot = await canonicalDirectory(searchRoot);
+	const guard = scanDirectoryGuard(canonicalSearchRoot, 'projects');
 	const repositories: string[] = [];
 
-	const visit = async (directory: string): Promise<void> => {
+	const visit = async (directory: string, budget: number): Promise<void> => {
 		signal?.throwIfAborted();
+		// Directory entries may have been replaced while a sibling was scanned.
+		if (directory !== canonicalSearchRoot) await guard(path.dirname(directory));
+		if ((await getPathType(directory)) !== 'directory') return;
 		if (await isGitAdministrativeDirectory(directory)) return;
-		const entries = (await readdir(directory, {withFileTypes: true, encoding: 'buffer'})).map(entry => ({
-			entry,
-			name: decodePathBytes(entry.name),
-		}));
+		const children: string[] = [];
+		let marker = false;
+		for (const entry of await readdir(directory, {withFileTypes: true, encoding: 'buffer'})) {
+			const name = decodePathBytes(entry.name);
+			if (entry.isSymbolicLink()) continue;
+			if (isGitMetadataName(name)) marker = true;
+			else if (entry.isDirectory()) children.push(path.join(directory, name));
+		}
 		signal?.throwIfAborted();
-		const hasGitMarker = entries.some(({name}) => isGitMetadataName(name));
-		if (hasGitMarker && (await isGitWorkTree(directory, signal))) {
-			repositories.push(await canonicalDirectory(directory));
+		if (marker) {
+			await guard(directory);
+			if (await isGitWorkTree(directory, signal)) repositories.push(await canonicalDirectory(directory));
 		}
-
-		const childDirectories = entries
-			.filter(({entry, name}) => !isGitMetadataName(name) && entry.isDirectory() && !entry.isSymbolicLink())
-			.sort((left, right) => left.name.localeCompare(right.name));
-
-		for (const entry of childDirectories) {
-			await visit(path.join(directory, entry.name));
-		}
+		if (!children.length) return;
+		const share = Math.max(1, Math.floor(budget / children.length));
+		await mapConcurrent(children, budget, child => visit(child, share), signal);
 	};
 
-	await visit(canonicalSearchRoot);
+	await visit(canonicalSearchRoot, 4);
 	signal?.throwIfAborted();
 	return [...new Set(repositories)].sort((left, right) => left.localeCompare(right));
 }
@@ -388,8 +393,32 @@ export async function getRemotes(repoRoot: GitLocation, signal?: AbortSignal): P
 		.split(/\r?\n/u)
 		.filter(Boolean)
 		.sort((left, right) => left.localeCompare(right));
-	const remoteGroups = await mapConcurrent(names, 4, name => readRemoteUrls(root, name, signal), signal);
-	return remoteGroups.flat();
+	if (!names.length) return [];
+	// One NUL-delimited read covers literal URLs. Let Git resolve any insteadOf
+	// rules or legacy remotes rather than trying to reproduce its rewrite logic.
+	const result = await runGit(
+		root,
+		['config', '--null', '--get-regexp', '^(remote\\..+\\.url|url\\..*\\.insteadof)$'],
+		{
+			allowExitCodes: [0, 1],
+			signal,
+		},
+	);
+	signal?.throwIfAborted();
+	const literal = new Map<string, GitRemote[]>();
+	for (const record of nulDelimited(result.stdout)) {
+		const match = /^remote\.([^\n]+)\.url\n(.*)$/su.exec(record);
+		if (!match) {
+			literal.clear();
+			break;
+		}
+		const name = match[1]!;
+		const group = literal.get(name) ?? [];
+		group.push({name, url: validateRemoteUrl(match[2]!)});
+		literal.set(name, group);
+	}
+	if (names.every(name => literal.has(name))) return names.flatMap(name => literal.get(name)!);
+	return (await mapConcurrent(names, 4, name => readRemoteUrls(root, name, signal), signal)).flat();
 }
 
 /** Validate both raw and expanded URLs for one remote at an already resolved root. */
@@ -474,7 +503,8 @@ export async function getUntrackedNonIgnoredFiles(
 	scope?: DiscoveryScope,
 ): Promise<string[]> {
 	const root = await resolveGitLocation(repoRoot, signal);
-	const isTracked = scope?.isTracked ?? createTrackedPathMatcher(await getTrackedFileSet(root, signal));
+	const isTracked =
+		scope?.isTracked ?? (await checkoutTrackedPathMatcher(root.gitRoot, await getTrackedFileSet(root, signal)));
 	const leaves: string[] = [];
 	let directories = [''];
 	while (directories.length) {
@@ -520,24 +550,17 @@ export async function getUntrackedNonIgnoredFiles(
 /**
  * Tracked cleanliness intentionally ignores untracked/ignored payload files.
  */
-export async function hasCleanTrackedWorktree(repoRoot: string, signal?: AbortSignal): Promise<boolean> {
-	return readCleanTrackedWorktree(await findGitRoot(repoRoot, signal), signal);
-}
-
-async function readCleanTrackedWorktree(root: GitLocation, signal?: AbortSignal): Promise<boolean> {
+export async function hasCleanTrackedWorktree(repoRoot: GitLocation, signal?: AbortSignal): Promise<boolean> {
 	const result = await runGit(
-		root,
+		await resolveGitLocation(repoRoot, signal),
 		['status', '--porcelain=v1', '--untracked-files=no', '--ignore-submodules=untracked', '-z'],
 		{signal},
 	);
 	return result.stdout.length === 0;
 }
 
-export async function getCurrentBranch(repoRoot: string, signal?: AbortSignal): Promise<string | undefined> {
-	return readCurrentBranch(await findGitRoot(repoRoot, signal), signal);
-}
-
-async function readCurrentBranch(root: GitLocation, signal?: AbortSignal): Promise<string | undefined> {
+export async function getCurrentBranch(repoRoot: GitLocation, signal?: AbortSignal) {
+	const root = await resolveGitLocation(repoRoot, signal);
 	const result = await runGit(root, ['symbolic-ref', '--quiet', 'HEAD'], {
 		allowExitCodes: [0, 1, 128],
 		signal,
@@ -551,11 +574,8 @@ async function readCurrentBranch(root: GitLocation, signal?: AbortSignal): Promi
 		: undefined;
 }
 
-export async function getUpstream(repoRoot: string, signal?: AbortSignal): Promise<string | undefined> {
-	return readUpstream(await findGitRoot(repoRoot, signal), signal);
-}
-
-async function readUpstream(root: GitLocation, signal?: AbortSignal): Promise<string | undefined> {
+export async function getUpstream(repoRoot: GitLocation, signal?: AbortSignal) {
+	const root = await resolveGitLocation(repoRoot, signal);
 	const result = await runGit(root, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'], {
 		allowExitCodes: [0, 128],
 		signal,
@@ -574,11 +594,19 @@ export async function inspectPullPreflight(
 ): Promise<PullPreflight> {
 	const root = await resolveGitLocation(repoRoot, signal);
 
-	const [isClean, branch, upstream] = await drainAll([
-		readCleanTrackedWorktree(root, signal),
-		readCurrentBranch(root, signal),
-		readUpstream(root, signal),
-	] as const);
+	const [isClean, tracking] = await drainAll([hasCleanTrackedWorktree(root, signal), readBranchTracking(root, signal)]);
+	return checkPullSource(root, expectedRemoteUrl, isClean, tracking, signal);
+}
+
+/** A read-only settings view can use its own snapshot. Pull always acquires a new one. */
+export async function checkPullSource(
+	root: SelectedWorktree,
+	expectedRemoteUrl: string,
+	isClean: boolean,
+	{branch, upstream, remoteConfig, mergeConfig}: Awaited<ReturnType<typeof readBranchTracking>>,
+	signal?: AbortSignal,
+	remotes?: readonly GitRemote[],
+): Promise<PullPreflight> {
 	signal?.throwIfAborted();
 
 	if (!isClean) {
@@ -599,15 +627,7 @@ export async function inspectPullPreflight(
 		throw new PullPreflightError('missing-upstream', `Branch ${branch} has no configured upstream`);
 	}
 
-	const [remoteResult, mergeResult] = await drainAll([
-		runGit(root, ['config', '--null', '--get', `branch.${branch}.remote`], {
-			allowExitCodes: [0, 1],
-			signal,
-		}),
-		runGit(root, ['config', '--null', '--get-all', `branch.${branch}.merge`], {allowExitCodes: [0, 1], signal}),
-	] as const);
-	signal?.throwIfAborted();
-	const [remoteName] = nulDelimited(remoteResult.stdout);
+	const remoteName = remoteConfig.at(-1);
 	if (!remoteName) {
 		throw new PullPreflightError('missing-upstream-remote', `Branch ${branch} has no configured upstream remote`);
 	}
@@ -617,20 +637,19 @@ export async function inspectPullPreflight(
 
 	// Other remotes are not used by this pull. Keep validation proportional to
 	// the selected remote, retaining raw-value and insteadOf expansion checks.
-	const matchingRemoteUrls = (await readRemoteUrls(root, remoteName, signal)).map(remote => remote.url);
-	if (matchingRemoteUrls.length === 0) {
+	const matching = remotes?.filter(r => r.name === remoteName) ?? (await readRemoteUrls(root, remoteName, signal));
+	if (!matching.length) {
 		throw new PullPreflightError('missing-upstream-remote', `Upstream remote ${remoteName} has no fetch URL`);
 	}
 
-	if (!matchingRemoteUrls.includes(expectedRemoteUrl)) {
+	if (!matching.some(r => r.url === expectedRemoteUrl)) {
 		throw new PullPreflightError('remote-url-mismatch', `Upstream remote ${remoteName} does not match remote-repo.txt`);
 	}
 
 	// Fetch interprets its repository argument again: a remote name or another
 	// insteadOf rule can redirect even an already-expanded, marker-matched URL.
-	const transport = await runGit(root, ['ls-remote', '--get-url', '--', expectedRemoteUrl], {signal});
+	const transportUrl = await effectiveAddress(root, expectedRemoteUrl, signal);
 	signal?.throwIfAborted();
-	const transportUrl = decodePathBytes(transport.stdout).replace(/\n$/u, '');
 	if (transportUrl !== expectedRemoteUrl) {
 		throw new PullPreflightError(
 			'remote-url-mismatch',
@@ -638,12 +657,11 @@ export async function inspectPullPreflight(
 		);
 	}
 
-	const mergeRefs = nulDelimited(mergeResult.stdout);
-	if (mergeRefs.length !== 1 || !mergeRefs[0]!.startsWith('refs/heads/')) {
+	if (mergeConfig.length !== 1 || !mergeConfig[0]!.startsWith('refs/heads/')) {
 		throw new PullPreflightError('missing-upstream', 'Exactly one upstream branch ref is required before pulling');
 	}
 	return {
-		mergeRef: mergeRefs[0]!,
+		mergeRef: mergeConfig[0]!,
 		root: root.gitRoot,
 		branch,
 		upstream,
@@ -652,20 +670,17 @@ export async function inspectPullPreflight(
 	};
 }
 
-export const assertPullReady = inspectPullPreflight;
-
 export async function readBranchTracking(root: SelectedWorktree, signal?: AbortSignal) {
-	const [branch, upstream] = await drainAll([readCurrentBranch(root, signal), readUpstream(root, signal)] as const);
+	const [branch, upstream] = await drainAll([getCurrentBranch(root, signal), getUpstream(root, signal)]);
 	// A fetch can resolve an already configured upstream without changing these settings.
-	const setting = async (key: string) =>
-		branch
-			? (
-					await runGit(root, ['config', '--null', '--get-all', 'branch.' + branch + '.' + key], {
-						allowExitCodes: [0, 1],
-						signal,
-					})
-				).stdout.toString('utf8')
-			: '';
+	const setting = async (key: string) => {
+		if (!branch) return [];
+		const {stdout} = await runGit(root, ['config', '--null', '--get-all', `branch.${branch}.${key}`], {
+			allowExitCodes: [0, 1],
+			signal,
+		});
+		return nulDelimited(stdout);
+	};
 	const [remoteConfig, mergeConfig] = await drainAll([setting('remote'), setting('merge')]);
 	return {branch, upstream, remoteConfig, mergeConfig};
 }
@@ -935,16 +950,33 @@ export async function pullFastForward(
 	};
 }
 
+export async function checkoutTrackedPathMatcher(root: string, paths: ReadonlySet<string>) {
+	return createTrackedPathMatcher(
+		paths,
+		paths.size > 0 && (await caseInsensitiveCheckout(root)),
+		process.platform === 'darwin',
+	);
+}
+
 /** Match exact entries and their descendants using this operation's read-only index snapshot. */
-export function createTrackedPathMatcher(paths: ReadonlySet<string>): (candidate: string) => boolean {
+export function createTrackedPathMatcher(
+	paths: ReadonlySet<string>,
+	ignoreCase = process.platform === 'win32',
+	precompose = false,
+): (candidate: string) => boolean {
+	// Git may precompose names that macOS reports in decomposed form.
+	const identity = (file: string) => {
+		const name = precompose ? file.normalize('NFC') : file;
+		return ignoreCase ? name.toLowerCase() : name;
+	};
 	let indexed = paths;
-	if (process.platform === 'win32') {
+	if (ignoreCase || precompose) {
 		const folded = new Set<string>();
-		for (const path of paths) folded.add(payloadPathIdentity(path));
+		for (const path of paths) folded.add(identity(path));
 		indexed = folded;
 	}
 	return candidate => {
-		let prefix = payloadPathIdentity(candidate);
+		let prefix = identity(candidate);
 		for (;;) {
 			if (indexed.has(prefix)) return true;
 			const separator = prefix.lastIndexOf('/');
@@ -955,26 +987,33 @@ export function createTrackedPathMatcher(paths: ReadonlySet<string>): (candidate
 }
 
 /** Indexed gitlinks remain project boundaries even before submodule initialization. */
-export async function getGitlinkPaths(repoRoot: GitLocation, signal?: AbortSignal): Promise<string[]> {
-	const result = await runGit(repoRoot, ['ls-files', '--stage', '-z'], {signal});
-	const records = result.stdout;
+export async function getGitlinkPaths(
+	repoRoot: GitLocation,
+	signal?: AbortSignal,
+	tracked?: Set<string>,
+): Promise<string[]> {
+	const {stdout: records} = await runGit(repoRoot, ['ls-files', '--stage', '-z'], {signal});
 	assertValidPathBytes(records);
 	const paths = new Set<string>();
-	// Stage records start with a mode and end in NUL. Skip ordinary files
-	// without decoding or retaining a string for every entry in the index.
-	const mode = Buffer.from('160000 ');
-	let offset = records.indexOf(mode);
-	while (offset !== -1) {
-		if (offset === 0 || records[offset - 1] === 0) {
-			const end = records.indexOf(0, offset + mode.length);
-			const tab = records.indexOf('\t', offset + mode.length);
-			if (tab < 0 || tab >= end) throw new Error('Git returned an incomplete staged index record.');
-			paths.add(records.toString('utf8', tab + 1, end));
-			offset = records.indexOf(mode, end + 1);
-		} else {
-			// A filename may itself contain the mode text.
-			offset = records.indexOf(mode, offset + mode.length);
+	// Browsing needs both sets from the same index. Boundary-only callers
+	// skip ordinary paths without decoding or retaining the whole index.
+	const nextMode = Buffer.from('\x00160000 ');
+	const mode = nextMode.subarray(1);
+	for (let offset = 0; offset < records.length;) {
+		const link = records.subarray(offset, offset + mode.length).equals(mode);
+		if (!tracked && !link) {
+			const next = records.indexOf(nextMode, offset);
+			if (next < 0) break;
+			offset = next + 1;
+			continue;
 		}
+		const end = records.indexOf(0, offset);
+		const tab = records.indexOf('\t', offset);
+		if (tab < 0 || tab >= end) throw new Error('Git returned an incomplete staged index record.');
+		const file = records.toString('utf8', tab + 1, end);
+		if (link) paths.add(file);
+		tracked?.add(file);
+		offset = end + 1;
 	}
 	return sortPayloadPaths([...paths]);
 }

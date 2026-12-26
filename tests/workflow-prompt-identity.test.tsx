@@ -3,10 +3,63 @@ import path from 'node:path';
 import {cleanup, render} from 'ink-testing-library';
 import {afterEach, expect, it} from 'vitest';
 import {WorkflowApp} from '../src/ui/workflow-app.js';
-import {initWorkflow} from '../src/core/workflows.js';
+import {loadConfig, saveConfig} from '../src/core/config.js';
+import {initWorkflow, workspaceWorkflow} from '../src/core/workflows.js';
 import {readText, createSandbox, git, initRepository} from './helpers.js';
 
 afterEach(() => cleanup());
+
+it('takes the two typed workspace paths without prepending the first library or current directory', async () => {
+	await using box = await createSandbox();
+	await mkdir(box.library);
+	await saveConfig({libraryRoot: box.library, worktreeRoot: box.worktree}, box);
+	const answers: string[] = [];
+	let complete = false;
+	const instance = render(
+		<WorkflowApp
+			interactive
+			workflow={async ui => {
+				await workspaceWorkflow(
+					{
+						...ui,
+						text: async (...args) => {
+							const answer = await ui.text(...args);
+							answers.push(answer);
+							return answer;
+						},
+					},
+					{action: 'add', name: 'Work'},
+					box.options(box.root),
+				);
+				complete = true;
+			}}
+		/>,
+	);
+	const waitFor = async (text: string) => {
+		await expect.poll(() => instance.lastFrame(), {timeout: 5000}).toContain(text);
+		await new Promise<void>(resolve => setImmediate(resolve));
+	};
+	await waitFor('How should the library be created?');
+	instance.stdin.write('\r');
+	for (const [prompt, value] of [
+		['Library directory', 'client-files'],
+		['Worktree directory', 'client-projects'],
+	] as const) {
+		await waitFor(prompt);
+		instance.stdin.write(value);
+		await waitFor(value);
+		instance.stdin.write('\r');
+	}
+	await expect.poll(() => answers.length).toBe(2);
+	expect(answers).toEqual(['client-files', 'client-projects']);
+	await waitFor('Older versions');
+	instance.stdin.write('y');
+	await expect.poll(() => complete, {timeout: 5000}).toBe(true);
+	expect(await loadConfig(box)).toMatchObject({
+		libraryRoot: path.join(box.root, 'client-files'),
+		worktreeRoot: path.join(box.root, 'client-projects'),
+	});
+});
 
 it.each([false, true])(
 	'requires a fresh choice for consecutive select prompts (same options: %s)',

@@ -28,6 +28,44 @@ it('streams complete messages in order without terminal layout or styling', asyn
 	expect(output).toEqual(['repo-lib\n', `• ${name}\n`, '! warning\n', '✓ Finished\n']);
 });
 
+it('keeps diagnostics on stderr and emits only a complete result for a successful JSON request', async () => {
+	const output = captureOutput();
+	const errors: string[] = [];
+	vi.spyOn(process.stderr, 'write').mockImplementation(value => {
+		errors.push(String(value));
+		return true;
+	});
+	const report = {files: ['a\nb', 'before\u001b[31mafter', 'word\u{e0001}']};
+	expect(
+		await runLineWorkflow(async ui => {
+			ui.warn('Read warning');
+			return report;
+		}, 'json'),
+	).toBe(0);
+	expect(output).toHaveLength(1);
+	expect(output[0]).not.toContain('\u001b');
+	expect(output[0]).not.toContain('\u{e0001}');
+	expect(JSON.parse(output[0]!)).toEqual(report);
+	expect(errors.join('')).toContain('Read warning');
+});
+
+it('does not publish a JSON result after an interrupted check', async () => {
+	const output = captureOutput();
+	const errors: string[] = [];
+	vi.spyOn(process.stderr, 'write').mockImplementation(value => {
+		errors.push(String(value));
+		return true;
+	});
+	expect(
+		await runLineWorkflow(async () => {
+			process.emit('SIGINT', 'SIGINT');
+			return {files: ['stale']};
+		}, 'json'),
+	).toBe(130);
+	expect(output).toEqual([]);
+	expect(errors.join('')).toContain('Cancelled');
+});
+
 it.each([
 	['fetch', 'Authentication failed', /credential helper/],
 	['ls-remote', 'Unknown host', /connection/],

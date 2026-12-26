@@ -37,18 +37,25 @@ export function decodePathBytes(value: Buffer): string {
 	return value.toString('utf8');
 }
 
+/** Both inputs are resolved absolute paths with the caller's case policy. */
+export function containsPath(parent: string, candidate: string, allowEqual = true) {
+	return parent === candidate
+		? allowEqual
+		: candidate.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
+}
+
 export function isPathInside(parent: string, candidate: string, options: {allowEqual?: boolean} = {}): boolean {
-	const comparable = (value: string): string => {
-		const normalized = path.resolve(value);
-		return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
-	};
-	const relative = path.relative(comparable(parent), comparable(candidate));
-	if (relative === '') return options.allowEqual ?? true;
-	return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+	return containsPath(
+		payloadPathIdentity(path.resolve(parent)),
+		payloadPathIdentity(path.resolve(candidate)),
+		options.allowEqual,
+	);
 }
 
 export function rootsOverlap(first: string, second: string): boolean {
-	return isPathInside(first, second) || isPathInside(second, first);
+	const a = payloadPathIdentity(path.resolve(first)),
+		b = payloadPathIdentity(path.resolve(second));
+	return containsPath(a, b) || containsPath(b, a);
 }
 
 export function pathCrossesNestedProject(candidate: string, nestedProjectRoots: readonly string[]): boolean {
@@ -76,24 +83,24 @@ export function hasWindowsStreamPath(value: string): boolean {
 }
 
 export function isGitMetadataName(name: string): boolean {
-	return (process.platform === 'win32' ? name.toLowerCase() : name) === '.git';
+	return name.toLowerCase() === '.git';
 }
 
 export function toPortablePath(value: string): string {
-	return value.split(path.sep).join('/');
+	return path.sep === '/' ? value : value.replaceAll(path.sep, '/');
 }
 
 export function fromPortablePath(value: string): string {
-	return value.split('/').join(path.sep);
+	return path.sep === '/' ? value : value.replaceAll('/', path.sep);
+}
+
+export function isReservedSegment(segment: string) {
+	// The checkout and its mirror can be on volumes with different case rules.
+	const name = segment.toLowerCase();
+	return name === '.git' || name === REMOTE_REPO_FILE || name === PROFILE_DIRECTORY;
 }
 
 /** Reserved segments apply to project identities as well as their payload. */
 export function isReservedPayloadPath(relativePath: string): boolean {
-	const portable = toPortablePath(relativePath);
-	const parts = (process.platform === 'win32' ? portable.toLowerCase() : portable).split('/');
-	return (
-		parts.some(isGitMetadataName) ||
-		parts.includes(REMOTE_REPO_FILE) ||
-		parts.some(part => part.toLowerCase() === PROFILE_DIRECTORY)
-	);
+	return toPortablePath(relativePath).split('/').some(isReservedSegment);
 }

@@ -8,7 +8,8 @@ import {
 	type Release,
 } from './releases.js';
 import type {Channel, Preferences} from './preferences.js';
-import type {CachedDownload} from './installer.js';
+import {canOpenWorkspace, type CachedDownload} from './installer.js';
+import type {ConfigFile} from '../src/core/config.js';
 import {RecoveryRequiredError} from '../src/core/errors.js';
 
 export interface UpdateStatus {
@@ -20,6 +21,7 @@ export interface UpdateStatus {
 	version?: string;
 	size?: number;
 	legacy?: boolean;
+	workspaceFormat?: Release['workspaceFormat'];
 	incompatible?: string;
 	notes?: string;
 	installers?: Pick<Release['installers'][number], 'format' | 'digest' | 'name'>[];
@@ -35,11 +37,20 @@ type DownloadStatus =
 type Settings = Pick<Preferences, 'channel' | 'notifications' | 'automaticChecks' | 'automaticDownloads'>;
 type Source = (channel: Channel, signal: AbortSignal) => Promise<Release>;
 type Download = (release: Release, signal: AbortSignal, progress: (percent: number) => void) => Promise<CachedDownload>;
+interface PendingCheck {
+	controller: AbortController;
+	workspace?: ConfigFile | null;
+}
+
+function forWorkspace(release: Release, file: ConfigFile | null) {
+	const blocked = !canOpenWorkspace(file, release);
+	return blocked === !!release.blocked ? release : {...release, blocked};
+}
 
 /** Checks and downloads run independently of foreground Git and file reviews.
  * Only the main process owns the offer, cached bytes and installed version. */
 export class Updater {
-	private request: AbortController | undefined;
+	private request: PendingCheck | undefined;
 	private timer: ReturnType<typeof setInterval> | undefined;
 	private settings: Settings | undefined;
 	private offer: Release | undefined;
@@ -82,6 +93,44 @@ export class Updater {
 		}
 		this.publish();
 	}
+	private setOffer(offer: Release | undefined) {
+		this.offer = offer;
+		const transfer = this.transfer;
+		if (
+			transfer &&
+			(!offer ||
+				(offer.blocked && transfer.automatic && transfer.state.phase === 'downloading') ||
+				transfer.release.version !== offer.version ||
+				transfer.release.archive.digest !== offer.archive.digest ||
+				transfer.release.sums.digest !== offer.sums.digest)
+		)
+			this.clearDownload();
+	}
+	private shouldNotify(incompatible?: string) {
+		return (
+			!!this.offer &&
+			!incompatible &&
+			!this.offer.blocked &&
+			this.automatic &&
+			this.settings?.automaticChecks === true &&
+			this.settings.notifications &&
+			this.dismissed !== this.offer.version &&
+			this.pending !== this.offer.version
+		);
+	}
+	// A local switch can arrive before a check returns. Only that pending check
+	// needs the selection. Keep workspace details out of the offer and status.
+	workspaceChanged(file: ConfigFile | null) {
+		if (this.request) this.request.workspace = file;
+		if (!this.offer || !this.settings) return;
+		const offer = forWorkspace(this.offer, file);
+		if (offer === this.offer) return;
+		this.setOffer(offer);
+		if (this.current.phase !== 'available') return;
+		const notify = !this.request && !this.current.message && this.shouldNotify(this.current.incompatible);
+		this.publish({...this.current, notify});
+		if (!offer.blocked && !this.request && !this.transfer) this.startDownload(true);
+	}
 	configure({channel, automaticChecks, notifications, automaticDownloads}: Settings) {
 		const switched = this.settings?.channel !== channel;
 		const reschedule = switched || this.settings?.automaticChecks !== automaticChecks;
@@ -89,7 +138,7 @@ export class Updater {
 		this.settings = {channel, automaticChecks, notifications, automaticDownloads};
 		if (switched || (this.transfer?.automatic && (!automaticDownloads || !automaticChecks))) this.clearDownload();
 		if (switched || (!automaticChecks && this.automatic && this.request)) {
-			this.request?.abort();
+			this.request?.controller.abort();
 			this.request = undefined;
 			// A scheduled refresh can overlap a manual download the user wants to keep.
 			if (this.transfer && this.offer) this.publish({...this.current, refreshing: false, notify: false});
@@ -120,7 +169,8 @@ export class Updater {
 			return;
 		const {channel} = this.settings;
 		const controller = new AbortController();
-		this.request = controller;
+		const request: PendingCheck = {controller};
+		this.request = request;
 		this.automatic = automatic;
 		const previous = this.current;
 		this.publish(
@@ -129,38 +179,29 @@ export class Updater {
 				: {phase: 'checking', channel, notify: false},
 		);
 		try {
-			const release = await this.source(channel, controller.signal);
+			const result = await this.source(channel, controller.signal);
 			if (controller.signal.aborted) return;
-			if (release.channel !== channel) throw new UpdateError('The release channel changed. Check again.');
-			this.offer = canUpdate(this.version, release.version) ? release : undefined;
+			if (result.channel !== channel) throw new UpdateError('The release channel changed. Check again.');
+			const release = request.workspace === undefined ? result : forWorkspace(result, request.workspace);
+			this.setOffer(canUpdate(this.version, release.version) ? release : undefined);
 			const incompatible = desktopIncompatibility(release.version);
-			if (
-				this.transfer &&
-				(!this.offer ||
-					this.transfer.release.version !== release.version ||
-					this.transfer.release.archive.digest !== release.archive.digest ||
-					this.transfer.release.sums.digest !== release.sums.digest)
-			)
-				this.clearDownload();
 			this.publish({
 				channel,
 				checkedAt: Date.now(),
 				version: release.version,
 				size: release.archive.size,
 				legacy: needsOlderWorkspace(release.version),
+				...(release.workspaceFormat && {workspaceFormat: release.workspaceFormat}),
 				...(incompatible && {incompatible}),
 				notes: release.notes,
 				installers: release.installers.map(({format, digest, name}) => ({format, digest, name})),
 				phase: this.offer ? 'available' : 'current',
-				notify:
-					!!this.offer &&
-					!incompatible &&
-					automatic &&
-					this.settings.notifications &&
-					this.dismissed !== release.version &&
-					this.pending !== release.version,
+				notify: this.shouldNotify(incompatible),
 			});
-			if (this.offer && !this.transfer) this.startDownload(true);
+			// A manual recheck can retry a failed automatic download, never a cancellation.
+			const retry =
+				!automatic && this.transfer?.automatic && this.transfer.state.phase === 'error' && !this.cleanupWarning;
+			if (this.offer && (!this.transfer || retry)) this.startDownload(true);
 		} catch (error) {
 			if (controller.signal.aborted) return;
 			const message =
@@ -174,7 +215,7 @@ export class Updater {
 				this.publish({channel, phase: 'error', notify: false, message});
 			}
 		} finally {
-			if (this.request === controller) this.request = undefined;
+			if (this.request === request) this.request = undefined;
 		}
 	}
 	startDownload(automatic = false) {
@@ -191,7 +232,7 @@ export class Updater {
 			this.transfer?.state.phase === 'downloading'
 		)
 			return;
-		if (automatic && (!this.settings?.automaticChecks || !this.settings.automaticDownloads)) return;
+		if (automatic && (release.blocked || !this.settings?.automaticChecks || !this.settings.automaticDownloads)) return;
 		const controller = new AbortController();
 		const job = {controller, release, automatic, state: {phase: 'downloading' as const, percent: 0}};
 		this.transfer = job;
@@ -265,7 +306,8 @@ export class Updater {
 		if (this.current.notify) this.publish({...this.current, notify: false});
 	}
 	dispose() {
-		this.request?.abort();
+		this.request?.controller.abort();
+		this.request = undefined;
 		this.settings = undefined;
 		clearInterval(this.timer);
 		this.clearDownload();

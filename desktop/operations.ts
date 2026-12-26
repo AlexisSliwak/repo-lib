@@ -22,12 +22,11 @@ export class Operations {
 		return this.active !== undefined;
 	}
 
-	isDirectoryQuestion(id: number) {
-		return (
-			this.prompt?.question.kind === 'text' &&
-			this.prompt.question.initial === undefined &&
-			this.prompt.question.id === id
-		);
+	directoryQuestion(id: number) {
+		const prompt = this.prompt?.question;
+		if (prompt?.kind !== 'text' || prompt.id !== id || (prompt.initial !== undefined && !prompt.localRepository))
+			return;
+		return prompt;
 	}
 
 	// The file browser grants one short-lived, read-only capability. Unlike a

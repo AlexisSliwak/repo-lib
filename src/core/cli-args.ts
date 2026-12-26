@@ -1,9 +1,9 @@
 import {parseArgs} from 'node:util';
-import {profileActions, type ProfileAction, type ProfileRequest} from './profiles.js';
+import {profileActions, type ProfileRequest, type WorkspaceRequest} from './requests.js';
 import {UsageError} from './errors.js';
 
 export type CliCommand =
-	| {name: 'help'}
+	| {name: 'help'; topic?: CommandName}
 	| {name: 'version'}
 	| {name: 'whats-new'}
 	| {name: 'init'}
@@ -12,6 +12,8 @@ export type CliCommand =
 	| {name: 'pull'}
 	| {name: 'add'; paths: string[]}
 	| {name: 'list'}
+	| {name: 'status'; full: boolean; json: boolean}
+	| {name: 'workspace'; request: WorkspaceRequest}
 	| {name: 'profile'; request: ProfileRequest};
 
 export function parseCliArguments(args: readonly string[]): CliCommand {
@@ -23,6 +25,8 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 			strict: true,
 			options: {
 				all: {type: 'boolean'},
+				full: {type: 'boolean'},
+				json: {type: 'boolean'},
 				help: {type: 'boolean', short: 'h'},
 				version: {type: 'boolean', short: 'v'},
 			},
@@ -36,13 +40,19 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 	if (parsed.values.version === true) {
 		return {name: 'version'};
 	}
-	if (parsed.values.help === true) {
-		return {name: 'help'};
-	}
-
 	const [name, ...positionals] = parsed.positionals;
+	if (parsed.values.help === true || name === 'help') {
+		if (name === 'help' && positionals.length > 1) throw new UsageError('Choose one command for help.');
+		const topic = name === 'help' ? positionals[0] : name;
+		if (topic === undefined || topic === 'help') return {name: 'help'};
+		if (!isCommand(topic)) throw new UsageError('Unknown command. Run "repo-lib --help" to list commands.');
+		return {name: 'help', topic};
+	}
 	if (name !== 'push' && parsed.values.all === true) {
 		throw new UsageError('--all is supported only by "repo-lib push".');
+	}
+	if (name !== 'status' && (parsed.values.full || parsed.values.json)) {
+		throw new UsageError('--full and --json are supported only by "repo-lib status".');
 	}
 
 	if (name === undefined) return {name: 'help'};
@@ -53,32 +63,38 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 		case 'export':
 		case 'import':
 		case 'pull':
+		case 'push':
+		case 'status':
 		case 'list': {
 			if (positionals.length > 0) {
 				throw new UsageError(`"repo-lib ${name}" does not accept positional arguments.`);
 			}
+			if (name === 'push') return {name, all: parsed.values.all === true};
+			if (name === 'status') return {name, full: parsed.values.full === true, json: parsed.values.json === true};
 			return {name};
+		}
+		case 'workspace': {
+			const [action = 'list', target, next] = positionals;
+			if (action === 'list' && positionals.length < 2) return {name, request: {action}};
+			if (target?.trim() && positionals.length === 2) {
+				if (action === 'add') return {name, request: {action, name: target}};
+				if (action === 'switch' || action === 'archive' || action === 'unarchive')
+					return {name, request: {action, target}};
+			}
+			if (action === 'rename' && target?.trim() && next?.trim() && positionals.length === 3)
+				return {name, request: {action, target, name: next}};
+			throw new UsageError('Choose a valid workspace command and provide the required name or names.');
 		}
 		case 'profile': {
 			const [operation = 'list', first, second] = positionals;
-			const action = operation as ProfileAction;
+			const action = profileActions.find(item => item === operation);
 			const expected = action === 'rename' ? 3 : action === 'list' ? 1 : 2;
-			if (
-				!profileActions.includes(action) ||
-				(positionals.length || 1) !== expected ||
-				positionals.some(arg => !arg.trim())
-			) {
+			if (!action || (positionals.length || 1) !== expected || positionals.some(arg => !arg.trim())) {
 				throw new UsageError('Choose a valid profile command and provide the required name or project-relative file.');
 			}
 			if (action === 'list') return {name, request: {action}};
 			if (action === 'create' || action === 'duplicate') return {name, request: {action, name: first!}};
 			return {name, request: {action, target: first!, ...(second !== undefined && {name: second})}};
-		}
-		case 'push': {
-			if (positionals.length > 0) {
-				throw new UsageError('"repo-lib push" does not accept positional arguments.');
-			}
-			return {name, all: parsed.values.all === true};
 		}
 		case 'add': {
 			if (positionals.length === 0) {
@@ -87,46 +103,143 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 			return {name, paths: positionals};
 		}
 		default: {
-			throw new UsageError(`Unknown command "${name}".`);
+			throw new UsageError('Unknown command. Run "repo-lib --help" to list commands.');
 		}
 	}
 }
 
-export const HELP_TEXT = `repo-lib — keep untracked project files in a local library
+type CommandName = Exclude<CliCommand['name'], 'help' | 'version'>;
 
-Usage:
-  repo-lib init
-  repo-lib export
-  repo-lib import
-  repo-lib add <path...>
-  repo-lib push [--all]
-  repo-lib pull
-  repo-lib list
-  repo-lib profile [list]
-  repo-lib profile create <name>
+const commands: Record<CommandName, {usage: string; summary: string; details: string}> = {
+	init: {
+		usage: 'init',
+		summary: 'Set up your first worktree and library',
+		details: `Choose separate folders. Keep the plaintext library outside every Git checkout.
+You can register existing projects now and save files later with repo-lib add.
+Use repo-lib workspace add <name> for another worktree and library.`,
+	},
+	workspace: {
+		usage: 'workspace [list]',
+		summary: 'Manage worktrees and private libraries',
+		details: `  repo-lib workspace add <name>
+  repo-lib workspace switch <name>
+  repo-lib workspace rename <name> <new-name>
+  repo-lib workspace archive|unarchive <name>
+
+Run from any directory. Adding a workspace activates it. Older builds cannot
+read a workspace list. Switching selects the same workspace in the CLI and
+desktop without copying files. Archiving keeps all projects and files.
+
+  repo-lib workspace add "Client work"
+  repo-lib workspace switch Default`,
+	},
+	status: {
+		usage: 'status [--full] [--json]',
+		summary: 'Compare saved files with the worktree',
+		details: `Run in a registered project. Check only the active profile and inherited files.
+This local check skips new files and makes no changes or network requests.
+
+  --full  Compare beyond the default 32 MiB per side.
+  --json  Print all files, scopes and counts as JSON. Keep this output private.
+          It includes filenames and the active profile name, never file contents.
+
+A successful check exits 0 even if files differ or could not be compared.
+Use repo-lib status --full --json to include large files in scripted checks.`,
+	},
+	list: {
+		usage: 'list',
+		summary: 'List saved paths in the active profile',
+		details: `Run in a registered project. Paths are relative to the project root.
+Use repo-lib status to check the saved copies against your local files.`,
+	},
+	add: {
+		usage: 'add <path...>',
+		summary: 'Save untracked files, even ignored ones',
+		details: `Choose files or folders inside this project. Folders are scanned recursively.
+Git-tracked files are skipped. Review differing saved copies before replacement.
+
+  repo-lib add .env config/local.json
+  repo-lib add -- -file-with-leading-dash`,
+	},
+	push: {
+		usage: 'push [--all]',
+		summary: 'Refresh saved copies from the worktree',
+		details: `Missing local files stay saved. Review overwrites and removal of saved copies
+now tracked by Git. This command does not push commits to a Git remote.
+
+  --all  Also review new untracked files outside Git's ignore rules.
+
+Use repo-lib add .env to include an ignored file explicitly.`,
+	},
+	pull: {
+		usage: 'pull',
+		summary: 'Update Git and restore saved files',
+		details: `A remote-backed project needs a clean tracked worktree and a matching upstream.
+A completed Git update stays in place if you cancel the file review.
+Local-only projects restore private files without updating tracked source.
+
+Run repo-lib status first for a local check without fetching or writing files.`,
+	},
+	profile: {
+		usage: 'profile [list]',
+		summary: 'Manage environments and file overrides',
+		details: `  repo-lib profile create <name>
   repo-lib profile duplicate <name>
   repo-lib profile switch <name|Shared>
   repo-lib profile rename <name> <new-name>
   repo-lib profile archive|unarchive <name>
   repo-lib profile customize|share|reset <project-relative-file>
-  repo-lib whats-new
-  repo-lib --help
-  repo-lib --version
 
-Commands:
-  init          Configure the library/worktree pair
-  export        Create a private backup of registered projects and profiles
-  import        Verify a backup and activate it in a separate library
-  add           Add explicit untracked files or directories
-  push          Update payload paths already present in the library
-  push --all    Also add new, non-ignored untracked files
-  pull          Fast-forward Git, then restore library payload
-  list          List current-project payload files
-  profile       Manage project environments and shared files
-  customize     Save an independent copy for the active profile
-  share         Promote this profile's saved file to the shared version
-  reset         Discard this override and use the shared version
-  whats-new     Show this build’s version, channel and release highlights
+Back up with repo-lib export before creating the first profile.
+Use a path from repo-lib list. Customize makes a private copy for this profile.
+Share promotes its saved copy to Shared. Reset discards the override.
+
+  repo-lib profile create Development
+  repo-lib profile customize .env
+  repo-lib profile switch Shared`,
+	},
+	export: {
+		usage: 'export',
+		summary: 'Back up the active workspace',
+		details: `Choose a private parent folder for a new plaintext backup.
+The backup includes saved files, archived profiles and restore addresses.
+Save worktree changes first. Back up tracked source separately.`,
+	},
+	import: {
+		usage: 'import',
+		summary: 'Verify a backup and use a new library',
+		details: `Choose a trusted backup, matching Git checkouts and a new library location.
+Import preserves the previous configuration and library. It changes no checkout
+files. Run repo-lib status in a project to check it before restoring.`,
+	},
+	'whats-new': {
+		usage: 'whats-new',
+		summary: 'Read highlights for the running build',
+		details: 'Read the version, channel and highlights offline. Use --version for the version alone.',
+	},
+};
+
+function isCommand(value: string): value is CommandName {
+	return Object.hasOwn(commands, value);
+}
+
+export function helpText(topic?: string) {
+	if (!topic || !isCommand(topic)) return HELP_TEXT;
+	const {usage, summary, details} = commands[topic];
+	return `${summary}\n\nUsage:\n  repo-lib ${usage}\n\n${details}\n`;
+}
+
+export const HELP_TEXT = `repo-lib — keep untracked project files in a local library
+
+Usage:
+${Object.values(commands)
+	.map(({usage, summary}) => `  repo-lib ${usage.padEnd(25)}  ${summary}`)
+	.join('\n')}
+  repo-lib help [command]             Show help and examples
+  repo-lib --version, -v              Print the version
+
+Run repo-lib <command> --help or -h for details. Start with repo-lib init.
+Change the active library with repo-lib workspace switch <name>.
 
 Updates and support:
   https://github.com/AlexisSliwak/repo-lib/releases

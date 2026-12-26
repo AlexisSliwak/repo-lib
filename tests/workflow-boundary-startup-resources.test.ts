@@ -5,7 +5,18 @@ import {pullWorkflow, pushWorkflow} from '../src/core/workflows.js';
 import {readText, publishToBareRemote, createSandbox, FakeUi, git, initRepository} from './helpers.js';
 import {registerProjects, runSync} from './workflow-fixture.js';
 
-const observed = vi.hoisted(() => ({events: [] as string[], fail: false}));
+const observed = vi.hoisted(() => ({events: [] as string[], fail: false, indexReads: 0}));
+vi.mock('node:child_process', async importOriginal => {
+	const actual = await importOriginal<typeof import('node:child_process')>();
+	return {
+		...actual,
+		spawn: (...args: Parameters<typeof actual.spawn>) => {
+			if (args[1]?.includes('ls-files') && (args[1].includes('--stage') || args[1].includes('--cached')))
+				observed.indexReads++;
+			return actual.spawn(...args);
+		},
+	};
+});
 vi.mock('../src/core/git.js', async importOriginal => {
 	const actual = await importOriginal<typeof import('../src/core/git.js')>();
 	return {
@@ -20,6 +31,7 @@ vi.mock('../src/core/git.js', async importOriginal => {
 afterEach(() => {
 	observed.events = [];
 	observed.fail = false;
+	observed.indexReads = 0;
 });
 
 it.each(['add', 'push', 'local pull', 'remote pull'] as const)(
@@ -46,6 +58,7 @@ it.each(['add', 'push', 'local pull', 'remote pull'] as const)(
 			return result;
 		};
 		const options = sandbox.options(sandbox.worktree);
+		observed.indexReads = 0;
 		const result = await runSync(command === 'add' || command === 'push' ? command : 'pull', ui, options, [
 			'private.env',
 		]);
@@ -61,6 +74,9 @@ it.each(['add', 'push', 'local pull', 'remote pull'] as const)(
 					? ['git start', 'git finished', 'boundaries']
 					: ['boundaries'],
 		);
+		// A Git fast-forward has its own preflight. Local planning needs only
+		// one read for both tracked membership and uninitialized submodules.
+		if (command !== 'remote pull') expect(observed.indexReads).toBe(1);
 	},
 );
 

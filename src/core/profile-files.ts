@@ -1,16 +1,16 @@
 import path from 'node:path';
 import {rm} from 'node:fs/promises';
 import {RepoLibError, errorMessage} from './errors.js';
+import {mapConcurrent} from './concurrency.js';
 import {
-	assertSafePath,
 	copyFileAtomic,
-	crossesNestedGitWorktree,
-	fileState,
 	filesEqual,
+	METADATA_CONCURRENCY,
+	payloadInspector,
 	sameFileState,
 	type FileState,
 } from './filesystem.js';
-import {fromPortablePath, isReservedPayloadPath, toPortablePath} from './path-policy.js';
+import {fromPortablePath} from './path-policy.js';
 
 export class ProfileRecoveryError extends RepoLibError {}
 
@@ -28,19 +28,27 @@ export interface ProfileWrite {
 	previous?: ProfileFile;
 }
 
-export async function inspectProfileFile(root: string, file: string): Promise<ProfileFile> {
-	const target = path.join(root, fromPortablePath(file));
-	if (!file || isReservedPayloadPath(file) || toPortablePath(path.relative(root, target)) !== file)
-		throw new RepoLibError('Choose a file from the current project.');
-	await assertSafePath(root, target);
-	if (await crossesNestedGitWorktree(root, target)) throw new RepoLibError(`“${file}” belongs to a nested project.`);
-	return {root, file, path: target, state: await fileState(target, 'destination')};
+export async function inspectProfileFile(
+	root: string,
+	file: string,
+	inspect = payloadInspector(),
+): Promise<ProfileFile> {
+	const entry = await inspect(root, file);
+	if (entry === 'nested-project') throw new RepoLibError(`“${file}” belongs to a nested project.`);
+	if (typeof entry === 'string' && entry !== 'missing')
+		throw new RepoLibError(`Cannot use “${file}” (${entry}). Choose a regular file.`);
+	return {root, file, path: path.join(root, fromPortablePath(file)), state: entry === 'missing' ? null : entry};
 }
 
-export async function verifyProfileFile(snapshot: ProfileFile) {
-	const current = await inspectProfileFile(snapshot.root, snapshot.file);
+export async function verifyProfileFile(snapshot: ProfileFile, inspect = payloadInspector()) {
+	const current = await inspectProfileFile(snapshot.root, snapshot.file, inspect);
 	if (!sameFileState(snapshot.state, current.state))
 		throw new RepoLibError(`“${snapshot.file}” changed during review. Review the profile again.`);
+}
+
+export async function verifyProfileFiles(files: readonly ProfileFile[], signal?: AbortSignal) {
+	const inspect = payloadInspector();
+	await mapConcurrent(files, METADATA_CONCURRENCY, file => verifyProfileFile(file, inspect), signal);
 }
 
 export async function matches(first: ProfileFile, second: ProfileFile, signal?: AbortSignal) {
@@ -48,11 +56,11 @@ export async function matches(first: ProfileFile, second: ProfileFile, signal?: 
 		first.state &&
 		second.state &&
 		first.state.size === second.state.size &&
-		(await filesEqual(first.path, second.path, signal)),
+		(await filesEqual(first.path, second.path, signal, {source: first.state, destination: second.state})),
 	);
 }
 
-export async function writeProfileFile(before: ProfileFile, after?: ProfileFile) {
+export async function writeProfileFile(libraryRoot: string, before: ProfileFile, after?: ProfileFile) {
 	if (after) {
 		if (!after.state) throw new RepoLibError(`The saved version of “${after.file}” is missing.`);
 		await copyFileAtomic(
@@ -61,6 +69,7 @@ export async function writeProfileFile(before: ProfileFile, after?: ProfileFile)
 			before.root,
 			{source: after.state, destination: before.state},
 			after.root,
+			{libraryRoot},
 		);
 	} else {
 		await verifyProfileFile(before);
@@ -71,6 +80,7 @@ export async function writeProfileFile(before: ProfileFile, after?: ProfileFile)
 /** No worktree edit is allowed unless its old bytes are independently recoverable.
  * Undo only our own writes, never a file edited by another process during recovery. */
 export async function applyProfileSwitch(
+	libraryRoot: string,
 	changes: readonly ProfileWrite[],
 	check: (file: string, recovering: boolean) => Promise<void>,
 	commit: () => Promise<void>,
@@ -85,7 +95,7 @@ export async function applyProfileSwitch(
 			if (before.state && !previous?.state) throw new RepoLibError(`No recoverable copy for “${before.file}”.`);
 			if (previous) await verifyProfileFile(previous);
 			signal?.throwIfAborted();
-			await writeProfileFile(before, after);
+			await writeProfileFile(libraryRoot, before, after);
 			publishing = before.file;
 			const snapshot = await inspectProfileFile(before.root, before.file);
 			if (after ? !(await matches(snapshot, after)) : snapshot.state)
@@ -93,7 +103,10 @@ export async function applyProfileSwitch(
 			published.push({snapshot, original: before.state ? previous : undefined});
 			publishing = undefined;
 		}
-		for (const {snapshot} of published) await verifyProfileFile(snapshot);
+		await verifyProfileFiles(
+			published.map(item => item.snapshot),
+			signal,
+		);
 		signal?.throwIfAborted();
 		await commit();
 	} catch (error) {
@@ -101,7 +114,7 @@ export async function applyProfileSwitch(
 		for (const {snapshot, original} of published.reverse()) {
 			try {
 				await check(snapshot.file, true);
-				await writeProfileFile(snapshot, original);
+				await writeProfileFile(libraryRoot, snapshot, original);
 			} catch {
 				inspect.push(snapshot.file);
 			}

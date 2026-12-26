@@ -21,6 +21,11 @@ it.each([
 	{args: [], code: 0, pattern: /Usage:/u},
 	{args: ['--help'], code: 0, pattern: /Usage:/u},
 	{args: ['push', '--help'], code: 0, pattern: /Usage:/u},
+	{args: ['help', 'status'], code: 0, pattern: /32 MiB[\s\S]+filenames[\s\S]+profile name/iu},
+	{args: ['profile', '-h'], code: 0, pattern: /repo-lib profile switch Shared/u},
+	{args: ['help', 'add'], code: 0, pattern: /repo-lib add -- -/u},
+	{args: ['help', 'unknown'], code: 2, pattern: /Unknown command/u},
+	{args: ['add'], code: 2, pattern: /requires at least one path[\s\S]+repo-lib add \.env/u},
 	{args: ['whats-new'], code: 0, pattern: /Repo Lib .*(Stable|Nightly)[\s\S]+profiles/iu},
 	{args: ['--version'], code: 0, pattern: /^\d+\.\d+\.\d+/u},
 	{args: ['unknown-command'], code: 2, pattern: /Unknown command/u},
@@ -41,3 +46,19 @@ it.each([
 	expect(process.exitCode).toBe(code);
 	expect(output.join('')).toMatch(pattern);
 });
+
+it.each(['init', 'workspace', 'status', 'list', 'add', 'push', 'pull', 'profile', 'export', 'import', 'whats-new'])(
+	'shows focused, offline help for %s',
+	async topic => {
+		process.argv = ['node', 'repo-lib', topic, '--help'];
+		const output: string[] = [];
+		vi.spyOn(process.stdout, 'write').mockImplementation(value => {
+			output.push(String(value));
+			return true;
+		});
+		await import('../src/cli.js');
+		expect(process.exitCode).toBe(0);
+		expect(output.join('')).toContain('Usage:\n  repo-lib ' + topic);
+		expect(output.join('')).not.toContain('Updates and support:');
+	},
+);

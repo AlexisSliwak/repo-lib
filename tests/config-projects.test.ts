@@ -179,7 +179,7 @@ describe('configuration', () => {
 		expect(() => normalizeProjectRelativePath('project:stream')).toThrow('alternate data streams');
 		expect(() => normalizeProjectRelativePath('parent/project::$DATA')).toThrow('alternate data streams');
 	});
-	it.runIf(process.platform === 'win32')('rejects reserved project segments regardless of case', () => {
+	it('rejects reserved project segments regardless of case', () => {
 		expect(() => normalizeProjectRelativePath('group/.GIT/child')).toThrow('reserved');
 		expect(() => normalizeProjectRelativePath('REMOTE-REPO.TXT/child')).toThrow('reserved');
 	});

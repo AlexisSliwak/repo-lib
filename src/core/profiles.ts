@@ -2,51 +2,10 @@ import path from 'node:path';
 import type {ProjectProfile, RepoLibConfig} from './config.js';
 import type {ProjectContext} from './projects.js';
 import {RepoLibError} from './errors.js';
-import {
-	assertSafePath,
-	crossesNestedGitWorktree,
-	getPathType,
-	walkRegularFiles,
-	type SkippedPath,
-} from './filesystem.js';
+import {checkedPath, walkRegularFiles, type SkippedPath} from './filesystem.js';
 import {PROFILE_DIRECTORY, fromPortablePath, payloadPathIdentity, sortPayloadPaths} from './path-policy.js';
 
 export const SHARED = 'Shared';
-
-export const profileActions = [
-	'list',
-	'create',
-	'duplicate',
-	'rename',
-	'switch',
-	'archive',
-	'unarchive',
-	'customize',
-	'share',
-	'reset',
-] as const;
-export type ProfileAction = (typeof profileActions)[number];
-export interface ProfileRequest {
-	action: ProfileAction;
-	/** A profile name, or an exact portable filename for a file operation. */
-	target?: string;
-	name?: string;
-}
-export function isProfileRequest(value: unknown): value is ProfileRequest {
-	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-	const {action, name, target} = value as Partial<ProfileRequest>;
-	if (
-		!action ||
-		!profileActions.includes(action) ||
-		Object.keys(value).some(key => !['action', 'name', 'target'].includes(key))
-	)
-		return false;
-	const named = action === 'create' || action === 'duplicate' || action === 'rename';
-	if (name !== undefined && (!named || typeof name !== 'string')) return false;
-	return action === 'create' || action === 'duplicate' || action === 'list'
-		? target === undefined
-		: typeof target === 'string' && target.length > 0;
-}
 
 export function projectProfiles(config: RepoLibConfig, project: string): ProjectProfile[] {
 	return config.profiles?.filter(entry => payloadPathIdentity(entry.project) === payloadPathIdentity(project)) ?? [];
@@ -75,10 +34,13 @@ export function layerExclusions(context: ProjectContext, root: string) {
 }
 
 export async function assertLayer(config: RepoLibConfig, layer: LibraryLayer) {
-	if (await crossesNestedGitWorktree(config.libraryRoot, layer.root))
-		throw new RepoLibError('A library location is inside a nested Git project.');
-	await assertSafePath(config.libraryRoot, layer.root, {allowRoot: true, allowMissing: !layer.profile});
-	if (layer.profile && (await getPathType(layer.root)) !== 'directory')
+	const {type} = await checkedPath(config.libraryRoot, layer.root, {
+		allowRoot: true,
+		allowMissing: !layer.profile,
+		rejectNested: true,
+		...(!layer.profile && {location: 'library'}),
+	});
+	if (layer.profile && type !== 'directory')
 		throw new RepoLibError(
 			`The storage for profile “${layer.profile.name}” is unavailable. Restore the profile directory before continuing.`,
 		);
@@ -158,7 +120,13 @@ export async function inventory(
 			}
 		}
 	}
-	return {files: sortPayloadPaths([...paths.values()]), owners, skipped, primary: active ?? shared, view};
+	return {
+		files: active ? sortPayloadPaths([...paths.values()]) : view.shared,
+		owners,
+		skipped,
+		primary: active ?? shared,
+		view,
+	};
 }
 
 export function fileLayer(state: Inventory, file: string): LibraryLayer {

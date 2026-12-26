@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
-import {readFile, readdir} from 'node:fs/promises';
+import {readFile, readdir, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 
@@ -48,6 +48,23 @@ export async function checkRecovery({scratch, win, run, until, click, input}) {
 	assert.equal(await readFile(configFile, 'utf8'), config);
 	assert.deepEqual(await readdir(worktreeRoot), before);
 	assert.doesNotMatch(await run("window.repoLib.diagnostics('read')"), /example\.invalid|unsaved-name/);
+	// A CLI switch after launch should bind a new form to the freshly opened profile.
+	const changed = JSON.parse(config);
+	changed.profiles[0].active = false;
+	await writeFile(configFile, JSON.stringify(changed));
+	await click('tools/atlas', '#project-nav button');
+	await until("document.querySelector('.profile-select')?.value==='Shared'");
+	await click('New profile');
+	await input('Shared');
+	await click('Edit and retry');
+	await field('Shared');
+	await click('Cancel operation', 'dialog button');
+	await click('Done', 'dialog button');
+	await until("!document.querySelector('dialog[open]')");
+	await writeFile(configFile, config);
+	await click('Reload workspace');
+	await until("document.querySelector('.profile-select')?.value==='Development'");
+	assert.equal(await run('(async()=>Boolean((await window.repoLib.recovery()).draft))()'), false);
 	console.log(
 		'Verified correction, renderer crash recovery, fresh confirmation, cancellation and private input isolation.',
 	);

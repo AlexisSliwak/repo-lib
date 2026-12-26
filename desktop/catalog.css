@@ -198,6 +198,7 @@ main:has(> .setup-panel) {
 	min-width: 0;
 }
 .check-status {
+	flex-wrap: wrap;
 	gap: 7px;
 	margin-top: 8px;
 }
@@ -632,6 +633,26 @@ main:has(> .setup-panel) {
 .profile-manager .muted {
 	font-size: 12px;
 	margin-bottom: 10px;
+}
+.profile-manager input {
+	width: 100%;
+	font-size: 13px;
+	border: 1px solid var(--border);
+	background: var(--canvas);
+	border-radius: 6px;
+	padding: 7px 9px;
+}
+.profile-manager .profile-count {
+	margin: 7px 0;
+}
+.profile-manager .pager {
+	margin: 8px 0 0;
+	flex-wrap: wrap;
+	gap: 6px;
+	font-size: 12px;
+}
+.profile-manager .pager button {
+	padding-inline: 6px;
 }
 .profile-entry .button.small {
 	font-size: 11.5px;
@@ -1203,5 +1224,93 @@ dialog.switcher {
 	}
 	.sync-guide summary {
 		text-align: left;
+	}
+}
+
+/* Catalog navigation and quick search */
+.catalog-tools .search input {
+	flex: 1;
+}
+.files-head .catalog-tools {
+	min-width: 0;
+}
+.files-head .file-sort {
+	field-sizing: content;
+	min-width: 82px;
+}
+.file-identity {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	column-gap: 6px;
+	min-width: 0;
+}
+.file-identity .library-size {
+	display: none;
+	color: var(--muted);
+	font: 11.5px/1.5 var(--mono);
+	padding: 0 3px 3px;
+}
+.file-list:is([data-sort='largest'], [data-sort='smallest']) .library-size {
+	display: block;
+}
+.catalog-pager .page-number {
+	background: var(--panel);
+	border: 1px solid var(--border);
+	border-radius: 7px;
+	font: 12px var(--mono);
+	padding: 6px 8px;
+	width: 10ch;
+}
+.switcher .quick-scopes {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px;
+	padding: 9px 12px;
+	border-bottom: 1px solid var(--subtle);
+}
+.quick-scopes .quick-scope {
+	background: transparent;
+	border-color: transparent;
+	color: var(--muted);
+}
+.quick-scopes .quick-scope[aria-pressed='true'] {
+	background: var(--active);
+	color: var(--accent);
+}
+.switcher .quick-count {
+	margin-left: auto;
+	font-variant-numeric: tabular-nums;
+}
+.switcher .quick-footer {
+	flex-wrap: wrap;
+}
+.switcher .quick-pager {
+	gap: 8px;
+	margin: 0 0 0 8px;
+}
+.switcher .quick-pager:empty {
+	display: none;
+}
+.switcher .quick-pager button {
+	padding: 3px 8px;
+}
+.switcher .quick-option :is(.option-title, .option-hint) {
+	unicode-bidi: isolate;
+	white-space: pre-wrap;
+}
+@container files (max-width: 710px) {
+	.files-head .catalog-tools {
+		flex: 1 1 390px;
+	}
+	.files-head .search {
+		flex: 1 1 125px;
+	}
+	.files-head .catalog-tools select {
+		padding-inline: 6px;
+	}
+	.files-head .name-order .icon,
+	.files-head .search kbd {
+		display: none;
 	}
 }

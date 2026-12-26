@@ -1,17 +1,28 @@
 import {mkdir, readFile, readdir, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {afterEach, expect, it, vi} from 'vitest';
-import {loadConfig, saveConfig} from '../src/core/config.js';
+import {
+	assertCanonicalConfig,
+	loadConfig,
+	protectedWorkspaceRoots,
+	saveConfig,
+	withWorkspace,
+} from '../src/core/config.js';
 import {createSandbox} from './helpers.js';
 
-const special = vi.hoisted(() => ({path: '', reads: 0}));
+const special = vi.hoisted(() => ({path: '', offline: '', reads: 0}));
 vi.mock('node:fs/promises', async importOriginal => {
 	const actual = await importOriginal<typeof import('node:fs/promises')>();
 	return {
 		...actual,
-		stat: async (...args: Parameters<typeof actual.stat>) => {
-			const value = await actual.stat(...args);
-			return String(args[0]) === special.path ? {...value, isFile: () => false} : value;
+		lstat: async (...args: Parameters<typeof actual.lstat>) => {
+			const value = await actual.lstat(...args);
+			return String(args[0]) === special.path ? Object.assign(value, {isFile: () => false}) : value;
+		},
+		realpath: async (...args: Parameters<typeof actual.realpath>) => {
+			if (String(args[0]) === special.offline)
+				throw Object.assign(new Error('Disconnected test drive'), {code: 'ENODEV'});
+			return actual.realpath(...args);
 		},
 		readFile: async (...args: Parameters<typeof actual.readFile>) => {
 			if (String(args[0]) === special.path) special.reads++;
@@ -22,7 +33,25 @@ vi.mock('node:fs/promises', async importOriginal => {
 
 afterEach(() => {
 	special.path = '';
+	special.offline = '';
 	special.reads = 0;
+});
+
+it('reserves a disconnected drive without requiring it for other workspaces', async () => {
+	await using box = await createSandbox();
+	const home = await saveConfig({libraryRoot: box.library, worktreeRoot: box.worktree}, box);
+	const remote = {
+		...home,
+		libraryRoot: path.join(box.root, 'remote-library'),
+		worktreeRoot: path.join(box.root, 'remote-worktree'),
+	};
+	const file = withWorkspace(remote, 'Home', home);
+	file.workspaces[0]!.archived = true;
+	await writeFile(box.configPath, JSON.stringify(file));
+	special.offline = remote.libraryRoot;
+	expect(await loadConfig(box)).toEqual(home);
+	expect(await protectedWorkspaceRoots(file)).toContain(remote.libraryRoot);
+	await expect(assertCanonicalConfig(remote)).rejects.toMatchObject({code: 'CONFIG_PATH_INVALID'});
 });
 
 it.each(['load', 'save'])('rejects a special configuration file before %s I/O', async operation => {

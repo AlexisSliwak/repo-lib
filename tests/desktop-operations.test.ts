@@ -83,7 +83,7 @@ it('drains cancellation before admitting a new operation and preserves cleanup d
 	});
 	await Promise.resolve();
 	const id = question().id;
-	expect(operations.isDirectoryQuestion(id)).toBe(true);
+	expect(operations.directoryQuestion(id)).toMatchObject({id, message: 'Directory'});
 	expect(operations.answer(id, '  ')).toBe(false);
 	const draining = operations.cancel();
 	expect(() => operations.run(async () => ({}))).toThrow(/already running/u);
@@ -276,4 +276,27 @@ it('cancels and drains an in-flight comparison before a sync can change files', 
 	expect((await next).status).toBe('completed');
 	expect(wrote).toBe(true);
 	expect(await operations.compare(id, 'local')).toEqual({kind: 'unavailable'});
+});
+
+it('permits folder selection only during an active path or local repository prompt', async () => {
+	const {operations, question} = session();
+	const result = operations.run(async ui => {
+		await ui.text('Profile name', '', {initial: ''});
+		await ui.text('Repository address', '', {initial: '', localRepository: true, detail: 'Choose a repository'});
+		return {};
+	});
+	await Promise.resolve();
+	const first = question();
+	expect(operations.directoryQuestion(first.id)).toBeUndefined();
+	operations.answer(first.id, 'Work');
+	await new Promise<void>(resolve => setImmediate(resolve));
+	const address = question();
+	expect(operations.directoryQuestion(first.id)).toBeUndefined();
+	expect(operations.directoryQuestion(address.id)).toMatchObject({
+		localRepository: true,
+		detail: 'Choose a repository',
+	});
+	await operations.cancel();
+	expect(operations.directoryQuestion(address.id)).toBeUndefined();
+	expect(await result).toMatchObject({status: 'cancelled'});
 });

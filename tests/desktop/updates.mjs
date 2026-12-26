@@ -5,8 +5,9 @@ import {writeFileSync} from 'node:fs';
 import {mkdir, readFile, readdir, rename, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {app, dialog, shell} from 'electron';
-import {release} from './controls.mjs';
+import {release} from './release.mjs';
 
+const workspaceFormat = 'repo-lib-workspaces-1';
 const digest = data => createHash('sha256').update(data).digest('hex');
 
 async function testArchive(scratch, version) {
@@ -18,7 +19,7 @@ async function testArchive(scratch, version) {
 	await writeFile(path.join(root, 'Repo Lib'), 'Test fixture, never execute', {mode: 0o700});
 	await writeFile(
 		path.join(resources, 'package.json'),
-		JSON.stringify({name: 'repo-lib-desktop', version, main: 'desktop/main.js'}),
+		JSON.stringify({name: 'repo-lib-desktop', version, workspaceFormat, main: 'desktop/main.js'}),
 	);
 	await writeFile(path.join(resources, 'desktop', 'main.js'), '// synthetic fixture');
 	return execFileSync('/usr/bin/tar', ['-czf', '-', '-C', scratch, folder]);
@@ -28,6 +29,15 @@ async function testArchive(scratch, version) {
 export async function updateFixture(mode, scratch) {
 	const version = mode === 'consent' ? '99.1.0' : '99.1.1';
 	const releaseInfo = release(false, version);
+	const file = path.join(scratch, 'config.json');
+	const asRegistry = config =>
+		JSON.stringify({
+			format: workspaceFormat,
+			active: 'Default',
+			workspaces: [{name: 'Default', archived: false, config: JSON.parse(config)}],
+		});
+	if (mode !== 'consent') releaseInfo.body += '\n<!-- repo-lib-workspaces-1 -->';
+	if (mode === 'download') await writeFile(file, asRegistry(await readFile(file, 'utf8')));
 	const requests = [];
 	let finishCheck, finishDownload;
 	let aborted = 0;
@@ -124,7 +134,17 @@ export async function updateFixture(mode, scratch) {
 			await click('Dismiss');
 			await until("document.querySelector('#update-notice').hidden");
 			assert.equal(requests.length, 1);
-			console.log('Confirmed no traffic before consent, a non-disruptive notification and dismissal.');
+			// An offer can become incompatible after checks finish, without another network request.
+			await writeFile(file, asRegistry(config));
+			await click('Reload workspace');
+			await until("!document.querySelector('#refresh').disabled");
+			await click('Workspace details');
+			await click('Updates');
+			await until("document.querySelector('#release-check').innerText.includes('multiple workspaces')");
+			assert.equal(await run("document.querySelectorAll('.installer-actions button, .portable-update').length"), 0);
+			assert.equal(requests.length, 1);
+			await writeFile(file, config);
+			console.log('Confirmed no traffic before consent, dismissal and live workspace compatibility.');
 			app.quit();
 			return;
 		}
@@ -135,6 +155,7 @@ export async function updateFixture(mode, scratch) {
 			await until("!document.querySelector('#update-notice').hidden");
 			assert.equal(requests.length, 1);
 			await click('Review update');
+			assert.equal(await run('window.repoLib.updateStatus().then(s=>s.workspaceFormat)'), workspaceFormat);
 			assert.equal(await run("document.querySelector('#automaticChecks').checked"), true);
 			assert.equal(await run("document.querySelector('#automaticDownloads').checked"), false);
 			await run("document.querySelector('#automaticDownloads').click()");
@@ -176,6 +197,33 @@ export async function updateFixture(mode, scratch) {
 				assert.deepEqual(await readdir(destination + '-original'), []);
 				assert.equal(await readFile(path.join(scratch, 'config.json'), 'utf8'), config);
 				assert.equal(requests.length, 5);
+				await click('Done', 'dialog button');
+				// Simulate a config change after the final approval and before extraction finishes.
+				const send = win.webContents.send;
+				win.webContents.send = function (channel, event, ...rest) {
+					if (channel === 'repo:progress' && event.kind === 'busy' && event.message.includes('Unpacking'))
+						writeFileSync(file, '{invalid');
+					return send.call(this, channel, event, ...rest);
+				};
+				try {
+					await click('Install in new folder…');
+					await click('Install update', 'dialog button');
+					await until("!!document.querySelector('#operation-state .failed')");
+					const folders = await readdir(destination);
+					assert.equal(folders.length, 1);
+					const notice = await run("document.querySelector('#operation-prompt').innerText");
+					assert.ok(
+						notice.includes(path.join(destination, folders[0])),
+						'Report the separate folder even when the configuration becomes unreadable',
+					);
+					assert.equal(await run('window.repoLib.updateStatus().then(s=>s.installed)'), undefined);
+					assert.equal(requests.length, 5);
+				} finally {
+					win.webContents.send = send;
+					await writeFile(file, config);
+				}
+				await rename(destination, destination + '-unconfirmed');
+				await mkdir(destination);
 				await click('Done', 'dialog button');
 				await click('Install in new folder…');
 				await click('Install update', 'dialog button');

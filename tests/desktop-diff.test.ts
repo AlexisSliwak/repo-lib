@@ -55,3 +55,47 @@ it('limits expensive comparisons and still shows small changes after a large com
 	const prefix = 'a\n'.repeat(8000);
 	expect(diffText(prefix + 'old', prefix + 'new')?.hunks[0]?.header).toBe('@@ -7998,4 +7998,4 @@');
 });
+
+it('shows distant edits in a long settings file without including the unchanged middle', () => {
+	const before = Array.from({length: 8000}, (_, i) => `setting-${i}=original\n`);
+	const after = [...before];
+	after[1] = 'setting-1=other\n';
+	after[7990] = 'setting-7990=other\r\n';
+	const result = diffText(before.join(''), after.join(''));
+	expect(result).toMatchObject({added: 2, removed: 2, showEndings: true});
+	expect(result?.hunks.map(hunk => hunk.header)).toEqual(['@@ -1,5 +1,5 @@', '@@ -7988,7 +7988,7 @@']);
+	expect(result?.hunks.flatMap(hunk => hunk.lines.filter(line => line.kind === 'add').map(line => line.text))).toEqual([
+		after[1],
+		after[7990],
+	]);
+});
+
+it('keeps exact line numbers when insertions and removals straddle thousands of repeated lines', () => {
+	const middle = 'same\n'.repeat(8192);
+	const before = 'drop\n' + middle + 'after\n';
+	const after = middle + 'extra\n' + 'after\n';
+	const diff = diffText(before, after);
+	expect(diff?.hunks.map(hunk => hunk.header)).toEqual(['@@ -1,4 +1,3 @@', '@@ -8191,4 +8190,5 @@']);
+	expect(diff?.hunks.flatMap(hunk => hunk.lines.filter(line => line.kind !== 'context'))).toEqual([
+		{oldNumber: 1, text: 'drop\n', kind: 'remove'},
+		{newNumber: 8193, text: 'extra\n', kind: 'add'},
+	]);
+	expect(diffText(after, before)?.hunks.map(hunk => hunk.header)).toEqual(['@@ -1,3 +1,4 @@', '@@ -8190,5 +8191,4 @@']);
+});
+
+it('handles six-digit positions and declines a dense change without returning a partial preview', () => {
+	const middle = '\n'.repeat(240_000);
+	const diff = diffText('a\n' + middle + 'x', 'b\n' + middle + 'y');
+	expect(diff).toMatchObject({added: 2, removed: 2});
+	expect(diff?.hunks.map(hunk => hunk.header)).toEqual(['@@ -1,4 +1,4 @@', '@@ -239999,4 +239999,4 @@']);
+	expect(diffText('a\n'.repeat(100) + middle + 'x', 'b\n'.repeat(100) + middle + 'y')).toBeNull();
+});
+
+it('joins touching context ranges but separates them once a line can be omitted', () => {
+	for (const gap of [6, 7]) {
+		const middle = 'same\n'.repeat(gap);
+		const diff = diffText('first\n' + middle + 'last', 'one\n' + middle + 'two');
+		expect(diff?.hunks).toHaveLength(gap === 6 ? 1 : 2);
+		expect(diff?.hunks.flatMap(hunk => hunk.lines).filter(line => line.kind === 'context')).toHaveLength(6);
+	}
+});

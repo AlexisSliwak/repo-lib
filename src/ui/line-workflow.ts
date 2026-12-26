@@ -2,12 +2,12 @@ import {stripVTControlCharacters, styleText} from 'node:util';
 import {CancelledError} from '../core/errors.js';
 import type {WorkflowUi} from '../core/workflows.js';
 import {workflowFailure} from './workflow-failure.js';
-import {messageStyle, type MessageKind} from './message-style.js';
+import {messageStyle, terminalJson, type MessageKind} from './message-style.js';
 
 /** Write complete lines directly for listings and commands with redirected streams. */
 export async function runLineWorkflow(
 	workflow: (ui: WorkflowUi) => Promise<unknown>,
-	useTerminalColors = false,
+	format: 'plain' | 'color' | 'json' = 'plain',
 ): Promise<number> {
 	const cancellation = new AbortController();
 	const {signal} = cancellation;
@@ -18,9 +18,13 @@ export async function runLineWorkflow(
 	};
 	const interrupt = (): void => cancellation.abort(new CancelledError('Cancelled; any completed changes remain.'));
 	const write = (kind: MessageKind, message: string): void => {
+		if (format === 'json') {
+			process.stderr.write(`repo-lib: ${stripVTControlCharacters(message)}\n`);
+			return;
+		}
 		const {icon, color} = messageStyle[kind];
 		const line = `${icon} ${stripVTControlCharacters(message)}`;
-		process.stdout.write(`${useTerminalColors ? styleText(color, line) : line}\n`);
+		process.stdout.write(`${format === 'color' ? styleText(color, line) : line}\n`);
 	};
 	const requireTerminal = async (): Promise<never> => {
 		signal.throwIfAborted();
@@ -28,8 +32,9 @@ export async function runLineWorkflow(
 	};
 
 	async function execute(): Promise<void> {
-		process.stdout.write(`${useTerminalColors ? styleText(['bold', 'cyan'], 'repo-lib') : 'repo-lib'}\n`);
-		await workflow({
+		if (format !== 'json')
+			process.stdout.write(`${format === 'color' ? styleText(['bold', 'cyan'], 'repo-lib') : 'repo-lib'}\n`);
+		const result = await workflow({
 			signal,
 			text: requireTerminal,
 			select: requireTerminal,
@@ -45,6 +50,7 @@ export async function runLineWorkflow(
 			},
 		});
 		signal.throwIfAborted();
+		if (format === 'json') process.stdout.write(terminalJson(result) + '\n');
 	}
 
 	process.on('SIGINT', interrupt);

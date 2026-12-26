@@ -2,7 +2,10 @@ import {mkdir, readFile, readdir, rename, rm, rmdir, stat, utimes, writeFile} fr
 import path from 'node:path';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {captureCopyState, copyFileAtomic} from '../src/core/filesystem.js';
-import {initWorkflow} from '../src/core/workflows.js';
+import {initWorkflow, profileWorkflow} from '../src/core/workflows.js';
+import {loadConfig} from '../src/core/config.js';
+import {profileRoot} from '../src/core/profiles.js';
+import {createProjectPair, registerProjects, runSync, syncCommands} from './workflow-fixture.js';
 import {FakeUi} from './helpers.js';
 import {replaceFileAtomic} from '../src/core/atomic-file.js';
 import {createSandbox, type Sandbox} from './helpers.js';
@@ -53,6 +56,41 @@ describe('atomic replacement failure safety', () => {
 		expect(await readFile(destination, 'utf8')).toBe(side === 'source' ? 'original' : 'concurrent edit');
 		expect(await readFile(source, 'utf8')).toBe(side === 'source' ? 'concurrent edit' : 'source');
 		expect(await readdir(sandbox.library)).toEqual(['payload']);
+	});
+
+	it.each(syncCommands)('stops %s if a checkout takes over the library root during staging', async command => {
+		const {project, library} = await createProjectPair(sandbox);
+		await registerProjects(sandbox, ['project']);
+		await writeFile(path.join(project, 'local'), 'unsaved');
+		await writeFile(path.join(library, 'local'), 'saved');
+		failures.afterCopy = async () => {
+			await mkdir(path.join(sandbox.library, '.git'));
+		};
+		const ui = new FakeUi({confirm: [true, true]});
+		await expect(runSync(command, ui, sandbox.options(project), ['local'])).rejects.toThrow(/Git metadata/u);
+		expect(await readFile(path.join(project, 'local'), 'utf8')).toBe('unsaved');
+		expect(await readFile(path.join(library, 'local'), 'utf8')).toBe('saved');
+		expect(await readdir(library)).toEqual(['local']);
+		expect((await readdir(project)).some(name => name.endsWith('.tmp'))).toBe(false);
+	});
+
+	it('stops a profile override if the library becomes a checkout during staging', async () => {
+		const {project, library} = await createProjectPair(sandbox);
+		await registerProjects(sandbox, ['project']);
+		const options = sandbox.options(project);
+		const ui = new FakeUi({confirm: [true, true]});
+		await writeFile(path.join(project, 'local'), 'unsaved');
+		await writeFile(path.join(library, 'local'), 'shared');
+		await profileWorkflow(ui, {action: 'create', name: 'Private'}, options);
+		const config = await loadConfig(options);
+		const root = profileRoot(config, config.profiles![0]!);
+		failures.afterCopy = async () => {
+			await mkdir(path.join(sandbox.library, '.git'));
+		};
+		await expect(profileWorkflow(ui, {action: 'customize', target: 'local'}, options)).rejects.toThrow(/Git metadata/u);
+		expect(await readdir(root)).toEqual([]);
+		expect(await readFile(path.join(library, 'local'), 'utf8')).toBe('shared');
+		expect(await readFile(path.join(project, 'local'), 'utf8')).toBe('unsaved');
 	});
 
 	it.each(['file', 'directory'].flatMap(kind => [false, true].map(existing => ({kind, existing}))))(

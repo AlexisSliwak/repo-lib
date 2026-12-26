@@ -5,6 +5,7 @@ import {expect, it} from 'vitest';
 import {downloadVerified, latestRelease, releaseChannel, repository} from '../desktop/releases.js';
 import {isNightly, planNightly, stampNightly, verifyUploaded} from '../scripts/nightly.mjs';
 import {prepareRelease} from '../scripts/prepare-release.mjs';
+import {release as desktopRelease} from './desktop/release.mjs';
 import {downloadNotes} from '../scripts/release-assets.mjs';
 import {createSandbox, linkDirectory} from './helpers.js';
 
@@ -18,6 +19,19 @@ const targets = {
 	'darwin-x64': ['macos-x64.pkg', 'macos-x64.zip'],
 	'darwin-arm64': ['macos-arm64.pkg', 'macos-arm64.zip'],
 };
+
+it.each(Object.entries(targets))('simulates native installers and portable updates for %s', (target, suffixes) => {
+	const [platform, arch] = target.split('-');
+	for (const nightly of [false, true]) {
+		const {assets, tag_name} = desktopRelease(nightly, undefined, {platform, arch});
+		const names = suffixes
+			.filter(suffix => suffix !== 'cli.tgz')
+			.map(suffix => 'repo-lib-' + tag_name.slice(1) + '-' + suffix);
+		expect(assets.map(asset => asset.name).sort()).toEqual([...names, 'SHA256SUMS'].sort());
+		expect(assets[0].name).toMatch(/.(?:zip|tar.gz)$/u);
+		expect(assets[1].name).toBe('SHA256SUMS');
+	}
+});
 
 async function withBuilds(check, buildVersion = version) {
 	const {root, worktree: builds, cleanup} = await createSandbox();
@@ -167,6 +181,8 @@ it.each([version, nightly])('delivers verified in-app updates alongside installe
 			const suffix = suffixes.find(name => name.endsWith('.zip') || name.endsWith('.tar.gz'));
 			const name = `repo-lib-${build}-${suffix}`;
 			expect(update.archive.name).toBe(name);
+			expect(update.workspaceFormat).toBe('repo-lib-workspaces-1');
+			expect(update.notes).not.toContain('repo-lib-workspaces');
 			expect(update.notes).toContain('Better reviews');
 			expect(update.notes).not.toContain('releases/download');
 			expect(update.installers.map(asset => asset.url)).toEqual(

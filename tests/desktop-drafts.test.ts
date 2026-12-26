@@ -1,12 +1,34 @@
 import {readFile} from 'node:fs/promises';
 import path from 'node:path';
 import {expect, it, vi} from 'vitest';
+import * as atomic from '../src/core/atomic-file.js';
 import {DesktopStore, workspaceWithKeys} from '../desktop/state.js';
 import {FormDrafts} from '../desktop/drafts.js';
 import type {Prompt} from '../desktop/contracts.js';
-import {createSandbox} from './helpers.js';
+import {createSandbox, type Sandbox} from './helpers.js';
 
-const workspace = workspaceWithKeys({worktreeRoot: '/work', libraryRoot: '/local', projects: ['project', 'other']});
+const profile = {
+	id: '165b1efe-23b9-42ab-a938-4d591d96b18f',
+	name: 'Staging',
+	project: 'project',
+	archived: false,
+	active: false,
+};
+const config = {
+	schemaVersion: 2 as const,
+	worktreeRoot: '/work',
+	libraryRoot: '/local',
+	projects: ['project', 'other'],
+	profiles: [profile],
+};
+const workspace = workspaceWithKeys(config);
+const first = {name: 'First', archived: false, config};
+const second = {
+	name: 'Second',
+	archived: false,
+	config: {...config, libraryRoot: '/second-local', worktreeRoot: '/second-work'},
+};
+const registry = {format: 'repo-lib-workspaces-1' as const, active: first.name, workspaces: [first, second]};
 const request = {action: 'rename', target: 'Staging'};
 const field = (id: number, message = 'Profile name'): Prompt => ({kind: 'text', id, message, placeholder: ''});
 function keyring() {
@@ -24,9 +46,181 @@ function keyring() {
 	};
 }
 
+async function reopen(box: Sandbox, keys: ReturnType<typeof keyring>) {
+	const store = new DesktopStore(box.root, box);
+	await store.load();
+	const drafts = new FormDrafts(store, keys);
+	await drafts.load();
+	return drafts;
+}
+
+it('binds an encrypted workspace rename to both the active and targeted root pairs across restarts', async () => {
+	await using box = await createSandbox();
+	const keys = keyring();
+	const drafts = new FormDrafts(new DesktopStore(box.root, box), keys);
+	const current = workspaceWithKeys(registry);
+	const rename = {workspace: 'rename', target: second.name};
+	drafts.begin('workspace', current, undefined, rename);
+	drafts.prompt(field(1, 'New workspace name'));
+	drafts.edit(1, 'Private label');
+	drafts.interrupt();
+	await drafts.flush();
+	const raw = await readFile(path.join(box.root, 'repo-lib-desktop.json'), 'utf8');
+	expect(raw).not.toMatch(/Private label|Second|second-local|second-work/);
+	const next = await reopen(box, keys);
+	const changed = {...second, name: 'Other'};
+	const replacement = {...second, config: {...second.config, libraryRoot: '/new-library'}};
+	const renamed = workspaceWithKeys({...registry, workspaces: [first, changed]});
+	const replaced = workspaceWithKeys({...registry, workspaces: [first, changed, replacement]});
+	for (const invalid of [null, renamed, replaced, workspaceWithKeys({...registry, active: second.name})]) {
+		expect(next.summary(invalid)).toBeUndefined();
+		expect(() => next.begin('workspace', invalid, undefined, rename, true)).toThrow(/workspace changed/);
+	}
+	const reordered = workspaceWithKeys({...registry, workspaces: [second, {...first, name: 'New'}], active: 'New'});
+	expect(next.summary(reordered)).toEqual({command: 'workspace', request: rename});
+	expect(() => next.begin('workspace', reordered, undefined, {workspace: 'add'}, true)).toThrow();
+	next.begin('workspace', reordered, undefined, rename, true);
+	expect(() => next.validateRecovery(replaced)).toThrow(/workspace changed/);
+	next.validateRecovery(reordered);
+	const prompt = field(2, 'New workspace name');
+	next.prompt(prompt);
+	expect(prompt).toHaveProperty('draft', 'Private label');
+});
+
+it('retains the chosen setup fields when changing modes on retry, without saving a choice or approval', async () => {
+	await using box = await createSandbox();
+	const keys = keyring();
+	const current = workspaceWithKeys(registry);
+	const add = {workspace: 'add'};
+	const start = new FormDrafts(new DesktopStore(box.root, box), keys);
+	start.begin('workspace', current, undefined, add);
+	for (const [id, label] of ['Workspace name', 'Library directory', 'Worktree directory'].entries()) {
+		start.prompt(field(id, label));
+		start.answered(id, 'previous-' + id);
+	}
+	start.finish({status: 'failed'});
+	await start.flush();
+	const retry = await reopen(box, keys);
+	expect(retry.summary(workspaceWithKeys({...registry, active: second.name}))).toBeUndefined();
+	retry.begin('workspace', current, undefined, add, true);
+	const labels = [
+		'Workspace name',
+		'Repo Lib backup folder',
+		'Existing worktree with matching Git checkouts',
+		'Parent folder for the new private library',
+	];
+	for (const [id, label] of labels.entries()) {
+		const prompt = field(id, label);
+		retry.prompt(prompt);
+		if (id === 0) expect(prompt).toHaveProperty('draft', 'previous-0');
+		else expect(prompt).not.toHaveProperty('draft');
+		retry.answered(id, 'new-' + id);
+		if (id === 0) {
+			retry.prompt({kind: 'select', id: 10, message: 'Library source', options: []});
+			retry.answered(10, 'backup');
+		}
+	}
+	retry.prompt({kind: 'confirm', id: 11, message: 'Import?'});
+	retry.interrupt();
+	await retry.flush();
+	const raw = await readFile(path.join(box.root, 'repo-lib-desktop.json'), 'utf8');
+	expect(raw).not.toMatch(/new-|previous-|backup|Workspace name/);
+	const next = await reopen(box, keys);
+	expect(next.summary(current)).toEqual({command: 'workspace', request: add});
+	next.begin('workspace', current, undefined, add, true);
+	for (const [id, label] of labels.entries()) {
+		const prompt = field(id, label);
+		next.prompt(prompt);
+		expect(prompt).toHaveProperty('draft', 'new-' + id);
+	}
+	for (const label of ['Library directory', 'Worktree directory', 'Library source', 'Import?']) {
+		const prompt = field(12, label);
+		next.prompt(prompt);
+		expect(prompt).not.toHaveProperty('draft');
+	}
+});
+
+it('does not transfer text to a reused profile name, another project or another workspace', async () => {
+	await using box = await createSandbox();
+	const keys = keyring();
+	const current = workspaceWithKeys(registry);
+	const drafts = new FormDrafts(new DesktopStore(box.root, box), keys);
+	drafts.begin('profile', current, profile.project, request);
+	drafts.prompt(field(1));
+	drafts.edit(1, 'Secret profile text');
+	await drafts.flush();
+	const next = await reopen(box, keys);
+	const replacement = {...profile, id: '605c2272-1e28-41fa-9b7d-e2ece0bb803c'};
+	for (const other of [
+		workspaceWithKeys({...registry, active: second.name}),
+		workspaceWithKeys({...config, profiles: [{...profile, project: 'other'}]}),
+		workspaceWithKeys({...config, profiles: [{...profile, name: 'Old'}, replacement]}),
+	]) {
+		expect(next.summary(other)).toBeUndefined();
+		expect(() => next.begin('profile', other, profile.project, request, true)).toThrow(/workspace changed/);
+	}
+	const active = workspaceWithKeys({...config, profiles: [{...profile, active: true}]});
+	next.begin('addRemote', active, profile.project, undefined);
+	next.prompt(field(2, 'Remote name'));
+	next.edit(2, 'private-remote');
+	await next.flush();
+	const restored = await reopen(box, keys);
+	expect(restored.summary(active)).toEqual({command: 'addRemote', project: profile.project});
+	expect(restored.summary(workspaceWithKeys({...config, profiles: [{...replacement, active: true}]}))).toBeUndefined();
+	expect(JSON.stringify(current)).not.toContain(profile.id);
+});
+
+it('keeps failed discards retryable and refuses to restart with stale text still on disk', async () => {
+	await using box = await createSandbox();
+	const keys = keyring();
+	const drafts = new FormDrafts(new DesktopStore(box.root, box), keys);
+	drafts.begin('workspace', workspace, undefined, {workspace: 'add'});
+	drafts.prompt(field(1, 'Workspace name'));
+	drafts.edit(1, 'private name');
+	await drafts.flush();
+	const next = await reopen(box, keys);
+	{
+		using writes = vi.spyOn(atomic, 'replaceFileAtomic').mockRejectedValue(new Error('private disk details'));
+		const failed = next.discard();
+		await expect(failed).rejects.toThrow(/could not be cleared/i);
+		await expect(failed).rejects.not.toThrow(/private/);
+		expect(next.summary(workspace)).toMatchObject({command: 'workspace'});
+		await expect(next.checkRestart()).rejects.toThrow(/could not be cleared/i);
+		expect(writes).toHaveBeenCalled();
+	}
+	await next.discard();
+	await next.checkRestart();
+	expect((await reopen(box, keys)).summary(workspace)).toBeUndefined();
+});
+
+it('suppresses a finished form after a failed cleanup and retries disk removal before an update restart', async () => {
+	await using box = await createSandbox();
+	const keys = keyring();
+	const drafts = new FormDrafts(new DesktopStore(box.root, box), keys);
+	for (const outcome of [
+		{status: 'completed'},
+		{status: 'cancelled'},
+		{status: 'failed', reason: 'partial output'},
+	] as const) {
+		drafts.begin('workspace', workspace, undefined, {workspace: 'add'});
+		drafts.prompt(field(1, 'Workspace name'));
+		drafts.edit(1, 'Private workspace');
+		await drafts.flush();
+		{
+			using writes = vi.spyOn(atomic, 'replaceFileAtomic').mockRejectedValue(new Error('disk full'));
+			drafts.finish(outcome);
+			await expect(drafts.checkRestart()).rejects.toThrow(/could not be cleared/i);
+			expect(drafts.summary(workspace)).toBeUndefined();
+			expect(writes).toHaveBeenCalled();
+		}
+		await drafts.checkRestart();
+		expect((await reopen(box, keys)).summary(workspace)).toBeUndefined();
+	}
+});
+
 it('protects the last text draft across a restart and a reset and binds it to project, active profile, form and field', async () => {
 	await using box = await createSandbox();
-	const store = new DesktopStore(box.root);
+	const store = new DesktopStore(box.root, box);
 	const keys = keyring();
 	const original = new FormDrafts(store, keys);
 	original.begin('profile', workspace, 'project', request);
@@ -41,7 +235,7 @@ it('protects the last text draft across a restart and a reset and binds it to pr
 	expect(raw).not.toMatch(/private-draft|Staging|stale/);
 	expect(store.encryptedDraft).toBeTruthy();
 	await expect(original.checkRestart()).resolves.toBeUndefined();
-	const next = new DesktopStore(box.root);
+	const next = new DesktopStore(box.root, box);
 	await next.load();
 	const drafts = new FormDrafts(next, keys);
 	await drafts.load();
@@ -96,11 +290,23 @@ it('keeps an unfinished setup form with its original configuration before a work
 
 it('rejects stored actions, retains text for a safe retry, and clears partial results and explicit cancellations', async () => {
 	await using box = await createSandbox();
-	const store = new DesktopStore(box.root);
+	const store = new DesktopStore(box.root, box);
 	const keys = keyring();
 	const drafts = new FormDrafts(store, keys);
-	for (const command of ['push', 'installUpdate', 'chooseRemote', 'pull', 'addFolder', 'not-a-command']) {
-		const data = {command, workspace: workspace.key, active: '', fields: [{label: 'file', value: 'yes'}]};
+	for (const unsafe of [
+		...['push', 'installUpdate', 'chooseRemote', 'pull', 'addFolder', 'not-a-command'].map(command => ({
+			command,
+			active: '',
+		})),
+		...['switch', 'archive', 'unarchive'].map(action => ({
+			command: 'workspace',
+			request: {workspace: action, target: workspace.name},
+			active: '',
+		})),
+		// A legacy snapshot with only a name cannot prove which profile now owns it.
+		{command: 'profile', project: profile.project, request, active: 'Shared'},
+	]) {
+		const data = {...unsafe, workspace: workspace.key, fields: [{label: 'Profile name', value: 'old text'}]};
 		await store.saveDraft((await keys.encryptStringAsync(JSON.stringify(data))).toString('base64'));
 		await drafts.load();
 		expect(drafts.summary(workspace)).toBeUndefined();
@@ -117,7 +323,7 @@ it('rejects stored actions, retains text for a safe retry, and clears partial re
 		drafts.finish(outcome);
 		expect(drafts.summary(null)).toBeUndefined();
 	}
-	await store.saveDraft('corrupted');
+	await store.saveDraft(Buffer.from('corrupted').toString('base64'));
 	await drafts.load();
 	expect(drafts.summary(null)).toBeUndefined();
 	await drafts.discard();
@@ -125,7 +331,7 @@ it('rejects stored actions, retains text for a safe retry, and clears partial re
 
 it('retains interrupted input but suppresses recovery after partial output or completion', async () => {
 	await using box = await createSandbox();
-	const drafts = new FormDrafts(new DesktopStore(box.root), keyring());
+	const drafts = new FormDrafts(new DesktopStore(box.root, box), keyring());
 	for (const outcome of [
 		{status: 'cancelled'},
 		{status: 'cancelled', reason: 'partial output'},
@@ -143,7 +349,7 @@ it('retains interrupted input but suppresses recovery after partial output or co
 
 it('keeps credentials and unprotected text out of persistent storage and ignores late encryption after discard', async () => {
 	await using box = await createSandbox();
-	const store = new DesktopStore(box.root);
+	const store = new DesktopStore(box.root, box);
 	const keys = keyring();
 	const drafts = new FormDrafts(store, keys);
 	drafts.begin('clone', workspace, undefined, undefined);

@@ -92,10 +92,11 @@ export function validShortcut(binding: string) {
 	);
 }
 
+const preferenceKeys = new Set(Object.keys(defaults()));
 export function checkPreferences(value: unknown): asserts value is Preferences {
 	if (
 		!record(value) ||
-		Object.keys(value).some(key => !Object.hasOwn(defaults(), key)) ||
+		Object.keys(value).some(key => !preferenceKeys.has(key)) ||
 		(value.theme !== 'Dark' && value.theme !== 'Light' && value.theme !== 'System') ||
 		(value.projectLayout !== 'grid' && value.projectLayout !== 'list') ||
 		typeof value.sidebarHidden !== 'boolean' ||

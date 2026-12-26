@@ -1,7 +1,7 @@
 import {readFile, readdir, rm, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {afterEach, expect, it, vi} from 'vitest';
-import {saveConfig} from '../src/core/config.js';
+import {createConfig, saveConfig, withWorkspace} from '../src/core/config.js';
 import {readText, createSandbox, FakeUi, git} from './helpers.js';
 import {createProjectPair, registerProjects, runSync, syncCommands} from './workflow-fixture.js';
 
@@ -18,6 +18,20 @@ vi.mock('node:fs/promises', async importOriginal => {
 });
 afterEach(() => {
 	mutation.afterStage = undefined;
+});
+
+it('preserves edits to an inactive workspace made during registration staging', async () => {
+	await using box = await createSandbox();
+	const original = await saveConfig({libraryRoot: box.library, worktreeRoot: box.worktree}, box);
+	const active = await createConfig({
+		worktreeRoot: path.join(box.root, 'other-projects'),
+		libraryRoot: path.join(box.root, 'other-library'),
+	});
+	await writeFile(box.configPath, JSON.stringify(withWorkspace(original, 'Other', active)));
+	const newer = JSON.stringify(withWorkspace({...original, projects: ['new']}, 'Other', active));
+	mutation.afterStage = () => writeFile(box.configPath, newer);
+	await expect(saveConfig({...active, projects: ['project']}, box, active)).rejects.toThrow(/Configuration changed/u);
+	expect(await readFile(box.configPath, 'utf8')).toBe(newer);
 });
 
 it.each(syncCommands.flatMap(command => ['projects', 'roots', 'invalid'].map(change => ({command, change}))))(

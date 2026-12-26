@@ -154,6 +154,39 @@ it('adds named remotes, repairs a stale source, and connects the current branch 
 	await expect(setUpstream('main', true)).rejects.toThrow(/local branch/);
 });
 
+it('revalidates the exact fetch row before approval and publication without changing Git', async () => {
+	await using sandbox = await createSandbox();
+	const {project, library, options} = await setup(sandbox);
+	const old = 'https://example.invalid/origin.git';
+	const address = 'https://example.invalid/mirror.git';
+	await git(project, 'remote', 'add', 'origin', old);
+	await git(project, 'remote', 'add', 'backup', address);
+	await writeRemoteMarker(library, old);
+	const choice = {remote: 'backup', address};
+	const use = (ui: FakeUi, request = choice) => configureRemoteWorkflow(ui, 'chooseRemote', options, request);
+	const stale = new FakeUi({confirm: [true]});
+	await expect(use(stale, {...choice, remote: 'origin'})).rejects.toThrow(/remote changed/i);
+	await expect(use(stale, {...choice, address: old})).rejects.toThrow(/remote changed/i);
+	expect(stale.messagesOf('prompt:confirm')).toHaveLength(0);
+	const no = new FakeUi({confirm: [false]});
+	await expect(use(no)).rejects.toThrow(/cancel/i);
+	expect(no.messagesOf('prompt:confirm')[0]).toContain(address);
+	const changed = new FakeUi();
+	changed.confirm = async () => {
+		await git(project, 'remote', 'set-url', 'backup', old);
+		return true;
+	};
+	await expect(use(changed)).rejects.toThrow(/remote changed/i);
+	expect(await readRemoteMarker(library)).toBe(old);
+	await git(project, 'remote', 'set-url', 'backup', address);
+	await use(new FakeUi({confirm: [true]}));
+	expect(await readRemoteMarker(library)).toBe(address);
+	expect((await repositoryInfoWorkflow(options)).upstream).toBeNull();
+	await expect(configureRemoteWorkflow(new FakeUi(), 'setUpstream', options, choice)).rejects.toThrow(
+		/restore source/i,
+	);
+});
+
 it('shows each fetch URL, hides credentials and prevents saving them to a new marker', async () => {
 	await using sandbox = await createSandbox();
 	const {project, library, options} = await setup(sandbox);
@@ -163,6 +196,13 @@ it('shows each fetch URL, hides credentials and prevents saving them to a new ma
 	await git(project, 'config', '--add', 'remote.origin.url', sensitive);
 	const info = await repositoryInfoWorkflow(options);
 	expect(info.remotes.map(item => item.address)).toEqual([safe, 'https://example.invalid/old.git']);
+	expect(info.remotes.map(item => item.selectable)).toEqual([true, false]);
+	const hidden = new FakeUi({confirm: [true]});
+	await expect(
+		configureRemoteWorkflow(hidden, 'chooseRemote', options, {remote: 'origin', address: sensitive}),
+	).rejects.toThrow(/credentials/);
+	expect(hidden.messagesOf('prompt:confirm')).toHaveLength(0);
+	expect(JSON.stringify([info, hidden.messages])).not.toMatch(/fixture|ticket/);
 	const ui = new FakeUi({select: ['1'], confirm: [true]});
 	await expect(configureRemoteWorkflow(ui, 'chooseRemote', options)).rejects.toThrow(/credentials/);
 	expect(JSON.stringify(ui.messages)).not.toMatch(/fixture|ticket/);

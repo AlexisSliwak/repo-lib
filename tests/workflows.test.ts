@@ -551,6 +551,49 @@ describe('command workflows', () => {
 		await expect(stat(path.join(libraryProject, 'new.txt'))).rejects.toMatchObject({code: 'ENOENT'});
 	});
 
+	it.each(['replacement', 'removed', 'resized'])(
+		'rejects a bulk addition changed during approval (%s) before any cleanup',
+		async change => {
+			const project = await configuredProject();
+			await git(project, 'remote', 'add', 'origin', 'https://example.invalid/repo.git');
+			const file = path.join(project, 'new.txt');
+			await writeFile(file, 'one');
+			await writeFile(path.join(libraryProject, 'tracked.txt'), 'preserve');
+			const ui = new FakeUi();
+			let changed = false;
+			ui.confirm = async prompt => {
+				if (prompt.includes('Add 1 new file')) {
+					expect(prompt).toContain('3 B');
+					if (change === 'replacement') {
+						await rename(file, path.join(sandbox.root, 'old'));
+						await writeFile(file, 'two');
+					} else if (change === 'removed') await rm(file);
+					else await writeFile(file, 'longer');
+					changed = true;
+				}
+				return true;
+			};
+			await expect(pushWorkflow(ui, true, sandbox.options(project))).rejects.toThrow(/changed.*review/iu);
+			expect(changed).toBe(true);
+			expect(await readText(libraryProject, 'tracked.txt')).toBe('preserve');
+			await expect(stat(path.join(libraryProject, 'new.txt'))).rejects.toMatchObject({code: 'ENOENT'});
+		},
+	);
+
+	it.runIf(process.platform !== 'win32')(
+		'shows each bulk addition on one line even when a name contains a newline',
+		async () => {
+			const project = await configuredProject();
+			await git(project, 'remote', 'add', 'origin', 'https://example.invalid/repo.git');
+			await writeFile(path.join(project, 'one\ntwo'), 'sample');
+			const ui = new FakeUi({confirm: [false]});
+			await expect(pushWorkflow(ui, true, sandbox.options(project))).rejects.toBeInstanceOf(CancelledError);
+			const preview = ui.messagesOf('info').find(line => line.includes('New untracked files'));
+			expect(preview?.split('\n')).toHaveLength(2);
+			expect(preview).toContain('one\\ntwo');
+		},
+	);
+
 	it('previews the names of bulk additions before approval', async () => {
 		const project = await configuredProject();
 		await git(project, 'remote', 'add', 'origin', 'https://example.invalid/repo.git');

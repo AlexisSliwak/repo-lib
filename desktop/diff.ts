@@ -19,21 +19,46 @@ function linesOf(text: string) {
 	return text.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/gu) ?? [];
 }
 
-/** Compare complete lines, including terminators. Bound the matrix independently of file size. */
-export function diffText(before: string, after: string): TextDiff | null {
-	const left = linesOf(before);
-	const right = linesOf(after);
-	let first = 0;
-	while (first < left.length && first < right.length && left[first] === right[first]) first++;
-	let endLeft = left.length;
-	let endRight = right.length;
-	while (endLeft > first && endRight > first && left[endLeft - 1] === right[endRight - 1]) {
-		endLeft--;
-		endRight--;
+type Edit = 'add' | 'remove';
+const comparisonBudget = 2_500_000;
+
+// For distant changes, a bounded Myers search avoids allocating a full matrix.
+// Keep only the furthest reach on each diagonal. A path records edits, never the equal lines between them.
+function sparseEdits(left: string[], right: string[], first: number, endLeft: number, endRight: number) {
+	const maxEdits = 128;
+	if (Math.abs(endLeft - endRight) > maxEdits) return null;
+	type Path = {old: number; edits: Edit[]};
+	let paths = new Map<number, Path>([[0, {old: first, edits: []}]]);
+	let remaining = comparisonBudget;
+	for (let distance = 1; distance <= maxEdits; distance++) {
+		const extended = new Map<number, Path>();
+		for (const [diagonal, path] of paths) {
+			for (const edit of ['remove', 'add'] as const) {
+				let old = path.old + Number(edit === 'remove');
+				let next = path.old - diagonal + Number(edit === 'add');
+				const offset = old - next;
+				if (old > endLeft || next > endRight || (extended.get(offset)?.old ?? -1) >= old) continue;
+				while (old < endLeft && next < endRight) {
+					if (--remaining < 0) return null;
+					if (left[old] !== right[next]) break;
+					old++;
+					next++;
+				}
+				const edits = [...path.edits, edit];
+				if (old === endLeft && next === endRight) return edits;
+				extended.set(offset, {old, edits});
+			}
+		}
+		paths = extended;
 	}
+	return null;
+}
+
+function editScript(left: string[], right: string[], first: number, endLeft: number, endRight: number) {
 	const height = endLeft - first;
 	const width = endRight - first;
-	if ((height + 1) * (width + 1) > 2_500_000 || height + width > 4_000) return null;
+	if ((height + 1) * (width + 1) > comparisonBudget || height + width > 4_000)
+		return sparseEdits(left, right, first, endLeft, endRight);
 	const stride = width + 1;
 	const matrix = new Uint16Array((height + 1) * stride);
 	for (let i = height - 1; i >= 0; i--) {
@@ -45,17 +70,64 @@ export function diffText(before: string, after: string): TextDiff | null {
 					: Math.max(matrix[at + stride]!, matrix[at + 1]!);
 		}
 	}
-	const lines: DiffLine[] = [];
-	let old = Math.max(0, first - 3);
-	let next = old;
-	const context = () => lines.push({kind: 'context', text: left[old]!, oldNumber: ++old, newNumber: ++next});
-	while (old < first) context();
-	let added = 0;
-	let removed = 0;
+	const edits: Edit[] = [];
+	let old = first;
+	let next = first;
 	while (old < endLeft || next < endRight) {
 		const at = (old - first) * stride + next - first;
-		if (old < endLeft && next < endRight && left[old] === right[next]) context();
-		else if (old < endLeft && (next === endRight || matrix[at + stride]! >= matrix[at + 1]!)) {
+		if (old < endLeft && next < endRight && left[old] === right[next]) {
+			old++;
+			next++;
+		} else if (old < endLeft && (next === endRight || matrix[at + stride]! >= matrix[at + 1]!)) {
+			edits.push('remove');
+			old++;
+		} else {
+			edits.push('add');
+			next++;
+		}
+	}
+	return edits;
+}
+
+/** Compare complete lines, including terminators. Bound the work independently of file size. */
+export function diffText(before: string, after: string): TextDiff | null {
+	const left = linesOf(before);
+	const right = linesOf(after);
+	let first = 0;
+	while (first < left.length && first < right.length && left[first] === right[first]) first++;
+	let endLeft = left.length;
+	let endRight = right.length;
+	while (endLeft > first && endRight > first && left[endLeft - 1] === right[endRight - 1]) {
+		endLeft--;
+		endRight--;
+	}
+	const edits = editScript(left, right, first, endLeft, endRight);
+	if (!edits) return null;
+	const groups: DiffLine[][] = [];
+	let lines: DiffLine[] = [];
+	let old = Math.max(0, first - 3);
+	let next = old;
+	const context = (length: number) => {
+		for (let i = 0; i < length; i++)
+			lines.push({kind: 'context', text: left[old]!, oldNumber: ++old, newNumber: ++next});
+	};
+	context(first - old);
+	let added = 0;
+	let removed = 0;
+	for (const edit of edits) {
+		let run = 0;
+		while (old + run < endLeft && next + run < endRight && left[old + run] === right[next + run]) run++;
+		// Avoid building rows for the unchanged middle of a long file.
+		if (run > 6) {
+			context(3);
+			groups.push(lines);
+			lines = [];
+			old += run - 6;
+			next += run - 6;
+			run = 3;
+		}
+		context(run);
+		if (edit === 'remove') {
 			lines.push({kind: 'remove', text: left[old]!, oldNumber: ++old});
 			removed++;
 		} else {
@@ -63,24 +135,19 @@ export function diffText(before: string, after: string): TextDiff | null {
 			added++;
 		}
 	}
-	while (old < Math.min(left.length, endLeft + 3)) context();
-	const ranges: {start: number; end: number}[] = [];
-	for (const [index, line] of lines.entries()) {
-		if (line.kind === 'context') continue;
-		const start = Math.max(0, index - 3);
-		const end = Math.min(lines.length, index + 4);
-		const previous = ranges.at(-1);
-		if (previous && previous.end >= start) previous.end = end;
-		else ranges.push({start, end});
+	if (edits.length) {
+		context(Math.min(3, left.length - endLeft));
+		groups.push(lines);
 	}
-	const hunks = ranges.map(({start, end}) => {
-		const rows = lines.slice(start, end);
+	const hunks = groups.map(rows => {
 		const oldCount = rows.filter(row => row.oldNumber !== undefined);
 		const newCount = rows.filter(row => row.newNumber !== undefined);
 		const header = `@@ -${oldCount[0]?.oldNumber ?? 0},${oldCount.length} +${newCount[0]?.newNumber ?? 0},${newCount.length} @@`;
 		return {header, lines: rows};
 	});
-	const endings = new Set(lines.map(line => /(?:\r\n|\n|\r)$/u.exec(line.text)?.[0]).filter(Boolean));
+	const endings = new Set(
+		groups.flatMap(rows => rows.map(line => /(?:\r\n|\n|\r)$/u.exec(line.text)?.[0])).filter(Boolean),
+	);
 	return {added, removed, hunks, showEndings: endings.size > 1};
 }
 

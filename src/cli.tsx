@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import {readFile} from 'node:fs/promises';
-import {HELP_TEXT, parseCliArguments} from './core/cli-args.js';
+import {helpText, parseCliArguments} from './core/cli-args.js';
 import {errorMessage} from './core/errors.js';
 import type {WorkflowUi} from './core/workflows.js';
 
@@ -16,12 +16,12 @@ async function main(args: readonly string[]): Promise<number> {
 	try {
 		command = parseCliArguments(args);
 	} catch (error) {
-		process.stderr.write(`repo-lib: ${errorMessage(error)}\n\n${HELP_TEXT}`);
+		process.stderr.write(`repo-lib: ${errorMessage(error)}\n\n${helpText(args[0])}`);
 		return 2;
 	}
 
 	if (command.name === 'help') {
-		process.stdout.write(HELP_TEXT);
+		process.stdout.write(helpText(command.topic));
 		return 0;
 	}
 	if (command.name === 'whats-new') {
@@ -37,31 +37,48 @@ async function main(args: readonly string[]): Promise<number> {
 	}
 
 	const workflow = async (ui: WorkflowUi) => {
-		const {addWorkflow, initWorkflow, transferWorkflow, listWorkflow, profileWorkflow, pullWorkflow, pushWorkflow} =
-			await import('./core/workflows.js');
+		const core = await import('./core/workflows.js');
 		switch (command.name) {
 			case 'init':
-				return initWorkflow(ui);
+				return core.initWorkflow(ui);
+			case 'workspace':
+				return core.workspaceWorkflow(ui, command.request);
 			case 'export':
 			case 'import':
-				return transferWorkflow(ui, command.name);
+				return core.transferWorkflow(ui, command.name);
 			case 'add':
-				return addWorkflow(ui, command.paths);
+				return core.addWorkflow(ui, command.paths);
 			case 'push':
-				return pushWorkflow(ui, command.all);
+				return core.pushWorkflow(ui, command.all);
 			case 'pull':
-				return pullWorkflow(ui);
+				return core.pullWorkflow(ui);
 			case 'list':
-				return listWorkflow(ui);
+				return core.listWorkflow(ui);
+			case 'status': {
+				const {statusReport, showStatus} = await import('./ui/status.js');
+				const {rows, profile} = await core.inspectProjectWorkflow(ui, {}, command.full);
+				const result = statusReport(rows, profile);
+				if (!command.json) showStatus(ui, result);
+				return result;
+			}
 			case 'profile':
-				return profileWorkflow(ui, command.request);
+				return core.profileWorkflow(ui, command.request);
 		}
 	};
 
 	const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
-	if (command.name === 'list' || (command.name === 'profile' && command.request.action === 'list') || !interactive) {
+	if (
+		command.name === 'list' ||
+		command.name === 'status' ||
+		(command.name === 'profile' && command.request.action === 'list') ||
+		(command.name === 'workspace' && command.request.action !== 'add' && command.request.action !== 'rename') ||
+		!interactive
+	) {
 		const {runLineWorkflow} = await import('./ui/line-workflow.js');
-		return runLineWorkflow(workflow, interactive);
+		return runLineWorkflow(
+			workflow,
+			command.name === 'status' && command.json ? 'json' : interactive ? 'color' : 'plain',
+		);
 	}
 
 	const [{render}, {createElement}, {WorkflowApp}] = await Promise.all([

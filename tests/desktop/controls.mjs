@@ -4,31 +4,8 @@ import {mkdir, readFile, readdir, rename, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {clipboard, dialog, shell} from 'electron';
 
-export function release(nightly, version = nightly ? '99.0.0-nightly-202607101030-gdddddddddd' : '99.0.0') {
-	const os = {linux: 'linux', darwin: 'macos', win32: 'windows'}[process.platform];
-	const asset = `repo-lib-${version}-${os}-${process.arch}.${os === 'linux' ? 'tar.gz' : 'zip'}`;
-	return {
-		tag_name: 'v' + version,
-		target_commitish: 'd'.repeat(40),
-		published_at: '2026-07-10T10:30:00Z',
-		draft: false,
-		prerelease: nightly,
-		body: '## What’s New\n\n- Review faster. <img src=x onerror=alert(1)>',
-		assets: [
-			asset,
-			'SHA256SUMS',
-			...{linux: ['deb', 'rpm'], darwin: ['pkg'], windows: ['exe']}[os].map(ext =>
-				asset.replace(/\.(?:zip|tar\.gz)$/u, '.' + ext),
-			),
-		].map(name => ({
-			name,
-			state: 'uploaded',
-			size: 100,
-			digest: 'sha256:' + 'e'.repeat(64),
-			browser_download_url: `https://github.com/AlexisSliwak/repo-lib/releases/download/v${version}/${name}`,
-		})),
-	};
-}
+import {checkSettings, checkDiagnostics} from './settings.mjs';
+import {release} from './release.mjs';
 
 export async function checkDesktopControls({win, scratch, run, until, click, input, version, backup, selectFolder}) {
 	const worktree = path.join(scratch, 'worktree');
@@ -106,6 +83,14 @@ export async function checkDesktopControls({win, scratch, run, until, click, inp
 	await click('Restore');
 	await until("document.querySelector('#operation-actions')?.innerText.includes('Retry Restore')");
 	assert.equal(await run("document.querySelector('#operation-prompt').innerText.includes('mirror.git')"), false);
+	await click('Repository settings', 'dialog button');
+	await until("document.querySelector('main')?.innerText.includes('backup/main')");
+	await click('Check again');
+	await until("document.querySelector('main')?.innerText.includes('Local checks passed')");
+	await click('Project files');
+	await until("!!document.querySelector('.sync-tools')");
+	await click('Restore');
+	await until("document.querySelector('#operation-actions')?.innerText.includes('Retry Restore')");
 	await rename(head + '.offline', head);
 	await click('Retry Restore', 'dialog button');
 	await until(
@@ -138,6 +123,7 @@ export async function checkDesktopControls({win, scratch, run, until, click, inp
 	assert.equal(await run("document.querySelector('#review-scope').value"), 'second-project');
 	await select('review-selection', 'all');
 	await shot('preferences');
+	await checkSettings({run, click, until, key, select, saved, shot});
 	await click('Shortcuts');
 	await run("document.querySelector('#key-find').click()");
 	await key('1');
@@ -276,6 +262,7 @@ export async function checkDesktopControls({win, scratch, run, until, click, inp
 	await click('Help & logs');
 	await until("document.querySelector('.diagnostic-log').innerText.includes('pull  failed')");
 	await shot('help');
+	await checkDiagnostics({run, click, until});
 	win.setSize(width, height);
 	await click('Copy diagnostics');
 	await until("document.querySelector('.preference-status')?.innerText.includes('copied')");

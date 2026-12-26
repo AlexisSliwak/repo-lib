@@ -1,17 +1,21 @@
 import type {DesktopState, Preferences, SavedSession} from './preferences.js';
 import type {UpdateStatus} from './updater.js';
-import type {ProfileRequest, ProfileView} from '../src/core/profiles.js';
+import type {ProfileRequest, RestoreSource} from '../src/core/requests.js';
+import type {ProfileView} from '../src/core/profiles.js';
+import type {WorkspaceSummary} from '../src/core/config.js';
 import type {
 	RepositoryInfo,
 	StoredFile,
 	ReviewContents,
 	SelectOption,
+	TextField,
 	SyncReview,
 	SyncSummary,
 } from '../src/core/workflows.js';
 
 export const commands = [
 	'init',
+	'workspace',
 	'installUpdate',
 	'exportWorkspace',
 	'importWorkspace',
@@ -32,16 +36,27 @@ export const commands = [
 	'profile',
 ] as const;
 export type Command = (typeof commands)[number];
+export type WorkspaceAction =
+	| {workspace: 'add'}
+	| {workspace: 'switch' | 'rename' | 'archive' | 'unarchive'; target: string};
+
+export type CommandRequest = ProfileRequest | WorkspaceAction | RestoreSource;
+
 export interface Workspace {
+	name: string;
+	workspaces: WorkspaceSummary[];
 	libraryRoot: string;
 	worktreeRoot: string;
 	projects: string[];
 	key: string;
 	projectKeys: string[];
 	usesProfiles: boolean;
+	multiWorkspace: boolean;
 	activeProfiles: string[];
+	activeProfileKeys: string[];
 }
 export const formCommands = [
+	'workspace',
 	'init',
 	'importWorkspace',
 	'exportWorkspace',
@@ -53,10 +68,10 @@ export const formCommands = [
 export interface Draft {
 	command: (typeof formCommands)[number];
 	project?: string;
-	request?: ProfileRequest;
+	request?: ProfileRequest | WorkspaceAction;
 }
 export type Question =
-	| {kind: 'text'; message: string; placeholder: string; initial?: string; draft?: string}
+	| ({kind: 'text'; message: string; placeholder: string; draft?: string} & TextField)
 	| {kind: 'select'; message: string; options: readonly SelectOption[]}
 	| {kind: 'confirm'; message: string; acceptLabel?: string}
 	| {kind: 'review'; plan: SyncReview};
@@ -82,9 +97,10 @@ export const failureReasons = [
 export type FailureReason = (typeof failureReasons)[number];
 // Project-wide searches need filenames and a count, never the comparison
 // reader, file states, preview content or other profiles from a bulk scan.
-export function projectCheck(rows: readonly StoredFile[], profile: string) {
+export function projectCheck(rows: readonly StoredFile[], profile: string, profileKey: string) {
 	return {
 		profile,
+		profileKey,
 		files: rows.map(row => row.file),
 		attention: rows.reduce((count, row) => count + Number(row.condition !== 'same'), 0),
 		checkedAt: new Date(),
@@ -98,8 +114,8 @@ export interface Outcome {
 	message?: string;
 	retryRemote?: boolean;
 	draftAvailable?: boolean;
-	check?: ProjectCheck;
-	inspection?: {id: number; rows: StoredFile[]};
+	checks?: (ProjectCheck | null)[];
+	inspection?: {id: number; rows: StoredFile[]; profileKey: string};
 	profile?: ProfileView;
 	project?: string;
 	summary?: SyncSummary;
@@ -124,8 +140,14 @@ export interface DesktopApi {
 	support(page: SupportPage): Promise<void>;
 	diagnostics(action: 'read' | 'copy' | 'clear'): Promise<string>;
 	workspace(): Promise<Workspace | null>;
-	run(command: Command, project?: string, request?: ProfileRequest, recover?: boolean): Promise<Outcome>;
-	recovery(): Promise<{draft?: Draft; interrupted: boolean}>;
+	run(
+		command: Command,
+		project?: string,
+		request?: CommandRequest | {projects: string[]},
+		recover?: boolean,
+	): Promise<Outcome>;
+	recovery(): Promise<{draft?: Draft; interrupted: boolean; command?: Command}>;
+	acknowledge(): Promise<void>;
 	discardDraft(): Promise<boolean>;
 	edit(id: number, value: string): Promise<void>;
 	answer(id: number, value: Answer): Promise<boolean>;
@@ -136,6 +158,11 @@ export interface DesktopApi {
 	cancel(): Promise<void>;
 	onProgress(listener: (event: Progress) => void): () => void;
 }
+// Register only request methods. Update and progress notifications flow in the other direction.
+export type HandleRequest = <K extends Exclude<keyof DesktopApi, 'onProgress' | 'onUpdate'>>(
+	name: K,
+	listener: (...args: Parameters<DesktopApi[K]>) => ReturnType<DesktopApi[K]> | Awaited<ReturnType<DesktopApi[K]>>,
+) => void;
 declare global {
 	interface Window {
 		repoLib: DesktopApi;

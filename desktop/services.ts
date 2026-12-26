@@ -1,16 +1,30 @@
 import path from 'node:path';
 import {readFile} from 'node:fs/promises';
-import {app, clipboard, dialog, ipcMain, shell, safeStorage, type BrowserWindow} from 'electron';
-import {ConfigError, loadConfig} from '../src/core/config.js';
+import {app, clipboard, dialog, shell, safeStorage, type BrowserWindow} from 'electron';
+import {isDeepStrictEqual} from 'node:util';
+import {
+	type ConfigFile,
+	activeConfig,
+	assertCanonicalConfig,
+	ConfigError,
+	loadConfigFile,
+	protectedWorkspaceRoots,
+} from '../src/core/config.js';
 import {isPathInside} from '../src/core/path-policy.js';
-import {CancelledError} from '../src/core/errors.js';
+import {CancelledError, RecoveryRequiredError} from '../src/core/errors.js';
 import type {WorkflowUi} from '../src/core/workflows.js';
-import {cacheRelease, installation as reopenInstallation, installRelease, safeInstallParent} from './installer.js';
-import {canUpdate, desktopIncompatibility, needsOlderWorkspace, repository, UpdateError} from './releases.js';
+import {
+	canOpenWorkspace,
+	cacheRelease,
+	installation as reopenInstallation,
+	installRelease,
+	safeInstallParent,
+} from './installer.js';
+import {canUpdate, desktopIncompatibility, latestRelease, repository, UpdateError} from './releases.js';
 import {FormDrafts} from './drafts.js';
 import {Updater} from './updater.js';
 import {DesktopStore, diagnosticText} from './state.js';
-import type {Workspace, SupportPage, Progress} from './contracts.js';
+import type {Workspace, SupportPage, Progress, HandleRequest} from './contracts.js';
 
 const supportUrls: Record<SupportPage, string> = {
 	report:
@@ -24,21 +38,28 @@ const supportUrls: Record<SupportPage, string> = {
 };
 type Installation = Awaited<ReturnType<typeof installRelease>>;
 
-async function workspaceConfig() {
+export async function readWorkspaceFile() {
 	try {
-		return await loadConfig();
+		return await loadConfigFile();
 	} catch (error) {
 		if (error instanceof ConfigError && error.code === 'CONFIG_NOT_FOUND') return null;
 		throw error;
 	}
 }
-async function compatibleWorkspace(version: string) {
-	const incompatible = desktopIncompatibility(version);
+async function workspaceConfig() {
+	const file = await readWorkspaceFile();
+	if (file) await assertCanonicalConfig(activeConfig(file));
+	return file;
+}
+async function compatibleWorkspace(build: {version: string; workspaceFormat?: unknown}) {
+	const incompatible = desktopIncompatibility(build.version);
 	if (incompatible) throw new UpdateError(incompatible);
 	const config = await workspaceConfig();
-	if (config?.schemaVersion === 2 && needsOlderWorkspace(version))
+	if (!canOpenWorkspace(config, build))
 		throw new UpdateError(
-			'This build cannot read your profiles. Keep using this copy or choose a release that supports version 2 workspaces.',
+			config && 'workspaces' in config
+				? 'This build cannot confirm support for your workspace list. Keep this copy or choose a newer release.'
+				: 'This build cannot read your profiles. Keep using this copy or choose a release that supports version 2 workspaces.',
 		);
 	return config;
 }
@@ -68,7 +89,7 @@ export async function reviewRemoval(store: DesktopStore, window?: BrowserWindow,
 		const root = app.getPath('userData');
 		if (
 			config &&
-			[config.libraryRoot, config.worktreeRoot].some(parent => isPathInside(parent, root, {allowEqual: true}))
+			(await protectedWorkspaceRoots(config)).some(parent => isPathInside(parent, root, {allowEqual: true}))
 		)
 			throw new Error('The app data folder is inside the workspace.');
 		return !running();
@@ -76,7 +97,7 @@ export async function reviewRemoval(store: DesktopStore, window?: BrowserWindow,
 }
 
 export async function startServices(
-	trusted: (event: Electron.IpcMainInvokeEvent) => void,
+	handle: HandleRequest,
 	owner: () => BrowserWindow | undefined,
 	workspace: () => Workspace | null,
 	running: () => boolean,
@@ -89,9 +110,9 @@ export async function startServices(
 	const {version} = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')) as {
 		version: string;
 	};
-	const roots = (config: Awaited<ReturnType<typeof workspaceConfig>>) => [
+	const roots = async (config: Awaited<ReturnType<typeof workspaceConfig>>) => [
 		portableRoot(),
-		...(config ? [config.worktreeRoot, config.libraryRoot] : []),
+		...(config ? await protectedWorkspaceRoots(config) : []),
 	];
 	let checking = false;
 	const updater = new Updater(
@@ -104,11 +125,14 @@ export async function startServices(
 				void store.note('checkUpdate', status.phase === 'error' ? 'failed' : 'completed');
 			checking = status.phase === 'checking' || !!status.refreshing;
 		},
-		undefined,
+		async (channel, signal) => {
+			const release = await latestRelease(channel, signal);
+			return {...release, blocked: !canOpenWorkspace(await workspaceConfig(), release)};
+		},
 		async (release, signal, progress) => {
-			const config = await compatibleWorkspace(release.version);
+			const config = await compatibleWorkspace(release);
 			signal.throwIfAborted();
-			return cacheRelease(release, app.getPath('userData'), roots(config), signal, progress);
+			return cacheRelease(release, app.getPath('userData'), await roots(config), signal, progress);
 		},
 	);
 	let installation: Installation | undefined;
@@ -135,20 +159,17 @@ export async function startServices(
 		return response === 1;
 	};
 
-	ipcMain.handle('repo:settings', (event, layout, selection) => {
-		trusted(event);
+	handle('settings', (layout, selection) => {
 		return store.migrate(layout, selection);
 	});
-	ipcMain.handle('repo:savePreferences', async (event, value, answered) => {
-		trusted(event);
+	handle('savePreferences', async (value, answered) => {
 		if (running()) throw new Error('Finish the current operation before changing settings.');
 		const saving = store.setPreferences(value, answered === true);
 		// Stop withdrawn permissions without waiting for the preferences write.
 		updater.configure(store.preferences);
 		return saving;
 	});
-	ipcMain.handle('repo:resetPreferences', async event => {
-		trusted(event);
+	handle('resetPreferences', async () => {
 		if (
 			running() ||
 			!(await confirm(
@@ -162,42 +183,35 @@ export async function startServices(
 		updater.configure(store.preferences);
 		return resetting;
 	});
-	ipcMain.handle('repo:removeAppData', async event => {
-		trusted(event);
+	handle('removeAppData', async () => {
 		if (running()) throw new Error('Finish the current operation before removing app data.');
 		if (await reviewRemoval(store, owner(), running)) app.quit();
 	});
-	ipcMain.handle('repo:session', (event, value) => {
-		trusted(event);
+	handle('saveSession', value => {
 		return store.saveSession(value, workspace());
 	});
-	ipcMain.handle('repo:updateStatus', event => {
-		trusted(event);
+	handle('updateStatus', () => {
 		return updater.status;
 	});
-	ipcMain.handle('repo:checkUpdates', event => {
-		trusted(event);
+	handle('checkUpdates', () => {
 		return updater.check();
 	});
-	ipcMain.handle('repo:backgroundDownload', (event, version, action) => {
-		trusted(event);
+	handle('backgroundDownload', (version, action) => {
 		if (version !== updater.available.version) throw new Error('The offered update changed. Check again.');
 		if (action === 'start') updater.startDownload();
 		else if (action === 'cancel') updater.cancelDownload();
 		else if (action === 'discard' && !running()) updater.discardDownload();
 		else throw new Error('Unknown download action.');
 	});
-	ipcMain.handle('repo:dismissUpdate', event => {
-		trusted(event);
+	handle('dismissUpdate', () => {
 		updater.dismiss();
 	});
-	ipcMain.handle('repo:downloadInstaller', async (event, version, name, digest) => {
-		trusted(event);
+	handle('downloadInstaller', async (version, name, digest) => {
 		const release = updater.available;
 		const asset = release.installers.find(item => item.name === name && item.digest === digest);
 		if (release.version !== version || !asset || running())
 			throw new Error('This installer is no longer offered. Check for updates again.');
-		await compatibleWorkspace(release.version);
+		await compatibleWorkspace(release);
 		if (updater.available !== release || running()) throw new Error('The update changed. Check again.');
 		try {
 			await shell.openExternal(asset.url);
@@ -207,8 +221,7 @@ export async function startServices(
 			);
 		}
 	});
-	ipcMain.handle('repo:diagnostics', async (event, action) => {
-		trusted(event);
+	handle('diagnostics', async action => {
 		if (action === 'clear') {
 			if (
 				await confirm(
@@ -225,8 +238,7 @@ export async function startServices(
 		if (action === 'copy') clipboard.writeText(report);
 		return report;
 	});
-	ipcMain.handle('repo:support', async (event, page: SupportPage) => {
-		trusted(event);
+	handle('support', async (page: SupportPage) => {
 		if (typeof page !== 'string' || !Object.hasOwn(supportUrls, page)) throw new Error('Unknown help page.');
 		try {
 			await shell.openExternal(supportUrls[page]);
@@ -237,8 +249,7 @@ export async function startServices(
 		}
 	});
 	let restarting = false;
-	ipcMain.handle('repo:forgetInstalled', async (event, version) => {
-		trusted(event);
+	handle('forgetInstalled', async version => {
 		const installed = installation;
 		if (!installed || running() || restarting || updater.status.installed !== version)
 			throw new Error('Check the installed version again.');
@@ -256,8 +267,7 @@ export async function startServices(
 		await store.rememberInstallation(null);
 		if (store.current.warning) throw new Error(store.current.warning);
 	});
-	ipcMain.handle('repo:openInstalled', async (event, relaunch, version) => {
-		trusted(event);
+	handle('openInstalled', async (relaunch, version) => {
 		const installed = installation;
 		const valid = () => !running() && installation === installed && updater.status.installed === version;
 		if (typeof relaunch !== 'boolean' || !installed || !valid() || restarting)
@@ -275,9 +285,13 @@ export async function startServices(
 			)
 				return;
 			if (relaunch) await drafts.checkRestart();
-			const config = await compatibleWorkspace(installed.version);
-			await safeInstallParent(installed.directory, [...roots(config), app.getPath('userData')]);
+			const config = await compatibleWorkspace(installed);
+			const protectedRoots = await roots(config);
+			await safeInstallParent(installed.directory, [...protectedRoots, app.getPath('userData')]);
 			const executable = await installed.executable();
+			const current = await workspaceConfig();
+			if (!isDeepStrictEqual(config, current) || !isDeepStrictEqual(protectedRoots, await roots(current)))
+				throw new Error('The workspace changed. Check the installed app again.');
 			if (!valid()) throw new Error('Check the installed app before restarting.');
 			if (!relaunch) {
 				shell.showItemInFolder(installed.item);
@@ -294,14 +308,15 @@ export async function startServices(
 
 	async function install(ui: WorkflowUi) {
 		const release = updater.available;
-		const config = await compatibleWorkspace(release.version);
+		const config = await compatibleWorkspace(release);
 		const choice = await dialog.showOpenDialog(owner()!, {
 			title: 'Choose a parent folder for the new portable app',
 			properties: ['openDirectory', 'createDirectory', 'dontAddToRecent'],
 		});
 		const parent = choice.filePaths[0];
 		if (choice.canceled || !parent) throw new CancelledError();
-		const protectedRoots = [...roots(config), app.getPath('userData')];
+		const destinations = await roots(config);
+		const protectedRoots = [...destinations, app.getPath('userData')];
 		const cached = updater.cached;
 		const approved = await safeInstallParent(parent, protectedRoots);
 		const warning =
@@ -325,15 +340,14 @@ export async function startServices(
 			throw new CancelledError();
 		const now = await workspaceConfig();
 		if (
-			now?.worktreeRoot !== config?.worktreeRoot ||
-			now?.libraryRoot !== config?.libraryRoot ||
-			now?.schemaVersion !== config?.schemaVersion ||
+			!isDeepStrictEqual(now, config) ||
+			!isDeepStrictEqual(await roots(now), destinations) ||
 			updater.available !== release ||
 			updater.cached !== cached ||
 			updater.status.download?.phase === 'downloading'
 		)
 			throw new Error('The workspace or update changed. Check again.');
-		installation = await installRelease(
+		const candidate = await installRelease(
 			release,
 			parent,
 			protectedRoots,
@@ -343,6 +357,21 @@ export async function startServices(
 			approved,
 			cached,
 		);
+		// The archive is already unpacked. Keep the old restart reminder until the
+		// new folder and its manifest have passed the live workspace checks.
+		try {
+			const current = await compatibleWorkspace(candidate);
+			await safeInstallParent(candidate.directory, [...(await roots(current)), app.getPath('userData')]);
+			ui.signal?.throwIfAborted();
+		} catch (cause) {
+			throw new RecoveryRequiredError(
+				'The new copy could not be confirmed for this workspace. Keep using your current app. Check the separate folder before retrying.\n' +
+					candidate.directory,
+				ui.signal?.aborted ? 130 : 1,
+				{cause},
+			);
+		}
+		installation = candidate;
 		restored = false;
 		updater.installed(installation.version);
 		await store.rememberInstallation(installation);
@@ -353,5 +382,11 @@ export async function startServices(
 		);
 		return {installed: {directory: installation.directory, version: release.version}};
 	}
-	return {store, drafts, install, stopUpdates: () => updater.dispose()};
+	return {
+		store,
+		drafts,
+		install,
+		workspaceChanged: (file: ConfigFile | null) => updater.workspaceChanged(file),
+		stopUpdates: () => updater.dispose(),
+	};
 }

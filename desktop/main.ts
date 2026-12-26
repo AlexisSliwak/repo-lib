@@ -2,13 +2,15 @@ import {app, BrowserWindow, dialog, ipcMain, Menu, screen, session} from 'electr
 import path from 'node:path';
 import {homedir} from 'node:os';
 import {fileURLToPath, pathToFileURL} from 'node:url';
-import {canonicalizePath, ConfigError, loadConfig} from '../src/core/config.js';
+import {type ProjectProfile, activeConfig, assertCanonicalConfig, canonicalizePath} from '../src/core/config.js';
 import {CancelledError} from '../src/core/errors.js';
 import {assertSafePath} from '../src/core/filesystem.js';
-import {isProfileRequest} from '../src/core/profiles.js';
+import {isProfileRequest, type WorkspaceRequest} from '../src/core/requests.js';
 import {projectPaths} from '../src/core/projects.js';
 import {
 	addWorkflow,
+	checkProjectsWorkflow,
+	workspaceWorkflow,
 	transferWorkflow,
 	initWorkflow,
 	inspectProjectWorkflow,
@@ -21,11 +23,19 @@ import {
 	configureRemoteWorkflow,
 	repositoryInfoWorkflow,
 } from '../src/core/workflows.js';
-import {commands, projectCheck, type Command, type Progress, type Workspace} from './contracts.js';
+import {
+	commands,
+	projectCheck,
+	type Command,
+	type HandleRequest,
+	type ProjectCheck,
+	type Progress,
+	type Workspace,
+} from './contracts.js';
 import type {FormDrafts} from './drafts.js';
 import {Operations} from './operations.js';
-import {DesktopStore, windowFrame, workspaceWithKeys} from './state.js';
-import {reviewRemoval, startServices} from './services.js';
+import {DesktopStore, profileKey, windowFrame, workspaceWithKeys} from './state.js';
+import {readWorkspaceFile, reviewRemoval, startServices} from './services.js';
 
 // Payload may itself be an .asar file. Use native filesystem semantics for the unpacked app.
 process.noAsar = true;
@@ -57,33 +67,92 @@ async function interruptWork(win: BrowserWindow) {
 		});
 }
 
-async function readWorkspace(): Promise<Workspace | null> {
-	try {
-		const config = await loadConfig();
-		return workspaceWithKeys(config, config.schemaVersion === 2, config.profiles);
-	} catch (error) {
-		if (error instanceof ConfigError && error.code === 'CONFIG_NOT_FOUND') return null;
-		throw error;
+// The renderer can choose only a displayed workspace. Names and directories
+// for new entries come from the main process's pending setup questions.
+function workspaceRequest(value: unknown): WorkspaceRequest {
+	if (value && typeof value === 'object' && 'workspace' in value) {
+		const action = value.workspace;
+		if (action === 'add' && Object.keys(value).length === 1) return {action};
+		if (
+			(action === 'switch' || action === 'rename' || action === 'archive' || action === 'unarchive') &&
+			'target' in value &&
+			typeof value.target === 'string' &&
+			Object.keys(value).length === 2
+		) {
+			const target = value.target;
+			if (displayed?.workspaces.some(entry => entry.name === target)) return {action, target};
+		}
 	}
+	throw new Error('Invalid workspace request. Reload the workspace list.');
 }
 
-const displayedProfiles = new Map<string, string>();
+const displayedProfiles = new Map<string, ProjectProfile[]>();
 async function run(command: Command, project: unknown, request: unknown, recover: boolean) {
 	const owner = window!;
-	const browsing = command === 'list' || command === 'compareAll' || command === 'checkProject';
+	if (command === 'checkProject') {
+		const checks: (ProjectCheck | null)[] = [];
+		const outcome = await operations.run(async ui => {
+			if (!displayed) throw new Error('Reload the library before checking projects.');
+			let selection: string[] | undefined;
+			if (request !== undefined) {
+				if (
+					!request ||
+					typeof request !== 'object' ||
+					!('projects' in request) ||
+					!Array.isArray(request.projects) ||
+					!request.projects.every(id => typeof id === 'string')
+				)
+					throw new Error('Choose projects from this workspace.');
+				selection = request.projects;
+			}
+			await checkProjectsWorkflow(
+				ui,
+				displayed,
+				(id, result) => {
+					checks.push(result ? projectCheck(result.rows, result.profile, profileKey(result.profileId)) : null);
+					ui.progress?.(id);
+				},
+				selection ? {selection} : {},
+			);
+			return {};
+		}, true);
+		return outcome.status === 'failed' ? outcome : {...outcome, checks};
+	}
+	const browsing = command === 'list' || command === 'compareAll';
 	return operations.run(
 		async ui => {
-			drafts.begin(command, displayed, project, request, recover);
+			// A fresh listing may reflect a CLI profile switch since the library last loaded.
+			const projectForm = command === 'profile' || command === 'addRemote' || command === 'setUpstream';
+			const checkedFile = projectForm || recover ? await readWorkspaceFile() : undefined;
+			const fresh = checkedFile === undefined ? displayed : checkedFile && workspaceWithKeys(checkedFile, displayed);
+			drafts.begin(command, recover ? displayed : fresh, project, request, recover);
+			if (recover) drafts.validateRecovery(fresh);
+			if (
+				!browsing &&
+				command !== 'repository' &&
+				!(command === 'profile' && isProfileRequest(request) && request.action === 'list')
+			) {
+				await services.store.begin(command);
+				ui.signal?.throwIfAborted();
+			}
 			if (command === 'installUpdate') return services.install(ui);
+			if (command === 'workspace') {
+				if (!displayed) throw new Error('Set up your first library before adding a workspace.');
+				await workspaceWorkflow(ui, workspaceRequest(request), {cwd: homedir()}, displayed.workspaces);
+				displayedProfiles.clear();
+				return {};
+			}
 			if (command === 'exportWorkspace' || command === 'importWorkspace') {
 				await transferWorkflow(ui, command === 'exportWorkspace' ? 'export' : 'import', {cwd: homedir()}, displayed);
 				if (command === 'importWorkspace') displayedProfiles.clear();
 				return {};
 			}
-			const current = await readWorkspace();
+			const file = checkedFile === undefined ? await readWorkspaceFile() : checkedFile;
+			const current = file && activeConfig(file);
+			if (current) await assertCanonicalConfig(current);
 			if (command === 'init') {
 				if (current) throw new Error('A library is already configured. Reload the workspace.');
-				await initWorkflow(ui, {cwd: homedir()});
+				await initWorkflow(ui, {cwd: homedir(), reviewFolders: true});
 				return {};
 			}
 			if (
@@ -100,7 +169,7 @@ async function run(command: Command, project: unknown, request: unknown, recover
 				const choice = await dialog.showOpenDialog(owner, {
 					title: 'Choose a Git project in your worktree',
 					defaultPath: current.worktreeRoot,
-					properties: ['openDirectory'],
+					properties: ['openDirectory', 'dontAddToRecent'],
 				});
 				if (choice.canceled || !choice.filePaths[0]) throw new CancelledError();
 				cwd = choice.filePaths[0];
@@ -112,17 +181,19 @@ async function run(command: Command, project: unknown, request: unknown, recover
 				) {
 					throw new Error('This project is no longer registered. Reload the library.');
 				}
-				cwd = projectPaths({...current, schemaVersion: 1}, project).worktreePath;
+				cwd = projectPaths(current, project).worktreePath;
 			}
 			await assertSafePath(current.worktreeRoot, cwd, {allowRoot: true, allowMissing: false});
 			const root = await canonicalizePath(cwd);
+			const seen = !browsing && displayedProfiles.get(cwd);
 			const options = {
 				cwd,
 				selectedProject: {
 					root,
 					worktreeRoot: current.worktreeRoot,
 					libraryRoot: current.libraryRoot,
-					...(!browsing && displayedProfiles.has(cwd) && {activeProfile: displayedProfiles.get(cwd)!}),
+					...(seen && {activeProfile: seen.find(item => item.active)?.id ?? ''}),
+					...(seen && command === 'profile' && {profiles: seen}),
 				},
 			};
 			ui.signal?.throwIfAborted();
@@ -134,15 +205,33 @@ async function run(command: Command, project: unknown, request: unknown, recover
 				case 'addRemote':
 				case 'chooseRemote':
 				case 'setUpstream':
-					await configureRemoteWorkflow(ui, command, options);
+					if (request !== undefined) {
+						if (
+							command !== 'chooseRemote' ||
+							!request ||
+							typeof request !== 'object' ||
+							Object.keys(request).length !== 2 ||
+							!('remote' in request) ||
+							typeof request.remote !== 'string' ||
+							!('address' in request) ||
+							typeof request.address !== 'string'
+						)
+							throw new Error('Choose a fetch URL from repository settings.');
+						await configureRemoteWorkflow(ui, command, options, {remote: request.remote, address: request.address});
+					} else await configureRemoteWorkflow(ui, command, options);
 					return {};
 				case 'list':
-				case 'checkProject':
 				case 'compareAll': {
 					const {profile, rows, read} = await inspectProjectWorkflow(ui, options, command === 'compareAll');
-					if (command === 'checkProject') return {check: projectCheck(rows, profile.current)};
-					displayedProfiles.set(cwd, profile.profiles.find(item => item.active)?.id ?? '');
-					return {profile, inspection: {id: operations.presentComparison(read), rows}};
+					displayedProfiles.set(cwd, profile.profiles);
+					return {
+						profile,
+						inspection: {
+							id: operations.presentComparison(read),
+							rows,
+							profileKey: profileKey(profile.profiles.find(item => item.active)?.id),
+						},
+					};
 				}
 				case 'profile':
 					if (!isProfileRequest(request)) throw new Error('Invalid profile request.');
@@ -176,16 +265,20 @@ async function run(command: Command, project: unknown, request: unknown, recover
 	);
 }
 
-function trusted(event: Electron.IpcMainInvokeEvent) {
-	if (
-		!window ||
-		event.sender !== window.webContents ||
-		event.senderFrame !== window.webContents.mainFrame ||
-		event.senderFrame.url !== page
-	) {
-		throw new Error('Unexpected desktop window.');
-	}
-}
+// All renderer requests, including file previews and preferences, share the same origin check.
+const handle: HandleRequest = (name, listener) => {
+	ipcMain.handle('repo:' + name, (event, ...args: Parameters<typeof listener>) => {
+		if (
+			!window ||
+			event.sender !== window.webContents ||
+			event.senderFrame !== window.webContents.mainFrame ||
+			event.senderFrame.url !== page
+		) {
+			throw new Error('Unexpected desktop window.');
+		}
+		return listener(...args);
+	});
+};
 
 function createWindow() {
 	const {store} = services;
@@ -282,6 +375,17 @@ function createWindow() {
 			await drafts.flush();
 			if (quitting || process.platform !== 'darwin') await services.stopUpdates();
 			await store.flush();
+			if (store.pendingDraftRemoval && !win.isDestroyed()) {
+				await store.saveDraft(null);
+				if (store.pendingDraftRemoval && !win.isDestroyed())
+					await dialog.showMessageBox(win, {
+						type: 'warning',
+						message: 'An older encrypted form may reappear on the next launch.',
+						detail:
+							'Repo Lib could not remove it from the desktop data folder. Check disk space and folder permissions, then discard the old draft. No operation will restart automatically.',
+						buttons: ['Close'],
+					});
+			}
 			readyToClose = true;
 			if (quitting) app.quit();
 			else if (!win.isDestroyed()) win.close();
@@ -330,7 +434,7 @@ if (!app.requestSingleInstanceLock()) {
 			return;
 		}
 		services = await startServices(
-			trusted,
+			handle,
 			() => window,
 			() => displayed,
 			() => operations.running,
@@ -344,20 +448,24 @@ if (!app.requestSingleInstanceLock()) {
 				? Menu.buildFromTemplate([{role: 'appMenu'}, {role: 'editMenu'}, {role: 'windowMenu'}])
 				: null,
 		);
-		ipcMain.handle('repo:workspace', async event => {
-			trusted(event);
+		handle('workspace', async () => {
 			operations.forgetComparison();
-			displayed = await readWorkspace();
+			const file = await readWorkspaceFile();
+			const next = file && workspaceWithKeys(file, displayed);
+			if (displayed?.key !== next?.key) displayedProfiles.clear();
+			displayed = next;
+			services.workspaceChanged(file);
 			return displayed;
 		});
-		ipcMain.handle('repo:recovery', event => {
-			trusted(event);
-			const result = {draft: drafts.summary(displayed), interrupted};
+		handle('recovery', () => {
+			const {interrupted: command} = services.store;
+			const draft = drafts.summary(displayed);
+			const result = {...(draft && {draft}), interrupted: interrupted || !!command, ...(command && {command})};
 			interrupted = false;
 			return result;
 		});
-		ipcMain.handle('repo:discardDraft', async event => {
-			trusted(event);
+		handle('acknowledge', () => (operations.running ? undefined : services.store.acknowledge()));
+		handle('discardDraft', async () => {
 			if (operations.running || !drafts.summary(displayed)) return false;
 			const {response} = await dialog.showMessageBox(window!, {
 				type: 'warning',
@@ -369,15 +477,15 @@ if (!app.requestSingleInstanceLock()) {
 			});
 			if (!response || operations.running) return false;
 			await drafts.discard();
+			await services.store.acknowledge();
 			return true;
 		});
-		ipcMain.handle('repo:edit', (event, id, value) => {
-			trusted(event);
+		handle('edit', (id, value) => {
 			drafts.edit(id, value);
 		});
-		ipcMain.handle('repo:run', (event, command, project, request, recover) => {
-			trusted(event);
+		handle('run', (command, project, request, recover) => {
 			if (!commands.includes(command)) throw new Error('Unknown desktop command.');
+			if (operations.running) throw new Error('Finish the current operation first.');
 			return run(command, project, request, recover === true).then(result => {
 				drafts.finish(result);
 				// A library scan can visit hundreds of checkouts. Don't write a preference
@@ -386,36 +494,33 @@ if (!app.requestSingleInstanceLock()) {
 				return result;
 			});
 		});
-		ipcMain.handle('repo:answer', (event, id, value) => {
-			trusted(event);
+		handle('answer', (id, value) => {
 			if (!operations.answer(id, value)) return false;
 			drafts.answered(id, value);
 			return true;
 		});
-		ipcMain.handle('repo:compare', (event, id, file) => {
-			trusted(event);
+		handle('compare', (id, file) => {
 			return operations.compare(id, file);
 		});
-		ipcMain.handle('repo:forgetComparison', event => {
-			trusted(event);
+		handle('forgetComparison', () => {
 			operations.forgetComparison();
 		});
-		ipcMain.handle('repo:preview', (event, id, file) => {
-			trusted(event);
+		handle('preview', (id, file) => {
 			return operations.preview(id, file);
 		});
-		ipcMain.handle('repo:cancel', event => {
-			trusted(event);
+		handle('cancel', () => {
 			void operations.cancel();
 		});
-		ipcMain.handle('repo:browse', async (event, id) => {
-			trusted(event);
-			if (!operations.isDirectoryQuestion(id)) return null;
+		handle('browse', async id => {
+			const prompt = operations.directoryQuestion(id);
+			if (!prompt) return null;
 			const choice = await dialog.showOpenDialog(window!, {
-				title: 'Choose a directory',
-				properties: ['openDirectory', 'createDirectory'],
+				title: prompt.localRepository ? 'Choose a local Git repository' : prompt.message,
+				properties: prompt.localRepository
+					? ['openDirectory', 'dontAddToRecent']
+					: ['openDirectory', 'createDirectory', 'dontAddToRecent'],
 			});
-			return operations.isDirectoryQuestion(id) && !choice.canceled ? (choice.filePaths[0] ?? null) : null;
+			return operations.directoryQuestion(id) === prompt && !choice.canceled ? (choice.filePaths[0] ?? null) : null;
 		});
 		createWindow();
 		app.on('activate', () => {

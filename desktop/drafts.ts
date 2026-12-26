@@ -1,9 +1,9 @@
 import type {SafeStorage} from 'electron';
 import {connectionAddress} from '../src/core/remote-url.js';
-import {isProfileRequest} from '../src/core/profiles.js';
+import {isProfileRequest} from '../src/core/requests.js';
 import {formCommands, type Draft, type Prompt, type Outcome, type Workspace} from './contracts.js';
 import {record} from './preferences.js';
-import type {DesktopStore} from './state.js';
+import {draftScope, type DesktopStore} from './state.js';
 
 type Keyring = Pick<
 	SafeStorage,
@@ -17,6 +17,13 @@ const text = (v: unknown): v is string => typeof v === 'string' && v.length <= 3
 function form(command: unknown, project: unknown, request: unknown): Draft | undefined {
 	const kind = formCommands.find(item => item === command);
 	if (!kind) return;
+	if (kind === 'workspace') {
+		if (!record(request)) return;
+		if (request.workspace === 'add') return {command: kind, request: {workspace: 'add'}};
+		if (request.workspace === 'rename' && text(request.target) && request.target)
+			return {command: kind, request: {workspace: 'rename', target: request.target}};
+		return;
+	}
 	if (kind !== 'profile' && kind !== 'addRemote' && kind !== 'setUpstream') return {command: kind};
 	if (!text(project) || !project) return;
 	if (kind !== 'profile') return {command: kind, project};
@@ -36,7 +43,7 @@ function readSnapshot(value: unknown): Snapshot | undefined {
 		!text(value.workspace) ||
 		!text(value.active) ||
 		!Array.isArray(value.fields) ||
-		value.fields.length > 3
+		value.fields.length > (value.command === 'workspace' ? 4 : 3)
 	)
 		return;
 	const draft = form(value.command, value.project, value.request);
@@ -49,15 +56,15 @@ function readSnapshot(value: unknown): Snapshot | undefined {
 	return {...draft, workspace: value.workspace, active: value.active, fields};
 }
 
-function active(workspace: Workspace | null, project?: string) {
-	return project ? workspace?.activeProfiles[workspace.projects.indexOf(project)] : '';
-}
+const changed = 'The draft or workspace changed. Reload the workspace and start a new form.';
+const notCleared = 'The saved form could not be cleared. Check free space and app data permissions, then try again.';
 
 export class FormDrafts {
 	private saved: Snapshot | undefined;
 	private interrupted = false;
 	private working: Snapshot | undefined;
 	private field: {id: number; label: string} | undefined;
+	private readonly visited = new Set<string>();
 	private timer: ReturnType<typeof setTimeout> | undefined;
 	private pending = Promise.resolve();
 	private revision = 0;
@@ -88,30 +95,34 @@ export class FormDrafts {
 		if (
 			!data ||
 			data.workspace !== (workspace?.key ?? this.store.setupKey) ||
-			data.active !== active(workspace, data.project)
+			data.active !== draftScope(workspace, data)
 		)
 			return;
 		return form(data.command, data.project, data.request);
 	}
 	begin(command: unknown, workspace: Workspace | null, project: unknown, request: unknown, recover = false) {
 		this.interrupted = false;
+		this.visited.clear();
 		const draft = form(command, project, request);
 		if (recover) {
-			if (!draft || JSON.stringify(draft) !== JSON.stringify(this.summary(workspace)))
-				throw new Error('The draft or workspace changed. Reload the workspace and start a new form.');
+			if (!draft || JSON.stringify(draft) !== JSON.stringify(this.summary(workspace))) throw new Error(changed);
 			this.working = this.saved;
 		} else {
-			const current = active(workspace, draft?.project);
+			const current = draft && draftScope(workspace, draft);
 			this.working =
 				draft && current !== undefined
 					? {...draft, workspace: workspace?.key ?? this.store.setupKey, active: current, fields: []}
 					: undefined;
 		}
 	}
+	validateRecovery(workspace: Workspace | null) {
+		if (this.working !== this.saved || !this.summary(workspace)) throw new Error(changed);
+	}
 	prompt(prompt: Prompt) {
 		this.field = undefined;
 		if (!this.working || prompt.kind !== 'text') return;
 		this.field = {id: prompt.id, label: prompt.message};
+		this.visited.add(prompt.message);
 		const previous = this.working.fields.find(field => field.label === prompt.message);
 		if (previous) prompt.draft = previous.value;
 	}
@@ -121,8 +132,13 @@ export class FormDrafts {
 		const {label} = this.field;
 		const existing = draft.fields.find(field => field.label === label);
 		if (existing) existing.value = value;
-		else if (draft.fields.length < 3) draft.fields.push({label, value});
-		else return;
+		else {
+			// Retrying setup can switch between a worktree and a backup. Keep the
+			// common name but drop paths belonging to the abandoned setup mode.
+			if (draft.command === 'workspace') draft.fields = draft.fields.filter(field => this.visited.has(field.label));
+			if (draft.fields.length >= (draft.command === 'workspace' ? 4 : 3)) return;
+			draft.fields.push({label, value});
+		}
 		this.saved = draft;
 		clearTimeout(this.timer);
 		this.timer = setTimeout(() => void this.flush(), 200);
@@ -139,20 +155,31 @@ export class FormDrafts {
 		if (this.saved && this.working === this.saved) {
 			if (outcome.status === 'failed' && outcome.reason !== 'partial output') outcome.draftAvailable = true;
 			else if (!this.interrupted || outcome.status !== 'cancelled' || outcome.reason === 'partial output')
-				void this.discard();
+				void this.clear();
 		}
 		this.working = undefined;
 		this.field = undefined;
 	}
-	discard() {
+	private clear() {
 		this.saved = undefined;
 		this.revision++;
 		clearTimeout(this.timer);
 		this.timer = undefined;
 		return this.store.saveDraft(null);
 	}
+	async discard() {
+		const saved = this.saved;
+		await this.clear();
+		if (this.store.pendingDraftRemoval) {
+			this.saved ??= saved;
+			throw new Error(notCleared);
+		}
+	}
 	async checkRestart() {
 		await this.flush();
+		await this.store.flush();
+		if (!this.saved && this.store.pendingDraftRemoval) await this.store.saveDraft(null);
+		if (this.store.pendingDraftRemoval) throw new Error(notCleared);
 		if (this.saved && (!this.store.encryptedDraft || this.store.current.warning))
 			throw new Error('This unfinished form is only in memory. Finish or discard it before restarting.');
 	}

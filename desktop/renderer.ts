@@ -1,5 +1,17 @@
-import type {ProfileRequest} from '../src/core/profiles.js';
-import {button, group, icon, node, iconButton, syncButton, visiblePath, type Icon} from './elements.js';
+import {
+	button,
+	group,
+	icon,
+	node,
+	iconButton,
+	syncButton,
+	errorText,
+	transientDialog,
+	visiblePath,
+	type Icon,
+} from './elements.js';
+import {activityPanel, counts, messageLine, type Receipt} from './activity.js';
+import {profileBar} from './profile-controls.js';
 import {reviewPanel, openComparison, type ReviewTarget} from './review.js';
 import {
 	fileBrowser,
@@ -8,14 +20,14 @@ import {
 	listView,
 	projectIcon,
 	projectStatus,
+	indexCheck,
 	type FilterOption,
 } from './catalog.js';
-import {quickSwitcher, type Choice} from './switcher.js';
+import {quickSwitcher, workspaceSwitcher, type Choice} from './switcher.js';
 import {projectKey, reviewFor, resumeProject, shortcutFor, type SavedSession} from './preferences.js';
 import {Settings, bindingFor} from './settings.js';
 import {
 	projectCheck,
-	type ProjectCheck,
 	type Answer,
 	type Command,
 	type Draft,
@@ -23,6 +35,7 @@ import {
 	type Progress,
 	type Prompt,
 	type Workspace,
+	type CommandRequest,
 } from './contracts.js';
 
 const api = window.repoLib;
@@ -38,6 +51,7 @@ if (version.includes('-nightly-')) {
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const titles: Record<Command, string> = {
 	init: 'Set up library',
+	workspace: 'Workspaces',
 	installUpdate: 'Install portable update',
 	exportWorkspace: 'Export workspace',
 	importWorkspace: 'Import workspace',
@@ -61,13 +75,12 @@ const content = $('content');
 const modal = $<HTMLDialogElement>('operation');
 type View = 'library' | 'activity' | 'settings' | 'project' | 'remotes';
 type Message = Extract<Progress, {kind: 'message'}>;
-type Receipt = {title: string; project: string; time: Date; outcome: Outcome; messages: Message[]};
 let workspace: Workspace | null = null;
 let view: View = 'library';
 let project = '';
 let inspection: Outcome['inspection'];
 // Only the current window keeps file names and point-in-time comparisons.
-const checks = new Map<string, ProjectCheck | null>();
+const checks = new Map<string, ReturnType<typeof indexCheck>>();
 let lastScan = '';
 let browserPage = initialPage();
 let profile: Outcome['profile'];
@@ -75,7 +88,7 @@ let feedback: {project: string; title: string; detail: string} | undefined;
 let repository: Outcome['repository'];
 const settings = new Settings(
 	version,
-	command => launch(command),
+	command => (command === 'workspace' ? openWorkspaces() : launch(command)),
 	() => route('settings'),
 	preferencesChanged,
 );
@@ -95,7 +108,10 @@ function saveSession() {
 		view,
 		project: key,
 		descending: browserPage.descending,
-		page: browserPage.query || browserPage.filter !== 'all' || browserPage.scope !== 'all' ? 0 : browserPage.page,
+		page:
+			browserPage.query || browserPage.filter !== 'all' || browserPage.scope !== 'all' || browserPage.sort !== 'name'
+				? 0
+				: browserPage.page,
 	};
 	const identity = JSON.stringify(session);
 	if (identity === lastSession) return;
@@ -122,8 +138,6 @@ const names: Record<View, string> = {
 	remotes: 'Repository settings',
 };
 
-const errorText = (e: unknown) =>
-	e instanceof Error ? e.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '') : String(e);
 const base = (value: string) => value.split(/[\\/]/).filter(Boolean).at(-1) ?? value;
 const projectName = (id: string) => (id === '.' ? base(workspace?.worktreeRoot ?? '.') : base(id));
 
@@ -142,11 +156,39 @@ function headerBar(title: string, total?: number) {
 	if (total !== undefined) label.append(node('span', 'count', String(total)));
 	return group('section-head', label);
 }
-function route(next: View) {
+// Keep navigation in this window only. A return always reads the project again.
+interface Position {
+	view: 'library' | 'project';
+	id: string;
+	page: ReturnType<typeof initialPage>;
+	scroll: number;
+	profileKey?: string;
+}
+const positions: Position[] = [];
+function rememberPosition() {
+	if (!workspace || workspaceError || loadError || (view !== 'library' && view !== 'project')) return;
+	positions.push({
+		view,
+		id: view === 'project' ? project : '',
+		page: {...browserPage},
+		scroll: content.scrollTop,
+		...(inspection && {profileKey: inspection.profileKey}),
+	});
+	if (positions.length > 20) positions.shift();
+}
+function goBack(index = positions.length - 1) {
+	const position = positions[index];
+	if (!position || listing || syncing || document.querySelector('dialog[open]')) return;
+	positions.length = index;
+	if (position.view === 'library') route('library', position);
+	else void openProject(position.id, 'project', {position});
+}
+function route(next: View, position?: Position) {
 	// A completed dialog refreshes its workspace before closing. It can
 	// discover that another process removed or replaced the open project.
 	if (listing || syncing || active) return;
-	browserPage = initialPage();
+	if (view !== next && !position) rememberPosition();
+	browserPage = position?.page ?? initialPage();
 	if (inspection) {
 		inspection = undefined;
 		void api.forgetComparison();
@@ -156,6 +198,17 @@ function route(next: View) {
 	generation++;
 	content.scrollTop = 0;
 	render();
+	if (position) {
+		content.scrollTop = position.scroll;
+		const row = Array.from(content.querySelectorAll<HTMLElement>('.project')).find(
+			item => item.dataset.project === project,
+		);
+		if (row) {
+			row.focus({preventScroll: true});
+			row.scrollIntoView({block: 'nearest'});
+			return;
+		}
+	}
 	content.focus({preventScroll: true});
 }
 async function reload(resume = false) {
@@ -172,7 +225,7 @@ async function reload(resume = false) {
 			.workspace()
 			.then(async current => {
 				const recovery = await api.recovery();
-				showRecovery(recovery.draft, recovery.interrupted);
+				showRecovery(recovery.draft, recovery.interrupted, recovery.command);
 				return current;
 			})
 			.finally(() => {
@@ -183,17 +236,37 @@ async function reload(resume = false) {
 		if (ticket !== generation) return;
 		const switched = workspace !== null && workspace.key !== next?.key;
 		if (workspace?.key !== next?.key) {
+			positions.length = 0;
 			browserPage = initialPage();
 			checks.clear();
 			lastScan = '';
 			feedback = undefined;
+			inspection = undefined;
+			profile = undefined;
+			repository = undefined;
+			project = '';
+			lastSession = '';
+			if (switched) {
+				history.length = 0;
+				$('navigation-status').hidden = true;
+				$('navigation-status').textContent = '';
+				if (!settings.backupsOpen) settings.go('general');
+			}
 		}
 		if (next) {
 			const ids = new Set(next.projects);
+			for (let i = positions.length - 1; i >= 0; i--) {
+				const entry = positions[i]!;
+				if (entry.view === 'project' && !ids.has(entry.id)) positions.splice(i, 1);
+			}
 			for (const id of checks.keys()) if (!ids.has(id)) checks.delete(id);
 			for (const [index, id] of next.projects.entries()) {
 				const cached = checks.get(id);
-				if (cached && cached.profile !== next.activeProfiles[index]) checks.delete(id);
+				if (
+					cached &&
+					(cached.profile !== next.activeProfiles[index] || cached.profileKey !== next.activeProfileKeys[index])
+				)
+					checks.delete(id);
 			}
 		}
 		workspace = next;
@@ -208,16 +281,26 @@ async function reload(resume = false) {
 			browserPage.descending = saved.descending;
 		}
 		if (view === 'project' || view === 'remotes') {
-			if (switched || !next?.projects.includes(project)) route('library');
+			if (switched || !next?.projects.includes(project))
+				route('library', {view: 'library', id: '', page: initialPage(), scroll: 0});
 			else await openProject(project, view);
 		} else render();
 	} catch (error) {
 		if (ticket !== generation) return;
 		workspace = null;
+		positions.length = 0;
+		history.length = 0;
+		$('navigation-status').hidden = true;
+		$('navigation-status').textContent = '';
 		checks.clear();
 		lastScan = '';
 		inspection = undefined;
-		$('recovery-notice').hidden = true;
+		profile = undefined;
+		repository = undefined;
+		feedback = undefined;
+		project = '';
+		browserPage = initialPage();
+		showRecovery(undefined, false);
 		workspaceError = errorText(error);
 		render();
 	}
@@ -225,12 +308,21 @@ async function reload(resume = false) {
 async function openProject(
 	id: string,
 	page: 'project' | 'remotes' = 'project',
-	{query, full, attention}: {query?: string; full?: boolean; attention?: boolean} = {},
+	{query, full, attention, position}: {query?: string; full?: boolean; attention?: boolean; position?: Position} = {},
 ) {
 	if (listing || syncing) return;
 	if (project !== id || page !== 'project') feedback = undefined;
 	++generation;
-	if (project !== id || view !== page || query !== undefined || attention) {
+	const navigating = project !== id || view !== page || query !== undefined || attention;
+	const previousProfile =
+		position?.profileKey ??
+		(!navigating ? inspection?.profileKey : undefined) ??
+		checks.get(id)?.profileKey ??
+		workspace?.activeProfileKeys[workspace.projects.indexOf(id)];
+	let scroll = position?.scroll ?? (navigating ? 0 : content.scrollTop);
+	if (position) browserPage = position.page;
+	else if (navigating) {
+		rememberPosition();
 		browserPage = initialPage();
 		browserPage.query = query ?? '';
 		if (attention) browserPage.filter = 'attention';
@@ -250,7 +342,15 @@ async function openProject(
 		if (ticket === listVersion && view === page && project === id) {
 			if (result.status !== 'completed') throw new Error(result.message ?? 'Listing failed.');
 			inspection = result.inspection;
-			if (inspection && result.profile) checks.set(id, projectCheck(inspection.rows, result.profile.current));
+			if (inspection && result.profile) {
+				// Names can be reused. Never restore a search into a different profile.
+				if (previousProfile !== undefined && previousProfile !== inspection.profileKey) {
+					browserPage = initialPage();
+					scroll = 0;
+					feedback = undefined;
+				}
+				checks.set(id, indexCheck(projectCheck(inspection.rows, result.profile.current, inspection.profileKey)));
+			}
 			profile = result.profile;
 			repository = result.repository;
 		}
@@ -262,6 +362,7 @@ async function openProject(
 	} finally {
 		listing = false;
 		render();
+		if (!loadError && scroll) content.scrollTop = scroll;
 		if (!modal.open) content.focus({preventScroll: true});
 	}
 }
@@ -310,9 +411,7 @@ function setupPanel() {
 function searchHint() {
 	return settings.preferences.shortcuts.find === 'Mod+F' ? '/' : settings.keyLabel('find');
 }
-function localTime(date: Date) {
-	return date.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
-}
+const localTime = new Intl.DateTimeFormat(undefined, {hour: '2-digit', minute: '2-digit'}).format;
 function announce(message: string) {
 	const notice = $('navigation-status');
 	notice.textContent = message;
@@ -356,7 +455,7 @@ function pinButton(id: string, pinned: boolean, update?: () => void) {
 	return control;
 }
 function clearFilters() {
-	browserPage = {...initialPage(), descending: browserPage.descending};
+	browserPage = {...initialPage(), descending: browserPage.descending, sort: browserPage.sort};
 	render();
 	content.querySelector<HTMLInputElement>('input[type="search"]')?.focus();
 }
@@ -409,6 +508,15 @@ function libraryView() {
 				lastScan || 'This session',
 			].join(' · ')
 		: 'Check saved files against local worktrees. No downloads or file changes.';
+	const checkStatus = group('lead check-status', icon(checks.size ? 'clock' : 'drive'), node('span', '', status));
+	if (checks.size && unchecked)
+		checkStatus.append(
+			button('Check remaining (' + unchecked + ')', () => void checkProjects('remaining'), 'small link'),
+		);
+	if (unavailable)
+		checkStatus.append(
+			button('Retry unavailable (' + unavailable + ')', () => void checkProjects('unavailable'), 'small link'),
+		);
 	const filters: FilterOption[] = [['all', 'All projects', projects.length]];
 	if (checks.size) {
 		filters.push(['attention', 'Needs review', attention.size], ['same', 'In sync', inSync.size]);
@@ -425,10 +533,10 @@ function libraryView() {
 		save: saveSession,
 		...(scanned
 			? {
-					matchedFile: (id: string, term: string) =>
-						checks.get(id)?.files.find(file => visiblePath(file).toLocaleLowerCase().includes(term)),
+					matchedFile: (id: string, terms: string[]) => checks.get(id)?.matches(terms).next().value,
 				}
 			: {}),
+		projectLabel: id => (id === '.' ? projectName(id) : id),
 		sortPinned: id => pinned.has(id),
 		filter: id => {
 			switch (browserPage.filter) {
@@ -444,10 +552,13 @@ function libraryView() {
 					return true;
 			}
 		},
-		render: (id, match) => {
+		render: id => {
+			let match: string | undefined;
+			let fileQuery = '';
 			const item = node('button', 'project');
 			item.type = 'button';
-			item.onclick = () => void openProject(id, 'project', match ? {query: browserPage.query} : {});
+			item.dataset.project = id;
+			item.onclick = () => void openProject(id, 'project', match ? {query: fileQuery} : {});
 			const summary = checks.get(id);
 			const name = group('project-copy', node('h3', '', visiblePath(projectName(id))));
 			if (id.includes('/')) name.append(node('span', 'path', visiblePath(id)));
@@ -467,7 +578,6 @@ function libraryView() {
 				meta.append(node('span', 'saved-count', n + (n === 1 ? ' file' : ' files')));
 			}
 			item.append(projectIcon(id), name, meta);
-			if (match) item.append(group('file-match', icon('file'), node('span', 'path', visiblePath(match))));
 			const entry = group('project-entry', item, pinButton(id, pinned.has(id), render));
 			// A cached difference only opens a fresh, filtered inspection. It cannot approve or reveal a file.
 			if (kind === 'different') {
@@ -477,7 +587,16 @@ function libraryView() {
 				result.title = hint + ' ' + result.title;
 				entry.append(result);
 			} else item.append(result);
-			return entry;
+			return {
+				row: entry,
+				showMatch(file, query) {
+					fileQuery = query;
+					if (file === match) return;
+					match = file;
+					item.querySelector('.file-match')?.remove();
+					if (file) meta.after(group('file-match', icon('file'), node('span', 'path', visiblePath(file))));
+				},
+			};
 		},
 	});
 	const layouts = group('layouts');
@@ -496,28 +615,26 @@ function libraryView() {
 	browse.list.dataset.layout = settings.preferences.projectLayout;
 	browse.controls.append(layouts);
 	content.append(
-		heading(
-			group('section-title', node('h1', '', 'Project library'), browse.count),
-			group('lead check-status', icon(checks.size ? 'clock' : 'drive'), status),
-			actions,
-		),
+		heading(group('section-title', node('h1', '', 'Project library'), browse.count), checkStatus, actions),
 		group('library-tools', filterTabs(browserPage, 'Filter projects', filters, browse.reset), browse.controls),
 		browse.list,
 		browse.pager,
 	);
 }
 
-async function checkProjects() {
+async function checkProjects(scope: 'all' | 'remaining' | 'unavailable' = 'all') {
 	if (!workspace || listing || syncing || document.querySelector('dialog[open]')) return;
+	const selected = workspace.projects.filter(
+		id => scope === 'all' || (scope === 'remaining' ? !checks.has(id) : checks.get(id) === null),
+	);
+	if (!selected.length) return;
 	listing = true;
 	++generation;
-	const current = workspace;
 	let stopped = false;
-	const dialog = node('dialog', 'scan-dialog');
-	dialog.setAttribute('aria-label', 'Checking projects');
+	const {dialog, dismiss} = transientDialog('scan-dialog', 'Checking projects');
 	const progress = node('progress');
 	progress.value = 0;
-	progress.max = current.projects.length;
+	progress.max = selected.length;
 	const detail = node('p', 'path');
 	const stop = () => {
 		if (stopped) return;
@@ -543,29 +660,33 @@ async function checkProjects() {
 	);
 	document.body.append(dialog);
 	dialog.showModal();
-	checks.clear();
+	if (scope === 'all') checks.clear();
+	const unsubscribe = api.onProgress(event => {
+		if (event.kind !== 'busy' || stopped) return;
+		progress.value++;
+		detail.textContent = progress.value + ' / ' + selected.length + ' · ' + visiblePath(event.message);
+	});
 	try {
-		for (const [i, id] of current.projects.entries()) {
-			if (stopped) break;
-			detail.textContent = i + 1 + ' / ' + current.projects.length + ' · ' + visiblePath(id);
-			const result = await api.run('checkProject', id);
-			if (stopped || result.status === 'cancelled') {
-				stopped = true;
-				break;
-			}
-			checks.set(id, result.check ?? null);
-			progress.value = i + 1;
-		}
-		lastScan = (stopped ? 'Stopped at ' : 'Last scan at ') + localTime(new Date());
-		if (stopped) announce('Check stopped. Completed results are still available.');
+		const result = await api.run('checkProject', undefined, {projects: selected});
+		if (result.status === 'failed') throw new Error(result.message);
+		result.checks?.forEach((check, index) => checks.set(selected[index]!, indexCheck(check)));
+		stopped ||= result.status === 'cancelled';
+		lastScan = (stopped ? 'Stopped at ' : scope === 'all' ? 'Last scan at ' : 'Updated at ') + localTime(new Date());
+		if (stopped)
+			announce(
+				checks.size
+					? 'Check stopped. Completed results are still available.'
+					: 'Check stopped before any results were ready.',
+			);
 	} catch {
+		checks.clear();
 		lastScan = 'Check interrupted';
 		announce('Could not finish checking. Reload the workspace and try again.');
 	} finally {
+		unsubscribe();
 		listing = false;
 		await reload();
-		dialog.close();
-		dialog.remove();
+		dismiss();
 		content.focus({preventScroll: true});
 	}
 }
@@ -576,80 +697,6 @@ function problem(message: string) {
 		button('Reload workspace', () => void reload(), '', 'refresh'),
 	);
 }
-function profileBar(state: NonNullable<Outcome['profile']>) {
-	const manages = state.profiles.length > 0;
-	const current = state.profiles.find(item => item.active);
-	const run = (request: ProfileRequest) => launch('profile', request);
-	const lead = group(
-		'environment-name',
-		icon('layers'),
-		node('strong', '', manages ? 'Active profile' : 'Environment profiles'),
-	);
-	const select = node('select', 'profile-select');
-	select.setAttribute('aria-label', 'Active profile');
-	for (const name of ['Shared', ...state.profiles.filter(item => !item.archived).map(item => item.name)]) {
-		const option = node('option', '', name);
-		option.value = name;
-		select.append(option);
-	}
-	select.value = state.current;
-	select.title = state.current;
-	select.onchange = () => {
-		const target = select.value;
-		select.value = state.current;
-		if (target !== state.current) run({action: 'switch', target});
-	};
-	const controls = group('profile-controls', lead);
-	if (manages) controls.append(select);
-	const panel = group('profile-manager');
-	panel.hidden = true;
-	const manage = button(
-		'Manage',
-		() => {
-			panel.hidden = !panel.hidden;
-			manage.setAttribute('aria-expanded', String(!panel.hidden));
-		},
-		'small',
-		'settings',
-	);
-	panel.id = 'profile-manager';
-	manage.setAttribute('aria-controls', panel.id);
-	manage.setAttribute('aria-expanded', 'false');
-	const actions = group(
-		'profile-controls',
-		button('New profile', () => run({action: 'create'}), 'small', 'plus'),
-	);
-	if (manages) actions.append(manage);
-	const hint = current
-		? 'New files go to ' + state.current + '. Shared files keep updating for every profile until you customize them.'
-		: manages
-			? 'Updates to Shared affect every profile without its own copy.'
-			: 'Use separate versions of .env and keep other files shared.';
-	if (manages) panel.append(node('p', 'muted', hint));
-	const caption = current
-		? state.overrides.length + ' private · ' + ((inspection?.rows.length ?? 0) - state.overrides.length) + ' shared'
-		: 'Shared by default';
-	const summary = node('span', 'profile-caption', manages ? caption : 'Keep a separate .env for each environment.');
-	summary.title = hint;
-	const bar = group('profile-bar', group('profile-top', controls, summary, actions), panel);
-	for (const item of [...state.profiles].sort((a, b) => Number(a.archived) - Number(b.archived))) {
-		const target = item.name;
-		const tools = group('profile-actions');
-		if (item.archived) tools.append(button('Unarchive', () => run({action: 'unarchive', target}), 'small'));
-		else {
-			if (!item.active) tools.append(button('Switch', () => run({action: 'switch', target}), 'small'));
-			tools.append(button('Rename', () => run({action: 'rename', target}), 'small'));
-			if (item.active) tools.append(button('Duplicate', () => run({action: 'duplicate'}), 'small'));
-			else tools.append(button('Archive', () => run({action: 'archive', target}), 'small'));
-		}
-		const title = group('profile-identity', node('strong', '', target));
-		if (item.active || item.archived)
-			title.append(node('span', item.active ? 'scope personal' : 'scope', item.active ? 'Active' : 'Archived'));
-		panel.append(group('profile-entry', title, tools));
-	}
-	return bar;
-}
-
 function projectView() {
 	const location = project === '.' ? workspace?.worktreeRoot : project.includes('/') ? project : '';
 	const config = group(
@@ -730,7 +777,7 @@ function projectView() {
 	const toolbar = node('aside', 'sync-tools');
 	toolbar.setAttribute('aria-label', 'Project controls');
 	toolbar.append(
-		profileBar(profile),
+		profileBar(profile, snapshot.rows.length, request => launch('profile', request)),
 		group(
 			'sync-actions',
 			node('h2', '', 'Sync project'),
@@ -798,9 +845,17 @@ function projectView() {
 	);
 }
 function repositoryView() {
+	const refresh = button('Check again', () => void openProject(project, 'remotes'), '', 'refresh');
+	refresh.disabled = listing || !!workspaceError;
+	refresh.title = 'Read the local branch and Git remotes again without fetching';
 	content.append(
-		button('Project files', () => void openProject(project), 'link back', 'back'),
-		heading('Repository settings', project),
+		button(
+			'Project files',
+			() => (positions.at(-1)?.id === project ? goBack() : void openProject(project)),
+			'link back',
+			'back',
+		),
+		heading('Repository settings', project, refresh),
 	);
 	if (listing) {
 		content.append(node('p', 'muted', 'Reading local Git configuration…'));
@@ -812,9 +867,12 @@ function repositoryView() {
 	}
 	const info = repository;
 	const upstream = button('Set upstream', () => launch('setUpstream'));
-	upstream.disabled = !info.branch || !info.remotes.some(remote => remote.selected);
+	const selected = info.remotes.some(remote => remote.selected && remote.selectable);
+	upstream.disabled = !info.branch || !selected;
+	if (upstream.disabled)
+		upstream.title = !info.branch ? 'Check out a local Git branch first.' : 'Choose a restore source first.';
 	const source = button('Choose restore source', () => launch('chooseRemote'));
-	source.disabled = !info.remotes.length;
+	source.disabled = !info.remotes.some(remote => remote.selectable && !remote.selected);
 	const row = (label: string, value: string) =>
 		group('detail-line', node('strong', '', label), node('span', 'path', value));
 	content.append(
@@ -831,7 +889,19 @@ function repositoryView() {
 	const remoteList = group('panel');
 	for (const remote of info.remotes) {
 		const line = row(remote.name, remote.address);
-		if (remote.selected) line.lastElementChild?.append(node('span', 'remote-source', 'Restore source'));
+		line.classList.add('fetch-url');
+		if (!remote.selectable)
+			line.lastElementChild?.append(node('span', 'remote-source', 'Update this URL in Git before using it.'));
+		else if (remote.selected) line.lastElementChild?.append(node('span', 'remote-source', 'Restore source'));
+		else {
+			const use = button(
+				'Use as source',
+				() => launch('chooseRemote', {remote: remote.name, address: remote.address}),
+				'link',
+			);
+			use.setAttribute('aria-label', 'Use as source for Restore — ' + remote.name + ' — ' + remote.address);
+			line.append(use);
+		}
 		remoteList.append(line);
 	}
 	if (!info.remotes.length) remoteList.append(node('p', 'muted', 'No Git remotes configured.'));
@@ -847,37 +917,12 @@ function settingsView() {
 	);
 	if (workspaceError) problem(workspaceError);
 }
-function messageLine(message: Message) {
-	return node('div', 'message ' + message.level, message.message);
-}
-function counts(outcome: Outcome) {
-	const s = outcome.summary;
-	const result = group('summary-counts');
-	if (s) {
-		for (const [label, paths] of [
-			['copied', s.copied],
-			['pruned', s.removed],
-			['skipped', s.skipped],
-			['left out', s.notSelected],
-		] as const) {
-			if (!paths) continue;
-			if (!paths.length) {
-				result.append(node('span', '', '0 ' + label));
-				continue;
-			}
-			const detail = node('details');
-			detail.append(node('summary', '', `${paths.length} ${label}`));
-			detail.ontoggle = () => {
-				if (detail.open && detail.childElementCount === 1) detail.append(node('pre', 'message', paths.join('\n')));
-			};
-			result.append(detail);
-		}
-	}
-	return result;
-}
 function activityView() {
 	content.append(
-		heading('Session activity', 'Operations performed in this window. Activity is cleared when you close it.'),
+		heading(
+			'Session activity',
+			'The last 30 operations in this window. Closing the window or switching workspaces clears the list.',
+		),
 	);
 	if (!history.length) {
 		content.append(
@@ -885,20 +930,18 @@ function activityView() {
 		);
 		return;
 	}
-	for (const entry of history) {
-		const row = node('details', 'row-list activity-item'),
-			summary = node('summary');
-		summary.append(
-			node('span', 'pill ' + entry.outcome.status, entry.outcome.status),
-			node('strong', '', entry.title),
-			node('span', 'muted', entry.project),
-			node('time', 'path', entry.time.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})),
-		);
-		const detail = group('inner', counts(entry.outcome), ...entry.messages.map(messageLine));
-		if (entry.outcome.message) detail.append(node('p', 'muted', entry.outcome.message));
-		row.append(summary, detail);
-		content.append(row);
-	}
+	content.append(
+		activityPanel(
+			history,
+			workspace?.projects ?? [],
+			id => void openProject(id),
+			() => {
+				history.length = 0;
+				render();
+				content.focus({preventScroll: true});
+			},
+		),
+	);
 }
 const lightMode = window.matchMedia('(prefers-color-scheme: light)');
 function applyAppearance() {
@@ -967,9 +1010,17 @@ function renderProjectNav() {
 			rect = selected.getBoundingClientRect();
 		if (rect.bottom > frame.bottom || rect.top < frame.top) selected.scrollIntoView({block: 'nearest'});
 	}
-	const location = $('library-location');
-	location.textContent = workspace ? visiblePath(base(workspace.libraryRoot)) : 'Local workspace';
-	location.title = workspace?.libraryRoot ?? '';
+	const switcher = $<HTMLButtonElement>('workspaces');
+	switcher.hidden = !workspace;
+	switcher.disabled = syncing || listing;
+	$('workspace-name').textContent = workspace?.name ?? '';
+	switcher.title = workspace
+		? `Worktree: ${visiblePath(workspace.worktreeRoot)}\nLibrary: ${visiblePath(workspace.libraryRoot)}`
+		: '';
+}
+function openWorkspaces() {
+	if (!workspace || listing || syncing || document.querySelector('dialog[open]')) return;
+	workspaceSwitcher(workspace, action => launch('workspace', action));
 }
 function openQuick() {
 	if (listing || syncing || document.querySelector('dialog[open]')) return;
@@ -977,97 +1028,76 @@ function openQuick() {
 	const pinned = pinnedProjects();
 	const ordered = [...projects.filter(id => pinned.has(id)), ...projects.filter(id => !pinned.has(id))];
 	const actions: Choice[] = [];
+	const action = (label: string, glyph: Icon, run: () => void, hint = '') => actions.push({label, glyph, run, hint});
 	const go = (section: Parameters<Settings['go']>[0]) => () => {
 		settings.go(section);
 		route('settings');
 	};
+	const fromLibrary = (command: 'clone' | 'register' | 'checkProject') => () => {
+		route('library');
+		if (command === 'checkProject') void checkProjects();
+		else launch(command);
+	};
 	if (view === 'project' && !loadError && inspection) {
-		actions.push(
-			{label: 'Add files', hint: settings.keyLabel('addFiles'), glyph: 'plus', run: () => launch('addFiles')},
-			{label: 'Add folder', glyph: 'folder', run: () => launch('addFolder')},
-			{label: 'Discover new files', hint: settings.keyLabel('discover'), glyph: 'scan', run: () => launch('discover')},
-			{label: 'Refresh stored files', hint: 'Worktree → Library', glyph: 'store', run: () => launch('push')},
-			{label: 'Restore files', hint: 'Library → Worktree', glyph: 'restore', run: () => launch('pull')},
-			{label: 'New profile', glyph: 'layers', run: () => launch('profile', {action: 'create'})},
-			{label: 'Repository settings', glyph: 'git', run: () => void openProject(project, 'remotes')},
-		);
+		action('Add files', 'plus', () => launch('addFiles'), settings.keyLabel('addFiles'));
+		action('Add folder', 'folder', () => launch('addFolder'));
+		action('Discover new files', 'scan', () => launch('discover'), settings.keyLabel('discover'));
+		action('Refresh stored files', 'store', () => launch('push'), 'Worktree → Library');
+		action('Restore files', 'restore', () => launch('pull'), 'Library → Worktree');
+		action('New profile', 'layers', () => launch('profile', {action: 'create'}));
+		action('Repository settings', 'git', () => void openProject(project, 'remotes'));
 	}
-	actions.push({
-		label: 'Project library',
-		hint: settings.keyLabel('library'),
-		glyph: 'library',
-		run: () => route('library'),
-	});
+	action('Project library', 'library', () => route('library'), settings.keyLabel('library'));
 	if (workspace) {
-		actions.push(
-			{
-				label: 'Add project',
-				glyph: 'plus',
-				run: () => {
-					route('library');
-					launch('register');
-				},
-			},
-			{
-				label: 'Clone repository',
-				glyph: 'restore',
-				run: () => {
-					route('library');
-					launch('clone');
-				},
-			},
-		);
+		action('Switch workspace', 'drive', openWorkspaces, 'Manage worktrees and libraries');
+		action('Add workspace', 'plus', () => launch('workspace', {workspace: 'add'}));
+		action('Add project', 'plus', fromLibrary('register'));
+		action('Clone repository', 'restore', fromLibrary('clone'));
 		if (projects.length)
-			actions.push({
-				label: 'Check projects',
-				hint: 'Find saved files across projects',
-				glyph: 'scan',
-				run: () => {
-					route('library');
-					void checkProjects();
-				},
-			});
+			action('Check projects', 'scan', fromLibrary('checkProject'), 'Find saved files across projects');
 	}
-	actions.push(
-		{label: 'Session activity', hint: settings.keyLabel('activity'), glyph: 'activity', run: () => route('activity')},
-		{label: 'Workspace details', hint: 'Preferences and appearance', glyph: 'settings', run: go('general')},
-		{label: 'Keyboard shortcuts', glyph: 'keys', run: go('keys')},
-		{label: 'Updates', hint: 'Stable and Nightly', glyph: 'restore', run: go('updates')},
-		{label: 'Backups', hint: 'Export and import', glyph: 'archive', run: go('backup')},
-		{label: 'Help & logs', glyph: 'help', run: go('help')},
-		{label: 'Reload workspace', hint: settings.keyLabel('reload'), glyph: 'refresh', run: () => void reload()},
-	);
-	quickSwitcher(term => {
-		const files: Choice[] = [];
-		const projectChoices: Choice[] = [];
-		const parts = term.split(/\s+/u);
-		const matches = (text: string) => parts.every(token => text.toLocaleLowerCase().includes(token));
-		for (const id of ordered) {
-			const label = visiblePath(id === '.' ? projectName(id) : id);
-			if (projectChoices.length < 12 && matches(label))
-				projectChoices.push({label, glyph: pinned.has(id) ? 'pin' : 'folder', run: () => void openProject(id)});
-			if (!term || files.length >= 12) continue;
-			for (const file of checks.get(id)?.files ?? []) {
-				const path = visiblePath(file);
-				if (matches(path) || (!matches(label) && matches(label + ' ' + path)))
-					files.push({
-						label: path,
-						hint: label,
-						glyph: 'file',
-						run: () => void openProject(id, 'project', {query: path}),
-					});
-				if (files.length >= 12) break;
-			}
+	action('Session activity', 'activity', () => route('activity'), settings.keyLabel('activity'));
+	action('Workspace details', 'settings', go('general'), 'Preferences and appearance');
+	action('Keyboard shortcuts', 'keys', go('keys'));
+	action('Updates', 'restore', go('updates'), 'Stable and Nightly');
+	action('Backups', 'archive', go('backup'), 'Export and import');
+	action('Help & logs', 'help', go('help'));
+	action('Reload workspace', 'refresh', () => void reload(), settings.keyLabel('reload'));
+	if (view === 'project' && !loadError && inspection && profile) {
+		const current = profile.current;
+		const available = ['Shared', ...profile.profiles.filter(entry => !entry.archived).map(entry => entry.name)];
+		for (const target of available) {
+			if (target !== current)
+				action(
+					'Switch profile to ' + target,
+					'layers',
+					() => launch('profile', {action: 'switch', target}),
+					'Review project changes',
+				);
 		}
-		const groups = [
-			{title: 'Projects', choices: projectChoices},
-			{title: 'Files in checked projects', choices: files},
-		];
-		const commands = {
-			title: 'Commands',
-			choices: actions.filter(item => matches(item.label + ' ' + (item.hint ?? ''))),
-		};
-		return term ? [...groups, commands] : [commands, ...groups];
+		const index = ordered.indexOf(project);
+		for (let offset = 1; offset < ordered.length; offset++) {
+			const id = ordered[(index + offset) % ordered.length]!;
+			if (!checks.get(id)?.attention) continue;
+			action(
+				'Next project to review',
+				'arrow',
+				() => void openProject(id, 'project', {attention: true}),
+				visiblePath(id),
+			);
+			break;
+		}
+	}
+	quickSwitcher({
+		projects: ordered,
+		pinned,
+		checks,
+		actions,
+		projectLabel: id => (id === '.' ? projectName(id) : id),
+		open: (id, query) => void openProject(id, 'project', {query}),
+		settings: term => settings.search(term),
+		workspaces: workspace?.workspaces ?? [],
+		switchWorkspace: target => launch('workspace', {workspace: 'switch', target}),
 	});
 }
 function render() {
@@ -1084,7 +1114,15 @@ function render() {
 				: names[view];
 	crumb.title = view === 'library' && workspace ? visiblePath(workspace.worktreeRoot) : crumb.textContent;
 	$('home-crumb').hidden = view === 'library' || view === 'activity' || view === 'settings';
-	for (const id of ['home-crumb', 'quick']) $<HTMLButtonElement>(id).disabled = listing || syncing;
+	const previous = positions.at(-1);
+	const back = $('go-back');
+	back.hidden = !previous;
+	back.title = previous
+		? 'Back to ' +
+			(previous.id ? visiblePath(previous.id) : 'Project library') +
+			(settings.state.mac ? ' · ⌘[' : ' · Alt+Left')
+		: '';
+	for (const id of ['go-back', 'home-crumb', 'quick']) $<HTMLButtonElement>(id).disabled = listing || syncing;
 	const backups = view === 'settings' && settings.backupsOpen;
 	document.querySelectorAll<HTMLButtonElement>('[data-view], #backups').forEach(el => {
 		const selected = backups ? el.id === 'backups' : el.dataset.view === view;
@@ -1108,14 +1146,22 @@ function render() {
 	saveSession();
 }
 
-function showRecovery(draft: Draft | undefined, interrupted: boolean) {
+function showRecovery(draft: Draft | undefined, interrupted: boolean, command?: Command) {
 	const notice = $('recovery-notice');
 	notice.hidden = !draft && !interrupted;
-	if (notice.hidden) return;
+	if (notice.hidden) {
+		$('recovery-title').textContent = '';
+		$('recovery-detail').textContent = '';
+		$('recover-draft').onclick = null;
+		$('discard-draft').onclick = null;
+		return;
+	}
 	const detail = $('recovery-detail');
 	$('recovery-title').textContent = draft
 		? `Unfinished form · ${titles[draft.command]}${draft.project ? ' · ' + visiblePath(draft.project) : ''}`
-		: 'Repo Lib reopened after an interruption';
+		: command
+			? 'Interrupted · ' + titles[command]
+			: 'Repo Lib reopened after an interruption';
 	detail.textContent = interrupted
 		? 'Check any completed changes. Nothing resumed automatically.'
 		: 'Recover your last entries before typing into another form. Review each step again.';
@@ -1124,7 +1170,7 @@ function showRecovery(draft: Draft | undefined, interrupted: boolean) {
 	recover.onclick = async () => {
 		if (!draft || listing || syncing) return;
 		if (draft.project) await openProject(draft.project, draft.command === 'profile' ? 'project' : 'remotes');
-		else if (draft.command === 'init' || draft.command === 'clone') route('library');
+		else if (draft.command === 'init' || draft.command === 'clone' || draft.command === 'workspace') route('library');
 		else {
 			settings.go('backup');
 			route('settings');
@@ -1138,10 +1184,21 @@ function showRecovery(draft: Draft | undefined, interrupted: boolean) {
 	const discard = $('discard-draft');
 	discard.textContent = draft ? 'Discard' : 'Dismiss';
 	discard.onclick = async () => {
-		if (!draft || (await api.discardDraft())) notice.hidden = true;
+		if (listing || syncing || discard.hasAttribute('disabled')) return;
+		discard.setAttribute('disabled', '');
+		try {
+			if (draft && !(await api.discardDraft())) return;
+			if (!draft) await api.acknowledge();
+			showRecovery(undefined, false);
+		} catch {
+			detail.textContent =
+				'Could not clear this notice on disk. Check access to the desktop data folder and try again.';
+		} finally {
+			discard.toggleAttribute('disabled', listing || syncing);
+		}
 	};
 }
-function launch(command: Command, request?: ProfileRequest, focus?: ReviewTarget, recover = false) {
+function launch(command: Command, request?: CommandRequest, focus?: ReviewTarget, recover = false) {
 	if (listing || syncing || modal.open) return;
 	feedback = undefined;
 	syncing = true;
@@ -1149,15 +1206,23 @@ function launch(command: Command, request?: ProfileRequest, focus?: ReviewTarget
 	question = undefined;
 	active = {
 		command,
-		project: view === 'project' || view === 'remotes' ? project : '',
+		project: command !== 'workspace' && (view === 'project' || view === 'remotes') ? project : '',
 		messages: [],
 		...(focus && {focus}),
 	};
 	$('operation-title').textContent = titles[command];
 	$('operation-project').textContent =
-		visiblePath(active.project || 'Workspace') +
-		(profile?.profiles.length && view === 'project' ? ' · ' + profile.current : '');
-	if (request)
+		visiblePath(active.project || workspace?.name || 'Workspace') +
+		(active.project && profile?.profiles.length && view === 'project' ? ' · ' + profile.current : '');
+	if (request && 'workspace' in request)
+		$('operation-title').textContent = {
+			add: 'Add workspace',
+			rename: 'Rename workspace',
+			switch: 'Switch workspace',
+			archive: 'Archive workspace',
+			unarchive: 'Unarchive workspace',
+		}[request.workspace];
+	else if (request && 'action' in request)
 		$('operation-title').textContent = {
 			create: 'Create profile',
 			duplicate: 'Duplicate profile',
@@ -1185,7 +1250,7 @@ function stopButton() {
 		await api.cancel();
 	});
 }
-async function execute(command: Command, request: ProfileRequest | undefined, recover: boolean) {
+async function execute(command: Command, request: CommandRequest | undefined, recover: boolean) {
 	const running = active!;
 	$('operation-state').textContent = ['addFiles', 'addFolder', 'push', 'discover', 'pull'].includes(command)
 		? 'Preparing file review…'
@@ -1209,6 +1274,13 @@ async function execute(command: Command, request: ProfileRequest | undefined, re
 	active = undefined;
 	question = undefined;
 	syncing = false;
+	if (command === 'workspace' && request && 'workspace' in request && outcome.status === 'completed') {
+		const message = running.messages.at(-1)?.message;
+		if (request.workspace === 'switch' || request.workspace === 'add') view = 'library';
+		await dismiss();
+		if (message && !workspaceError) announce(message);
+		return;
+	}
 	const noChanges =
 		outcome.summary &&
 		!outcome.summary.copied.length &&
@@ -1255,35 +1327,36 @@ async function execute(command: Command, request: ProfileRequest | undefined, re
 	const done = button(outcome.installed ? 'Later' : 'Done', () => void dismiss(), outcome.installed ? '' : 'primary');
 	const actions = $('operation-actions');
 	actions.replaceChildren(done);
+	const inCurrentProject = async () => {
+		const original = workspace?.key;
+		await dismiss();
+		return (
+			workspace?.key === original && !workspaceError && !loadError && (!running.project || project === running.project)
+		);
+	};
 	if (outcome.draftAvailable) {
 		const retry = button('Edit and retry', async () => {
 			retry.disabled = true;
-			const original = workspace?.key;
-			await dismiss();
-			if (
-				workspace?.key === original &&
-				!workspaceError &&
-				!loadError &&
-				(!running.project || project === running.project)
-			)
-				launch(command, request, undefined, true);
+			if (await inCurrentProject()) launch(command, request, undefined, true);
 		});
 		actions.prepend(retry);
-	} else if (outcome.retryRemote && command === 'pull') {
-		const retry = button('Retry Restore', async () => {
-			retry.disabled = true;
-			const original = workspace?.key;
-			await dismiss();
-			if (
-				workspace?.key === original &&
-				!workspaceError &&
-				!loadError &&
-				view === 'project' &&
-				project === running.project
-			)
-				launch(command, undefined, running.focus);
-		});
-		actions.prepend(retry);
+	} else if (outcome.status === 'failed' && command === 'pull' && running.project) {
+		actions.prepend(
+			button(
+				'Repository settings',
+				async () => {
+					if ((await inCurrentProject()) && view === 'project') await openProject(project, 'remotes');
+				},
+				'',
+				'git',
+			),
+		);
+		if (outcome.retryRemote)
+			actions.prepend(
+				button('Retry Restore', async () => {
+					if ((await inCurrentProject()) && view === 'project') launch(command, undefined, running.focus);
+				}),
+			);
 	}
 	if (outcome.installed) {
 		const {version} = outcome.installed;
@@ -1309,12 +1382,22 @@ async function dismiss() {
 	receipt = undefined;
 	$('operation-actions').replaceChildren(node('span', 'muted', 'Refreshing workspace…'));
 	if (result.project && result.status === 'completed') {
+		rememberPosition();
 		browserPage = initialPage();
 		project = result.project;
 		view = 'project';
 	}
 	await reload();
 	modal.close();
+	// A closed operation can still contain private paths from the previous workspace.
+	for (const id of [
+		'operation-project',
+		'operation-state',
+		'operation-messages',
+		'operation-prompt',
+		'operation-actions',
+	])
+		$(id).replaceChildren();
 }
 function showQuestion(prompt: Prompt) {
 	question = prompt;
@@ -1387,6 +1470,8 @@ function showQuestion(prompt: Prompt) {
 		no.focus();
 		return;
 	}
+	const help = node('p', 'question-hint muted');
+	help.id = 'question-hint';
 	let control: HTMLInputElement | HTMLSelectElement;
 	if (prompt.kind === 'select') {
 		const select = node('select');
@@ -1396,7 +1481,13 @@ function showQuestion(prompt: Prompt) {
 			item.value = option.value;
 			select.append(item);
 		}
+		const detail = () => {
+			const option = prompt.options[select.selectedIndex];
+			help.textContent = option?.detail ?? (option && select.scrollWidth > select.clientWidth ? option.label : '');
+		};
 		field.append(select);
+		select.onchange = detail;
+		detail();
 		control = select;
 	} else {
 		const input = node('input', 'text-input');
@@ -1422,9 +1513,12 @@ function showQuestion(prompt: Prompt) {
 			'',
 			'folder',
 		);
-		field.append(prompt.initial === undefined ? group('input-row', input, browse) : input);
+		field.append(prompt.initial === undefined || prompt.localRepository ? group('input-row', input, browse) : input);
+		help.textContent = prompt.detail ?? '';
 		control = input;
 	}
+	field.append(help);
+	control.setAttribute('aria-describedby', help.id);
 	const next = button('Continue', () => void respond(control.value), 'primary');
 	next.disabled = !control.value.trim();
 	control.oninput = () => {
@@ -1432,13 +1526,15 @@ function showQuestion(prompt: Prompt) {
 		next.disabled = !control.value.trim();
 	};
 	control.onkeydown = e => {
-		if (e.key === 'Enter' && !next.disabled) {
+		if (e.key === 'Enter' && !e.repeat && !e.isComposing && !next.disabled) {
 			e.preventDefault();
 			next.click();
 		}
 	};
 	actions.replaceChildren(stopButton(), next);
 	control.focus();
+	if (control instanceof HTMLInputElement && prompt.kind === 'text' && prompt.initial && !prompt.draft)
+		control.select();
 }
 api.onProgress(event => {
 	if (!active) return;
@@ -1468,7 +1564,13 @@ $('toggle-sidebar').onclick = () => {
 	if (!sidebar.hidden) renderProjectNav();
 };
 $('quick').onclick = openQuick;
-$('home-crumb').onclick = () => route('library');
+$('workspaces').onclick = openWorkspaces;
+$('go-back').onclick = () => goBack();
+$('home-crumb').onclick = () => {
+	const index = positions.findLastIndex(entry => entry.view === 'library');
+	if (index < 0) route('library');
+	else goBack(index);
+};
 $('backups').onclick = () => {
 	settings.go('backup');
 	route('settings');
@@ -1487,6 +1589,7 @@ connection();
 document.addEventListener('keydown', event => {
 	if (
 		event.defaultPrevented ||
+		event.isComposing ||
 		event.repeat ||
 		document.querySelector('dialog[open]') ||
 		syncing ||
@@ -1494,11 +1597,23 @@ document.addEventListener('keydown', event => {
 		$<HTMLButtonElement>('refresh').disabled
 	)
 		return;
+	const editing = ['INPUT', 'TEXTAREA', 'SELECT'].includes((event.target as HTMLElement)?.tagName);
+	if (
+		!editing &&
+		positions.length &&
+		!event.ctrlKey &&
+		!event.shiftKey &&
+		((event.altKey && !event.metaKey && event.key === 'ArrowLeft') ||
+			(settings.state.mac && event.metaKey && !event.altKey && event.key === '['))
+	) {
+		event.preventDefault();
+		goBack();
+		return;
+	}
 	const binding = bindingFor(event, settings.state.mac);
 	if (!binding) return;
 	const action = shortcutFor(binding, settings.preferences);
 	if (!action) return;
-	const editing = ['INPUT', 'TEXTAREA', 'SELECT'].includes((event.target as HTMLElement)?.tagName);
 	if (action === 'quick') {
 		event.preventDefault();
 		openQuick();
@@ -1506,6 +1621,11 @@ document.addEventListener('keydown', event => {
 	}
 	if (editing && (binding === '/' || action !== 'find')) return;
 	if (action === 'find') {
+		if (view === 'settings') {
+			event.preventDefault();
+			settings.find();
+			return;
+		}
 		const input = content.querySelector<HTMLInputElement>('input[type="search"]');
 		if (input) {
 			event.preventDefault();

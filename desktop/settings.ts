@@ -1,6 +1,6 @@
 import {highlights} from '../src/core/whats-new.js';
-import type {Command, Workspace, SupportPage} from './contracts.js';
-import {button, group, icon, node, type Icon} from './elements.js';
+import {failureReasons, type Command, type FailureReason, type Workspace, type SupportPage} from './contracts.js';
+import {button, errorText, group, icon, node, searchInput, visiblePath, type Icon} from './elements.js';
 import {
 	checkPreferences,
 	defaults,
@@ -14,6 +14,7 @@ import {
 	type Shortcut,
 } from './preferences.js';
 import type {UpdateStatus} from './updater.js';
+import type {Choice} from './switcher.js';
 
 const api = window.repoLib;
 const sections = {
@@ -25,6 +26,44 @@ const sections = {
 };
 type Section = keyof typeof sections;
 
+// Index only fixed controls and shortcut labels. Rendering other tabs to search
+// their contents would read diagnostics, dismiss offers and expose local paths.
+const destinations: [Section, string, string, string][] = [
+	['general', 'appearance', 'Appearance', 'theme light dark system'],
+	['general', 'review-layout', 'Diff layout', 'review comparison unified side by side split project overrides'],
+	['general', 'review-selection', 'Initial selection', 'review checked files select all none project overrides'],
+	['general', 'restoreSession', 'Resume the last view', 'startup session open last project library page'],
+	[
+		'general',
+		'workspace-locations',
+		'Workspace details',
+		'manage workspaces library worktree folders locations paths registered projects',
+	],
+	['general', 'preference-reset', 'Restore default preferences', 'reset pins shortcuts overrides'],
+	['updates', 'update-channel', 'Update channel', 'stable nightly release'],
+	['updates', 'release-check', 'Check for updates', 'manual installers checksum portable restart release'],
+	['updates', 'automaticChecks', 'Check automatically', 'background automatic checks startup'],
+	['updates', 'automaticDownloads', 'Download portable updates automatically', 'background automatic downloads'],
+	['updates', 'notifications', 'Show update notices', 'alerts notifications'],
+	['backup', 'backup-export', 'Export backup', 'save workspace'],
+	['backup', 'backup-import', 'Import backup', 'restore workspace'],
+	['help', 'support-links', 'Help & feedback', 'report bug github issue guide suggest improvement'],
+	['help', 'diagnostic-log', 'Local diagnostics', 'failures errors troubleshoot copy clear log'],
+	['help', 'app-data', 'Local app data', 'uninstall remove delete settings'],
+];
+
+const recoveryTips: Record<FailureReason, string> = {
+	'network or ref': 'Check the connection, restore address and branch in Repository settings.',
+	authentication: 'Check that Git can sign in. Keep credentials out of repository addresses.',
+	git: 'Check the repository and the operation details in Session activity.',
+	'git conflict': 'Resolve Git conflicts and finish any pending Git operations before retrying.',
+	diverged: 'Review local and upstream commits in Git before trying Restore again.',
+	'disk full': 'Free some space and check for completed changes before retrying.',
+	permissions: 'Check folder permissions and close apps using the files.',
+	'missing Git': 'Install Git, make sure it is on PATH and reopen Repo Lib.',
+	'partial output': 'Check the operation details for unfinished files or folders. Keep any private copies secure.',
+};
+
 export function bindingFor(event: KeyboardEvent, mac: boolean) {
 	if (event.isComposing || event.altKey || event.getModifierState('AltGraph')) return;
 	if (event.key === '/' && !event.shiftKey && !event.ctrlKey && !event.metaKey) return '/';
@@ -34,21 +73,28 @@ export function bindingFor(event: KeyboardEvent, mac: boolean) {
 	return 'Mod+' + (event.shiftKey ? 'Shift+' : '') + key;
 }
 
-function control(label: string, description: string, action: HTMLElement) {
+function control(label: string, description: string, action: HTMLElement, extra?: HTMLElement) {
 	const name = node('label', '', label);
 	if (action.id) name.htmlFor = action.id;
 	return group(
 		'setting',
 		group('setting-copy', name, ...(description ? [node('p', 'muted', description)] : [])),
-		action,
+		extra ? group('tool-actions', action, extra) : action,
 	);
 }
-function select(id: string, value: string, choices: string[][], change: (value: string) => void) {
+
+function destination(id: string, el: HTMLElement) {
+	el.id = id;
+	el.tabIndex = -1;
+	return el;
+}
+function select(id: string, value: string, choices: (string | [string, string])[], change: (value: string) => void) {
 	const el = node('select');
 	el.id = id;
-	for (const [key, label] of choices) {
+	for (const choice of choices) {
+		const [key, label] = typeof choice === 'string' ? [choice, choice] : choice;
 		const option = node('option', '', label);
-		option.value = key!;
+		option.value = key;
 		el.append(option);
 	}
 	el.value = value;
@@ -60,11 +106,6 @@ function badge(text: string) {
 }
 function title(label: string, glyph: Icon) {
 	return group('settings-title', icon(glyph), node('h2', '', label));
-}
-function formatError(error: unknown) {
-	return error instanceof Error
-		? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/u, '')
-		: 'Please try again.';
 }
 
 export class Settings {
@@ -174,13 +215,18 @@ export class Settings {
 		const label = document.getElementById('update-label')!;
 		const text = notice.hidden ? '' : `Repo Lib ${this.status.channel} ${this.status.version} available`;
 		if (label.textContent !== text) label.textContent = text;
+		const paused = this.host?.querySelector<HTMLElement>('.download-paused');
+		if (paused) paused.hidden = !this.preferences.automaticDownloads || this.preferences.automaticChecks;
 		if (this.section === 'updates' && this.host?.isConnected && this.status.notify) void api.dismissUpdate();
 	}
 	get preferences() {
 		return this.state.preferences;
 	}
 	keyLabel(action: Shortcut) {
-		return this.preferences.shortcuts[action].replace('Mod', this.state.mac ? '⌘' : 'Ctrl').replaceAll('+', ' + ');
+		return this.bindingLabel(this.preferences.shortcuts[action]);
+	}
+	private bindingLabel(binding: string) {
+		return binding.replace('Mod', this.state.mac ? '⌘' : 'Ctrl').replaceAll('+', ' + ');
 	}
 	private say(message: string, error = false) {
 		this.saveStatus.textContent = message;
@@ -192,7 +238,7 @@ export class Settings {
 		try {
 			checkPreferences(next);
 		} catch (error) {
-			this.say(formatError(error), true);
+			this.say(errorText(error), true);
 			return false;
 		}
 		const previous = this.preferences;
@@ -213,10 +259,24 @@ export class Settings {
 				this.state.preferences = previous;
 				this.changed();
 				this.draw();
-				this.say(formatError(error), true);
+				this.say(errorText(error), true);
 			}
 			return false;
 		}
+	}
+	private action(label: string, run: () => Promise<void>, cls = 'small', glyph?: Icon) {
+		return button(
+			label,
+			async () => {
+				try {
+					await run();
+				} catch (error) {
+					this.say(errorText(error), true);
+				}
+			},
+			cls,
+			glyph,
+		);
 	}
 	private toggle(
 		id: 'notifications' | 'automaticChecks' | 'automaticDownloads' | 'restoreSession',
@@ -232,7 +292,17 @@ export class Settings {
 			void this.save(next => {
 				next[id] = input.checked;
 			});
-		return control(label, help, input);
+		const row = control(label, help, input);
+		if (id === 'automaticDownloads') {
+			const paused = node(
+				'p',
+				'download-paused',
+				'Automatic downloads are paused until you turn on Check automatically.',
+			);
+			paused.hidden = !this.preferences.automaticDownloads || this.preferences.automaticChecks;
+			row.querySelector('.setting-copy')!.append(paused);
+		}
+		return row;
 	}
 	get backupsOpen() {
 		return this.section === 'backup';
@@ -240,6 +310,90 @@ export class Settings {
 	go(section: Section, project = '') {
 		this.section = section;
 		this.target = project;
+	}
+	find() {
+		const field = this.host?.querySelector<HTMLInputElement>('#find-setting');
+		field?.focus();
+		field?.select();
+	}
+	search(term: string): Choice[] {
+		const words = term.trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean);
+		const choices: Choice[] = [];
+		const add = (section: Section, id: string, label: string, keywords: string, hint = sections[section]) => {
+			const text = [label, keywords, hint].join(' ').toLocaleLowerCase();
+			if (!words.every(word => text.includes(word))) return;
+			choices.push({
+				label,
+				hint,
+				glyph: section === 'keys' ? 'keys' : 'settings',
+				run: () => {
+					const project = section === 'general' && this.host?.isConnected ? this.target : '';
+					this.go(section, project);
+					this.open();
+					const target = this.host?.querySelector<HTMLElement>('#' + id);
+					target?.focus({preventScroll: true});
+					(target?.closest('.setting') ?? target)?.scrollIntoView({block: 'center'});
+				},
+			});
+		};
+		for (const entry of destinations) add(...entry);
+		for (const action of shortcuts) {
+			const binding = this.keyLabel(action);
+			add(
+				'keys',
+				'key-' + action,
+				shortcutLabels[action],
+				'keyboard ' + binding.replaceAll(' ', ''),
+				'Shortcuts · ' + binding,
+			);
+		}
+		return choices;
+	}
+	private finder(bar: HTMLElement) {
+		const input = searchInput('Find a setting');
+		input.id = 'find-setting';
+		input.setAttribute('aria-controls', 'setting-matches');
+		bar.append(group('setting-search', icon('search'), input));
+		const results = group('setting-matches');
+		results.id = 'setting-matches';
+		results.hidden = true;
+		const count = node('p', 'muted');
+		count.setAttribute('role', 'status');
+		const draw = () => {
+			results.hidden = !input.value.trim();
+			if (results.hidden) return results.replaceChildren();
+			const matches = this.search(input.value);
+			count.textContent = matches.length
+				? `${matches.length} ${matches.length === 1 ? 'setting' : 'settings'} · Enter opens the first match`
+				: 'No matching settings. Try “theme”, “shortcuts” or “downloads”.';
+			results.replaceChildren(count);
+			for (const match of matches) {
+				const el = button(match.label, match.run, 'setting-match', match.glyph);
+				el.append(node('span', 'muted', match.hint));
+				results.append(el);
+			}
+			results.scrollTop = 0;
+		};
+		input.oninput = draw;
+		input.onkeydown = results.onkeydown = event => {
+			if (results.hidden || event.isComposing || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey)
+				return;
+			if (event.key === 'Escape') {
+				event.preventDefault();
+				input.value = '';
+				draw();
+				input.focus();
+			} else if (event.key === 'Enter' && event.target === input) {
+				event.preventDefault();
+				if (!event.repeat) results.querySelector('button')?.click();
+			} else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+				const items = [input, ...results.querySelectorAll('button')];
+				const index = items.findIndex(el => el === event.target);
+				event.preventDefault();
+				items[(index + items.length + (event.key === 'ArrowDown' ? 1 : -1)) % items.length]?.focus();
+			}
+		};
+		return results;
 	}
 	render(workspace: Workspace | null, setup?: HTMLElement) {
 		this.workspace = workspace;
@@ -268,23 +422,27 @@ export class Settings {
 		}
 		this.saveStatus = node('p', 'preference-status');
 		this.saveStatus.setAttribute('role', 'status');
-		this.host.replaceChildren(bar, this.saveStatus);
+		this.host.replaceChildren(bar, this.finder(bar), this.saveStatus);
 		this.say(this.state.warning, !!this.state.warning);
-		if (this.section === 'general') this.general(this.host);
-		if (this.section === 'keys') this.keys(this.host);
-		if (this.section === 'backup') this.backup(this.host);
-		if (this.section === 'updates') this.updates(this.host);
-		if (this.section === 'help') this.help(this.host);
+		this[this.section](this.host);
 	}
 	private general(host: HTMLElement) {
 		const {workspace} = this;
 		const current = projectKey(workspace, this.target);
 		const prefs = this.preferences;
 		const review = current ? (prefs.overrides[current] ?? {}) : prefs.review;
+		const projectLabel = (id: string, customized: boolean) =>
+			(id === '.' ? 'Worktree root' : visiblePath(id)) + (customized ? ' · Customized' : '');
 		const scope = select(
 			'review-scope',
 			current ? this.target : '',
-			[['', 'All projects'], ...(workspace?.projects ?? []).map(id => [id, id === '.' ? 'Worktree root' : id])],
+			[
+				['', 'All projects'],
+				...(workspace?.projects.map((id, index): [string, string] => [
+					id,
+					projectLabel(id, !!prefs.overrides[workspace.projectKeys[index]!]),
+				]) ?? []),
+			],
 			id => {
 				this.target = id;
 				this.draw();
@@ -292,24 +450,38 @@ export class Settings {
 			},
 		);
 		scope.setAttribute('aria-label', 'Apply review preferences to');
-		const change = (values: Partial<ReviewPreferences>) =>
-			this.save(next => {
-				if (!current) {
-					Object.assign(next.review, values);
-					return;
-				}
-				const override = {...next.overrides[current], ...values};
-				if (Object.keys(override).length) next.overrides[current] = override;
-				else delete next.overrides[current];
+		const reset = button(
+			'Use global defaults',
+			() => {
+				if (!current) return;
+				void this.save(next => {
+					delete next.overrides[current];
+				});
+				for (const el of host.querySelectorAll<HTMLSelectElement>('#review-layout, #review-selection')) el.value = '';
+				scope.focus();
+				refresh();
+			},
+			'small reset-project-review',
+		);
+		const refresh = () => {
+			if (!current) return;
+			const custom = !!this.preferences.overrides[current];
+			scope.selectedOptions[0]!.textContent = projectLabel(scope.value, custom);
+			reset.hidden = !custom;
+		};
+		refresh();
+		const change = (key: keyof ReviewPreferences) => (value: string) => {
+			void this.save(next => {
+				const target = current ? (next.overrides[current] ??= {}) : next.review;
+				if (!value && current) {
+					delete target[key];
+					if (!Object.keys(target).length) delete next.overrides[current];
+				} else if (key === 'layout') target.layout = value === 'Split' ? 'Split' : 'Unified';
+				else target.selectAll = value === 'all';
 			});
-		const inherit = (key: keyof ReviewPreferences) =>
-			this.save(next => {
-				const override = next.overrides[current!];
-				if (!override) return;
-				delete override[key];
-				if (!Object.keys(override).length) delete next.overrides[current!];
-			});
-		const options = (choices: string[][], fallback: string) =>
+			refresh();
+		};
+		const options = (choices: [string, string][], fallback: string): [string, string][] =>
 			current ? [['', 'Default · ' + fallback], ...choices] : choices;
 		const selectAll = review.selectAll === undefined ? '' : review.selectAll ? 'all' : 'none';
 		host.append(
@@ -333,7 +505,7 @@ export class Settings {
 							],
 							prefs.review.layout === 'Split' ? 'Side by side' : 'Unified',
 						),
-						v => void (v ? change({layout: v === 'Split' ? 'Split' : 'Unified'}) : inherit('layout')),
+						change('layout'),
 					),
 				),
 				control(
@@ -349,30 +521,22 @@ export class Settings {
 							],
 							prefs.review.selectAll ? 'All files' : 'None',
 						),
-						v => void (v ? change({selectAll: v === 'all'}) : inherit('selectAll')),
+						change('selectAll'),
 					),
 				),
 			),
-			title('Workspace', 'folder'),
+			...(current ? [reset] : []),
+			destination('workspace-locations', title('Workspace', 'folder')),
 			group(
 				'panel settings-panel',
 				control(
 					'Appearance',
 					'Use a light or dark theme, or follow your device.',
-					select(
-						'appearance',
-						prefs.theme,
-						[
-							['Dark', 'Dark'],
-							['Light', 'Light'],
-							['System', 'System'],
-						],
-						value => {
-							void this.save(next => {
-								next.theme = value === 'System' || value === 'Light' ? value : 'Dark';
-							});
-						},
-					),
+					select('appearance', prefs.theme, ['Dark', 'Light', 'System'], value => {
+						void this.save(next => {
+							next.theme = value === 'System' || value === 'Light' ? value : 'Dark';
+						});
+					}),
 				),
 				this.toggle(
 					'restoreSession',
@@ -381,37 +545,37 @@ export class Settings {
 				),
 				...(workspace
 					? [
-							control('Worktree', '', node('span', 'path', workspace.worktreeRoot)),
+							control(
+								'Active workspace',
+								visiblePath(workspace.name),
+								button('Manage workspaces', () => this.launch('workspace'), '', 'drive'),
+							),
+							control('Worktree', '', node('span', 'path', visiblePath(workspace.worktreeRoot))),
 							control(
 								'Library',
 								'Plaintext files. Keep this folder private and outside Git.',
-								node('span', 'path', workspace.libraryRoot),
+								node('span', 'path', visiblePath(workspace.libraryRoot)),
 							),
 							control('Registered projects', '', node('span', 'count', String(workspace.projects.length))),
 						]
 					: []),
 			),
-			control(
-				'Restore default preferences',
-				'Reset preferences, shortcuts, pinned projects and overrides. Keep all workspace files.',
-				button(
-					'Restore defaults',
-					async () => {
-						try {
-							const state = await api.resetPreferences();
-							if (!state) return;
-							++this.revision;
-							this.state = state;
-							this.changed();
-							this.go('general');
-							this.draw();
-							this.updateNotice();
-							this.say(state.warning || 'Default preferences restored.', !!state.warning);
-						} catch (error) {
-							this.say(formatError(error), true);
-						}
-					},
-					'small',
+			destination(
+				'preference-reset',
+				control(
+					'Restore default preferences',
+					'Reset preferences, shortcuts, pinned projects and overrides. Keep all workspace files.',
+					this.action('Restore defaults', async () => {
+						const state = await api.resetPreferences();
+						if (!state) return;
+						++this.revision;
+						this.state = state;
+						this.changed();
+						this.go('general');
+						this.draw();
+						this.updateNotice();
+						this.say(state.warning || 'Default preferences restored.', !!state.warning);
+					}),
 				),
 			),
 		);
@@ -427,6 +591,7 @@ export class Settings {
 			),
 		);
 		const panel = group('panel settings-panel shortcuts');
+		const standard = defaults().shortcuts;
 		for (const action of shortcuts) {
 			const key = button(
 				this.keyLabel(action),
@@ -439,24 +604,43 @@ export class Settings {
 				'small keycap',
 			);
 			key.id = 'key-' + action;
-			const row = control(shortcutLabels[action], action === 'find' ? 'Also available with /' : '', key);
+			const reset = button('Reset', () => void assign(standard[action]), 'small');
+			reset.title = 'Restore ' + this.bindingLabel(standard[action]);
+			reset.setAttribute('aria-label', 'Reset ' + shortcutLabels[action] + ' shortcut');
+			const row = control(shortcutLabels[action], action === 'find' ? 'Also available with /' : '', key, reset);
 			const refresh = () => {
-				key.textContent = this.keyLabel(action);
-				const alias = row.querySelector('p');
-				if (alias) alias.hidden = this.preferences.shortcuts.find !== 'Mod+F';
-			};
-			refresh();
-			key.onblur = () => {
 				delete key.dataset.listening;
 				key.textContent = this.keyLabel(action);
+				reset.hidden = this.preferences.shortcuts[action] === standard[action];
+				const alias = row.querySelector('p');
+				if (alias) alias.hidden = this.preferences.shortcuts.find !== standard.find;
 			};
-			key.onkeydown = async event => {
+			const assign = async (binding: string) => {
+				const conflict = shortcuts.find(k => k !== action && this.preferences.shortcuts[k] === binding);
+				if (conflict) {
+					this.say(
+						'Already assigned to ' + shortcutLabels[conflict] + '. Change that shortcut first or choose another key.',
+						true,
+					);
+					return;
+				}
+				delete key.dataset.listening;
+				key.focus();
+				await this.save(next => {
+					next.shortcuts[action] = binding;
+				});
+				if (!key.dataset.listening) refresh();
+			};
+			refresh();
+			key.onblur = refresh;
+			key.onkeydown = event => {
 				if (!key.dataset.listening) return;
 				event.stopPropagation();
 				if (event.key === 'Tab') return;
 				event.preventDefault();
 				if (event.key === 'Escape') {
-					key.blur();
+					refresh();
+					this.say(this.state.warning, !!this.state.warning);
 					return;
 				}
 				if (['Control', 'Shift', 'Meta', 'Alt'].includes(event.key) || event.repeat) return;
@@ -465,16 +649,7 @@ export class Settings {
 					this.say('Use Ctrl or Command with a letter, digit or comma. Editing and system keys are reserved.', true);
 					return;
 				}
-				const conflict = shortcuts.find(k => k !== action && this.preferences.shortcuts[k] === binding);
-				if (conflict) {
-					this.say('Already assigned to ' + shortcutLabels[conflict] + '. Choose another key.', true);
-					return;
-				}
-				delete key.dataset.listening;
-				await this.save(next => {
-					next.shortcuts[action] = binding;
-				});
-				refresh();
+				void assign(binding);
 			};
 			panel.append(row);
 		}
@@ -498,23 +673,14 @@ export class Settings {
 			title('App updates', 'refresh'),
 			this.support('GitHub releases', 'releases'),
 		);
-		const result = group('release-check');
-		result.id = 'release-check';
+		const result = destination('release-check', group('release-check'));
 		result.setAttribute('role', 'status');
-		const selected = select(
-			'update-channel',
-			this.preferences.channel,
-			[
-				['Stable', 'Stable'],
-				['Nightly', 'Nightly'],
-			],
-			async v => {
-				await this.save(next => {
-					next.channel = v === 'Nightly' ? 'Nightly' : 'Stable';
-				});
-				this.updateResult();
-			},
-		);
+		const selected = select('update-channel', this.preferences.channel, ['Stable', 'Nightly'], async v => {
+			await this.save(next => {
+				next.channel = v === 'Nightly' ? 'Nightly' : 'Stable';
+			});
+			this.updateResult();
+		});
 		host.append(
 			header,
 			this.notes(this.version, highlights),
@@ -559,7 +725,7 @@ export class Settings {
 				if (restart === 'forget') await api.forgetInstalled(version);
 				else await api.openInstalled(restart, version);
 			} catch (error) {
-				this.say(formatError(error), true);
+				this.say(errorText(error), true);
 			} finally {
 				for (const control of controls) control.disabled = false;
 			}
@@ -581,10 +747,11 @@ export class Settings {
 		if (!panel) return;
 		const {download} = status;
 		const progress = panel.querySelector('progress')!;
-		const message = panel.querySelector('.download-status')!;
+		const message = panel.querySelector<HTMLElement>('.download-status')!;
 		const start = panel.querySelector<HTMLButtonElement>('.start-download')!;
 		const cancel = panel.querySelector<HTMLButtonElement>('.stop-download')!;
 		const install = panel.querySelector<HTMLButtonElement>('.install-download')!;
+		const focused = document.activeElement;
 		const busy = download?.phase === 'downloading';
 		const ready = download?.phase === 'ready';
 		progress.hidden = cancel.hidden = !busy;
@@ -600,22 +767,26 @@ export class Settings {
 		else if (download?.phase === 'error') message.textContent = download.message;
 		else if (download?.phase === 'cancelled') message.textContent = 'Download cancelled. No installation started.';
 		else message.textContent = 'Keep your current copy and install in a separate folder.';
+		if (focused instanceof HTMLButtonElement && panel.contains(focused) && (focused.hidden || focused.disabled))
+			message.focus({preventScroll: true});
 	}
 	private portableUpdate(version: string, size: number) {
 		const request = async (action: 'start' | 'cancel' | 'discard') => {
 			try {
 				await api.backgroundDownload(version, action);
 			} catch (error) {
-				this.say(formatError(error), true);
+				this.say(errorText(error), true);
 			}
 		};
 		const progress = node('progress');
 		progress.max = 100;
 		progress.setAttribute('aria-label', 'Portable update download');
+		const message = node('p', 'muted download-status');
+		message.tabIndex = -1;
 		return group(
 			'portable-update',
 			node('strong', '', `Portable copy · ${Math.ceil(size / 1048576)} MiB`),
-			node('p', 'muted download-status'),
+			message,
 			progress,
 			group(
 				'tool-actions',
@@ -673,7 +844,8 @@ export class Settings {
 		if (status.installed) offer.append(this.restartActions(status.installed));
 		if (status.phase === 'available' && status.version) {
 			const version = status.version;
-			const blocked = !!status.legacy && !!this.workspace?.usesProfiles;
+			const registryBlocked =
+				this.workspace?.multiWorkspace && (status.legacy || status.workspaceFormat !== 'repo-lib-workspaces-1');
 			offer.append(this.notes(version, status.notes ?? ''));
 			const installers = status.installers ?? [];
 			const choices = group('tool-actions installer-actions');
@@ -684,7 +856,15 @@ export class Settings {
 				rpm: 'Fedora (.rpm)',
 			};
 			if (status.incompatible) description.append(node('p', 'pending', status.incompatible));
-			else if (blocked)
+			else if (registryBlocked)
+				description.append(
+					node(
+						'p',
+						'pending',
+						'This build cannot confirm support for multiple workspaces. Keep this copy or choose a compatible release.',
+					),
+				);
+			else if (status.legacy && this.workspace?.usesProfiles)
 				description.append(
 					node(
 						'p',
@@ -694,17 +874,13 @@ export class Settings {
 				);
 			else {
 				for (const asset of installers) {
-					const download = button(
+					const download = this.action(
 						'Download ' + formats[asset.format],
 						async () => {
-							try {
-								await api.downloadInstaller(version, asset.name, asset.digest);
-								this.say(
-									'Download requested in your browser. Verify the checksum and quit Repo Lib before running the installer.',
-								);
-							} catch (error) {
-								this.say(formatError(error), true);
-							}
+							await api.downloadInstaller(version, asset.name, asset.digest);
+							this.say(
+								'Download requested in your browser. Verify the checksum and quit Repo Lib before running the installer.',
+							);
 						},
 						'primary',
 						'external',
@@ -737,21 +913,27 @@ export class Settings {
 			result.querySelectorAll('details[open]'),
 			el => el.querySelector('summary')?.textContent,
 		);
-		const focused = result.contains(document.activeElement) ? document.activeElement?.textContent : null;
+		const focused =
+			document.activeElement !== result && result.contains(document.activeElement)
+				? document.activeElement?.textContent
+				: null;
 		result.replaceChildren(description, actions, offer);
 		this.downloadStatus(status);
 		for (const el of result.querySelectorAll('details'))
 			el.open = expanded.includes(el.querySelector('summary')?.textContent);
-		if (focused)
-			Array.from(result.querySelectorAll<HTMLElement>('button,summary'))
-				.find(el => el.textContent === focused)
-				?.focus({preventScroll: true});
+		if (focused) {
+			const replacement = Array.from(result.querySelectorAll<HTMLElement>('button:enabled:not([hidden]),summary')).find(
+				el => el.textContent === focused,
+			);
+			(replacement ?? result).focus({preventScroll: true});
+		}
 	}
 	private backup(host: HTMLElement) {
 		const create = button('Export backup…', () => this.launch('exportWorkspace'), 'primary', 'store');
 		create.disabled = !this.workspace;
 		host.append(
 			title('Private workspace backups', 'archive'),
+			...(this.workspace ? [node('p', 'muted', 'Active workspace · ' + visiblePath(this.workspace.name))] : []),
 			group(
 				'privacy-note',
 				icon('drive'),
@@ -763,15 +945,21 @@ export class Settings {
 			),
 			group(
 				'panel settings-panel',
-				control(
-					'Export workspace',
-					'Save registered projects, shared files, profile versions, archived profiles and restore addresses in a new folder.',
-					create,
+				destination(
+					'backup-export',
+					control(
+						'Export workspace',
+						'Save the active workspace’s registered projects, shared files, profile versions, archived profiles and restore addresses in a new folder.',
+						create,
+					),
 				),
-				control(
-					'Import workspace',
-					'Verify a backup against matching Git checkouts, then activate a new library. Your existing library and checkout stay intact.',
-					button('Import backup…', () => this.launch('importWorkspace'), '', 'restore'),
+				destination(
+					'backup-import',
+					control(
+						'Import workspace',
+						'Verify a backup against matching Git checkouts, then activate a new library for this workspace. Existing files and other workspaces stay intact.',
+						button('Import backup…', () => this.launch('importWorkspace'), '', 'restore'),
+					),
 				),
 			),
 			node(
@@ -782,37 +970,77 @@ export class Settings {
 		);
 	}
 	private support(label: string, page: SupportPage) {
-		const el = button(
-			label,
-			async () => {
-				try {
-					await api.support(page);
-				} catch (error) {
-					this.say(formatError(error), true);
-				}
-			},
-			'small',
-			'external',
-		);
+		const el = this.action(label, () => api.support(page), 'small', 'external');
 		el.title = 'Open in your browser';
 		return el;
 	}
 	private help(host: HTMLElement) {
 		const log = node('pre', 'diagnostic-log');
+		log.id = 'diagnostic-log';
 		log.tabIndex = 0;
 		log.setAttribute('aria-label', 'Redacted diagnostic events');
+		const count = node('span', 'muted diagnostic-count');
+		count.setAttribute('role', 'status');
+		const advice = group('diagnostic-advice');
+		advice.hidden = true;
+		const refresh = button('Refresh log', () => void diagnostic('read'), 'small diagnostic-refresh', 'refresh');
+		const copy = button('Copy diagnostics', () => void diagnostic('copy'), 'small');
+		const clear = button('Clear log', () => void diagnostic('clear'), 'small');
+		let report = '';
+		let filtered = false;
+		const filter = button(
+			'Needs attention',
+			() => {
+				filtered = !filtered;
+				draw();
+			},
+			'small',
+		);
+		filter.setAttribute('aria-controls', log.id);
+		const draw = () => {
+			const [header, ...events] = report.split('\n');
+			// A cancelled operation can also leave files needing recovery.
+			const issues = events.filter(line => line.includes('  failed') || line.endsWith('  partial output'));
+			const shown = filtered ? issues : events;
+			count.textContent = `${filtered ? shown.length + ' of ' : ''}${events.length} ${events.length === 1 ? 'event' : 'events'}`;
+			filter.setAttribute('aria-pressed', String(filtered));
+			copy.textContent = filtered ? 'Copy all diagnostics' : 'Copy diagnostics';
+			clear.textContent = filtered ? 'Clear entire log' : 'Clear log';
+			log.textContent = [header, ...shown].join('\n');
+			log.scrollTop = log.scrollHeight;
+			advice.hidden = !filtered;
+			advice.replaceChildren();
+			if (!filtered) return;
+			for (const reason of failureReasons) {
+				if (issues.some(line => line.endsWith('  ' + reason)))
+					advice.append(group('help-copy', node('strong', '', reason + ' · '), recoveryTips[reason]));
+			}
+			if (!advice.childElementCount)
+				advice.append(
+					node(
+						'p',
+						'help-copy',
+						issues.length
+							? 'Check Session activity for details of recent operations.'
+							: 'No issues in the current log.',
+					),
+				);
+		};
 		const diagnostic = async (action: 'read' | 'copy' | 'clear') => {
+			for (const el of [refresh, copy, clear]) el.disabled = true;
 			try {
-				const value = await api.diagnostics(action);
-				log.textContent = value;
-				log.scrollTop = log.scrollHeight;
+				report = await api.diagnostics(action);
+				if (!log.isConnected) return;
+				draw();
 				if (action === 'copy') this.say('Redacted diagnostics copied.');
 			} catch (error) {
-				this.say(formatError(error), true);
+				if (log.isConnected) this.say(errorText(error), true);
+			} finally {
+				for (const el of [refresh, copy, clear]) el.disabled = false;
 			}
 		};
 		host.append(
-			title('Help & feedback', 'help'),
+			destination('support-links', title('Help & feedback', 'help')),
 			group(
 				'panel settings-panel',
 				node(
@@ -833,28 +1061,19 @@ export class Settings {
 				'muted help-copy',
 				'The last 100 events stay on this device. Logs exclude file contents, paths, addresses, input and raw error messages. Nothing is sent automatically.',
 			),
+			group('tool-actions diagnostic-controls', filter, refresh, count),
 			log,
-			group(
-				'tool-actions',
-				button('Copy diagnostics', () => void diagnostic('copy'), 'small'),
-				button('Clear log', () => void diagnostic('clear'), 'small'),
-			),
+			advice,
+			group('tool-actions', copy, clear),
 			title('Removing Repo Lib', 'drive'),
 			group(
 				'panel settings-panel',
-				control(
-					'Local app data',
-					'Uninstalling normally keeps preferences and diagnostics. You can delete this desktop profile’s data before uninstalling. Projects, private files and installed copies stay in place.',
-					button(
-						'Review deletion…',
-						async () => {
-							try {
-								await api.removeAppData();
-							} catch (error) {
-								this.say(formatError(error), true);
-							}
-						},
-						'small',
+				destination(
+					'app-data',
+					control(
+						'Local app data',
+						'Uninstalling normally keeps preferences and diagnostics. You can delete this desktop profile’s data before uninstalling. Projects, private files and installed copies stay in place.',
+						this.action('Review deletion…', () => api.removeAppData()),
 					),
 				),
 			),

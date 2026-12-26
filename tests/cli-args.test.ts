@@ -32,6 +32,65 @@ describe('CLI argument parsing', () => {
 		});
 	});
 
+	it('checks saved files locally and accepts explicit full and JSON output options', () => {
+		expect(HELP_TEXT).toContain('repo-lib status [--full] [--json]');
+		expect(parseCliArguments(['status'])).toEqual({name: 'status', full: false, json: false});
+		expect(parseCliArguments(['status', '--json', '--full'])).toEqual({name: 'status', full: true, json: true});
+		expect(parseCliArguments(['--full', 'status'])).toEqual({name: 'status', full: true, json: false});
+		expect(parseCliArguments(['add', '--', '--json', '--full'])).toEqual({
+			name: 'add',
+			paths: ['--json', '--full'],
+		});
+		expect(() => parseCliArguments(['status', 'extra'])).toThrow(/positional/u);
+		expect(() => parseCliArguments(['status', '--all'])).toThrow(/only/u);
+		for (const flag of ['--json', '--full']) {
+			for (const prefix of [[], ['push'], ['list'], ['profile', 'create', 'Demo'], ['add', 'file']]) {
+				expect(() => parseCliArguments([...prefix, flag])).toThrow(/only.*status/u);
+			}
+		}
+	});
+
+	it('supports help before or after the command and rejects unknown help topics', () => {
+		expect(parseCliArguments(['help'])).toEqual({name: 'help'});
+		for (const args of [
+			['help', 'push'],
+			['push', '--help'],
+			['-h', 'push'],
+		]) {
+			expect(parseCliArguments(args)).toEqual({name: 'help', topic: 'push'});
+		}
+		expect(parseCliArguments(['profile', 'rename', '--help'])).toEqual({name: 'help', topic: 'profile'});
+		for (const topic of ['bad', 'constructor', '__proto__']) {
+			expect(() => parseCliArguments(['help', topic])).toThrow(/Unknown command/u);
+		}
+		expect(() => parseCliArguments(['help', 'push', 'pull'])).toThrow(/one command/u);
+	});
+
+	it('parses named workspace commands separately from project and profile names', () => {
+		const parse = (...args: string[]) => parseCliArguments(['workspace', ...args]);
+		expect(parse()).toEqual({name: 'workspace', request: {action: 'list'}});
+		expect(parse('list')).toEqual(parse());
+		expect(parse('add', 'Client A')).toEqual({name: 'workspace', request: {action: 'add', name: 'Client A'}});
+		for (const action of ['switch', 'archive', 'unarchive'])
+			expect(parse(action, 'Work')).toEqual({name: 'workspace', request: {action, target: 'Work'}});
+		expect(parse('rename', 'Default', 'Personal')).toEqual({
+			name: 'workspace',
+			request: {action: 'rename', target: 'Default', name: 'Personal'},
+		});
+		for (const args of [
+			['add'],
+			['switch', ' '],
+			['list', 'extra'],
+			['rename', 'A'],
+			['rename', 'A', 'B', 'C'],
+			['archive'],
+			['delete', 'A'],
+			['--all'],
+		])
+			expect(() => parse(...args)).toThrow();
+		expect(HELP_TEXT).toContain('repo-lib workspace switch <name>');
+	});
+
 	it('rejects unknown, misplaced, and missing arguments', () => {
 		expect(() => parseCliArguments(['wat'])).toThrow('Unknown command');
 		expect(() => parseCliArguments(['pull', 'extra'])).toThrow('does not accept');
