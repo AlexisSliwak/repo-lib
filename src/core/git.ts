@@ -493,6 +493,7 @@ interface DiscoveryScope {
 	libraryRoot: string;
 	isTracked(file: string): boolean;
 	isChild(target: string): boolean;
+	onLink(file: string, ignored: boolean): void;
 	skipped: string[];
 }
 
@@ -509,6 +510,7 @@ export async function getUntrackedNonIgnoredFiles(
 	let directories = [''];
 	while (directories.length) {
 		const next: string[] = [];
+		const links = new Set<string>();
 		for (const directory of directories) {
 			signal?.throwIfAborted();
 			const absolute = path.join(root.gitRoot, fromPortablePath(directory));
@@ -530,7 +532,14 @@ export async function getUntrackedNonIgnoredFiles(
 				const name = decodePathBytes(entry.name);
 				const relative = directory ? directory + '/' + name : name;
 				if (isReservedPayloadPath(name) || isTracked(relative)) continue;
-				if (entry.isDirectory()) next.push('./' + relative);
+				// Git for Windows expands a junction pathspec into its children. Only
+				// check the name against ignore rules, never pass it to ls-files.
+				if (entry.isSymbolicLink()) {
+					if (scope) {
+						links.add('./' + relative);
+						next.push('./' + relative);
+					}
+				} else if (entry.isDirectory()) next.push('./' + relative);
 				else leaves.push(relative);
 			}
 		}
@@ -541,7 +550,11 @@ export async function getUntrackedNonIgnoredFiles(
 			allowExitCodes: [0, 1],
 		});
 		const ignored = new Set(nulDelimited(result.stdout));
-		directories = next.filter(name => !ignored.has(name)).map(name => name.slice(2));
+		directories = [];
+		for (const name of next) {
+			if (links.has(name)) scope?.onLink(name.slice(2), ignored.has(name));
+			else if (!ignored.has(name)) directories.push(name.slice(2));
+		}
 	}
 	const files = await getUntrackedNonIgnoredFileSet(root, leaves, signal);
 	return sortPayloadPaths([...files]);

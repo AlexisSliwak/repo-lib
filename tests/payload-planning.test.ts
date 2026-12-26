@@ -1,3 +1,4 @@
+import {existsSync} from 'node:fs';
 import {mkdir, rename, writeFile, readFile} from 'node:fs/promises';
 import path from 'node:path';
 import {afterEach, expect, it, vi} from 'vitest';
@@ -110,6 +111,29 @@ it.each(['list', 'browse', 'add', 'discover', 'refresh', 'restore'])(
 		} else await expect(run()).rejects.toThrow(/links and junctions/u);
 	},
 );
+
+it('discovers real files beside junctions without offering external paths or reporting ignored links', async () => {
+	await using box = await createSandbox();
+	const {project, library} = await createProjectPair(box);
+	await registerProjects(box, ['project']);
+	const outside = path.join(box.root, 'external');
+	await mkdir(outside);
+	await writeFile(path.join(outside, 'outside.env'), 'external');
+	await writeFile(path.join(project, '.gitignore'), 'ignored-link\n');
+	await git(project, 'add', '.gitignore');
+	for (const name of ['link', 'ignored-link']) await linkDirectory(outside, path.join(project, name));
+	await writeFile(path.join(project, 'local.env'), 'local');
+	const ui: WorkflowUi = new FakeUi();
+	ui.reviewSync = async plan => {
+		expect(plan.create).toEqual(['local.env']);
+		return true;
+	};
+	const result = await discoverWorkflow(ui, box.options(project));
+	expect(result).toMatchObject({copied: ['local.env'], skipped: ['link (link)'], removed: []});
+	expect(await readFile(path.join(library, 'local.env'), 'utf8')).toBe('local');
+	await expect(readFile(path.join(library, 'link', 'outside.env'))).rejects.toMatchObject({code: 'ENOENT'});
+	expect(await readFile(path.join(outside, 'outside.env'), 'utf8')).toBe('external');
+});
 
 it('stops at a missing local folder and checks it again before the next refresh', async () => {
 	await using box = await createSandbox();
@@ -334,11 +358,23 @@ it('protects staged paths and their descendants on a case-insensitive checkout e
 	await writeFile(path.join(library, 'secret.env'), 'saved');
 	const checked = await inspectProjectWorkflow(new FakeUi(), options);
 	expect(checked.rows).toEqual([{file: 'secret.env', condition: 'tracked'}]);
-	const ui = new FakeUi({confirm: [true, true]});
-	expect((await pushWorkflow(ui, false, options)).copied).toEqual([]);
-	await writeFile(path.join(library, 'secret.env'), 'saved');
-	expect((await pullWorkflow(ui, options)).copied).toEqual([]);
-	expect(await readFile(path.join(project, 'secret.env'), 'utf8')).toBe('staged');
+	// Only a library that aliases the indexed spelling can offer this copy for cleanup.
+	const aliases = existsSync(path.join(library, 'Secret.env'));
+	for (const direction of ['push', 'pull']) {
+		if (direction === 'pull') await writeFile(path.join(library, 'secret.env'), 'saved');
+		const ui = new FakeUi({confirm: [true, true]});
+		const result = direction === 'push' ? await pushWorkflow(ui, false, options) : await pullWorkflow(ui, options);
+		expect(result.copied).toEqual([]);
+		expect(result.removed).toEqual(aliases ? ['Secret.env'] : []);
+		const prompts = ui.messagesOf('prompt:confirm');
+		// Local-only push asks before proceeding. Both directions review each cleanup separately.
+		expect(prompts).toHaveLength(Number(direction === 'push') + Number(aliases));
+		if (aliases) {
+			expect(prompts.at(-1)).toContain('Permanently remove 1 library copy');
+			await expect(readFile(path.join(library, 'secret.env'))).rejects.toMatchObject({code: 'ENOENT'});
+		} else expect(await readFile(path.join(library, 'secret.env'), 'utf8')).toBe('saved');
+		expect(await readFile(path.join(project, 'secret.env'), 'utf8')).toBe('staged');
+	}
 	const head = await git(project, 'rev-parse', 'HEAD');
 	await git(project, 'update-index', '--add', '--cacheinfo', '160000,' + head + ',Vendor');
 	await mkdir(path.join(project, 'vendor'));

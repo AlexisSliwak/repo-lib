@@ -231,6 +231,9 @@ describe('repository inspection', () => {
 		await mkdir(path.join(root, 'nested'));
 		await writeFile(path.join(root, 'nested', 'a space.txt'), 'new');
 		await writeFile(path.join(root, 'é.txt'), 'unicode');
+		const outside = await tempDirectory('external');
+		await writeFile(path.join(outside, 'outside.txt'), 'external data');
+		await linkDirectory(outside, path.join(root, 'nested', 'link'));
 		expect(await getUntrackedNonIgnoredFiles(root)).toEqual(['nested/a space.txt', 'é.txt']);
 	});
 

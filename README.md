@@ -761,8 +761,12 @@ tracked copies or copying any payload.
 Retry to preview the current additions. Use `repo-lib add` to select an ignored
 file explicitly.
 Bulk discovery checks directory boundaries in both trees, skips Git-ignored
-directories, and asks Git about the remaining candidate filenames. When a
-directory belongs to a child project, its name can appear as a skipped directory.
+directories, and asks Git about the remaining candidate filenames. **Discover
+new** can offer files beside a link or junction without listing its contents.
+On Windows, if a link or junction has replaced a saved file, `push --all` stops
+before copying or pruning, even if Git ignores that file. Check the original
+path before retrying.
+When a directory belongs to a child project, its name can appear as a skipped directory.
 Identical library files are left untouched and are not counted as copied.
 On Windows, bulk discovery recognizes existing payload regardless of filename
 casing, so case variants do not appear as new additions or duplicate copies.

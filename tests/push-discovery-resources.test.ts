@@ -51,7 +51,7 @@ it('bulk push does not rescan known payload as prospective additions', async () 
 	}
 });
 
-it.each(['changed file', 'empty directory', 'junction', 'nested project'])(
+it.each(['changed file', 'empty directory', 'junction', 'ignored junction', 'nested project'])(
 	'bulk discovery still validates known payload with a worktree %s alongside new files',
 	async kind => {
 		await using sandbox = await createSandbox();
@@ -60,6 +60,12 @@ it.each(['changed file', 'empty directory', 'junction', 'nested project'])(
 		await writeFile(path.join(sandbox.library, 'known'), 'library original');
 		await writeFile(path.join(sandbox.worktree, 'new'), 'new payload');
 		const source = path.join(sandbox.worktree, 'known');
+		const junction = kind === 'junction' || kind === 'ignored junction';
+		if (kind === 'ignored junction') {
+			const info = path.join(sandbox.worktree, '.git', 'info');
+			await mkdir(info, {recursive: true});
+			await writeFile(path.join(info, 'exclude'), 'known\n');
+		}
 		if (kind === 'changed file') await writeFile(source, 'worktree update');
 		else if (kind === 'empty directory') await mkdir(source);
 		else if (kind === 'nested project') await initRepository(source);
@@ -72,9 +78,8 @@ it.each(['changed file', 'empty directory', 'junction', 'nested project'])(
 		await registerProjects(sandbox, ['.']);
 		const ui = new FakeUi({confirm: [true, true, true]});
 		const operation = pushWorkflow(ui, true, sandbox.options(sandbox.worktree));
-		if (kind === 'junction' && process.platform === 'win32') {
-			// Git lists children of Windows junctions as prospective additions.
-			// Their linked ancestor must still reject the whole copy plan.
+		if (junction && process.platform === 'win32') {
+			// Stop before Git can expand the junction or a partial refresh can copy new files.
 			await expect(operation).rejects.toThrow(/junctions are not followed/u);
 			expect(await readText(sandbox.library, 'known')).toBe('library original');
 			expect(await readText(sandbox.root, 'external', 'sentinel')).toBe('external data');
@@ -91,6 +96,6 @@ it.each(['changed file', 'empty directory', 'junction', 'nested project'])(
 		expect(ui.messages.some(message => message.message === 'New untracked files to add:\nnew')).toBe(true);
 		expect(ui.messagesOf('prompt:confirm')).toHaveLength(kind === 'changed file' ? 3 : 2);
 		if (kind !== 'changed file') expect(result.skipped.some(value => value.startsWith('known'))).toBe(true);
-		if (kind === 'junction') expect(await readText(sandbox.root, 'external', 'sentinel')).toBe('external data');
+		if (junction) expect(await readText(sandbox.root, 'external', 'sentinel')).toBe('external data');
 	},
 );

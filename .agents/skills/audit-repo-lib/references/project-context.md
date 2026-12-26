@@ -236,6 +236,11 @@ Bulk push recognizes known library candidates before running new-addition checks
 known candidates still receive the shared refresh eligibility and copy-plan checks. Recheck the approved source file states and current Git ignore rules before any tracked cleanup or copying. Verify changes during the new-file and overwrite prompts, an eligible retry, explicit add and refresh of known ignored files in `tests/push-ignore-changes.test.ts`.
 `tests/push-discovery-resources.test.ts` measures the redundant inspections and
 checks mixed new/known files, type changes, nested projects and junctions.
+Keep links out of Git file listings. Git for Windows can expand a junction
+into its children. Check that discovery still offers real siblings, hides
+ignored links and never presents files beyond a link. A Windows bulk push
+must stop if a junction has replaced a known file, even when ignored. Exercise both directions
+of tracked cleanup on volumes with different case rules in `tests/payload-planning.test.ts`.
 Check changed and identical existing payload, overlapping explicit selections,
 and preservation of distinct case-sensitive POSIX files.
 `collectSelectedFiles` processes ancestor directories first and reuses completed

@@ -1920,6 +1920,13 @@ async function storeWorkflow(ui: WorkflowUi, options: WorkflowOptions, mode: 'al
 			libraryRoot: libraryPath,
 			isChild,
 			skipped,
+			onLink(file, ignored) {
+				// Ignore rules apply to additions. A known file still needs the bulk refresh guard.
+				if (candidates.has(payloadPathIdentity(file))) {
+					if (process.platform === 'win32')
+						throw new RepoLibError(`Symbolic links and junctions are not followed: "${file}".`);
+				} else if (!ignored) skipped.push(`${file} (link)`);
+			},
 		});
 		const additions: string[] = [];
 		for (const file of discovered) {
