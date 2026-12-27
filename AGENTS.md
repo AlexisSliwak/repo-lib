@@ -105,15 +105,19 @@ publish real library payload. See [README.md](README.md) for command semantics.
   with a registered checkout. Never fetch, register, discover additions or
   modify payload during a check. Keep `status --json` machine-readable on
   stdout, with errors on stderr. Never include contents in the status report.
-  Select linked files before spending the comparison budget. JSON counts
-  must match the emitted rows. Only `status --check` returns 3 for differences
-  or incomplete comparisons. Keep private paths out of linked-only errors.
+  Apply `--path` to the validated inventory, never to filesystem traversal.
+  Select paths and linked files before spending the comparison budget.
+  JSON counts must match the emitted rows. Only `status --check` returns 3
+  for differences or incomplete comparisons in the selection. Keep filenames
+  out of `--summary` and private paths out of filtered report errors.
   Preserve operational errors and cancellation. Refuse incomplete sparse
   indexes without fetching. Never fetch just to check a local commit.
   Keep search results in memory. Revalidate both copies, scope and Git index
   before showing private contents. A comparison never grants approval. A new
   review may preselect only the same file, scope and action when launched from
-  a comparison. Count selections hidden by filters and pagination.
+  a comparison. **Limit to matches** may only uncheck changes. Keep only
+  matching copies with the same action, scope and link status. Count
+  selections hidden by filters and pagination.
   Keep range selection within a group and page. Never bulk-select a linked
   overwrite that requires individual approval. Gate terminal answers on the
   visible review and require a fresh gesture for consecutive approvals.
@@ -130,6 +134,8 @@ publish real library payload. See [README.md](README.md) for command semantics.
   unfinished form text only with secure OS encryption and in the matching
   workspace, project and applicable profile IDs. Keep invalid repository
   addresses in memory only.
+  Clear private searches in both navigation directions on profile changes.
+  Offer inline form edits only before the first approval or secret prompt.
   Shortcuts, retries and crash recovery must never replay approvals, resume a
   mutation or bypass a fresh review. Keep desktop data on uninstall by default.
   Confirm deletion separately and remove only the verified desktop state file.

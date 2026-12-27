@@ -4,6 +4,7 @@ import {
 	icon,
 	node,
 	iconButton,
+	paginate,
 	syncButton,
 	errorText,
 	searchInput,
@@ -11,12 +12,13 @@ import {
 	visiblePath,
 	type Icon,
 } from './elements.js';
-import {activityPanel, counts, messageLine, type Receipt} from './activity.js';
+import {activityPanel, counts, initialActivity, messageLine, type ActivityState, type Receipt} from './activity.js';
 import {profileBar} from './profile-controls.js';
 import {transferReview} from './transfer-review.js';
 import {choiceField, passphraseFeedback} from './prompt-inputs.js';
 import {reviewPanel, openComparison, type ReviewTarget} from './review.js';
 import {
+	compareProjects,
 	fileBrowser,
 	hasListFilters,
 	searchKey,
@@ -101,7 +103,7 @@ type Message = Extract<Progress, {kind: 'message'}>;
 let workspace: Workspace | null = null;
 let view: View = 'library';
 let project = '';
-let inspection: Outcome['inspection'];
+let inspection: (NonNullable<Outcome['inspection']> & {filtered?: readonly string[] | undefined}) | undefined;
 // Only the current window keeps file names and point-in-time comparisons.
 const checks = new Map<string, ReturnType<typeof indexCheck>>();
 let lastScan = '';
@@ -111,11 +113,11 @@ let feedback: {project: string; title: string; detail: string} | undefined;
 let repository: Outcome['repository'];
 const settings = new Settings(
 	version,
-	command => {
+	(command, request) => {
 		if (command === 'workspace') openWorkspaces();
 		else if (workspace?.vault && (command === 'exportWorkspace' || command === 'importWorkspace'))
 			launch('vault', {action: command === 'exportWorkspace' ? 'backup' : 'recover'});
-		else launch(command);
+		else launch(command, request);
 	},
 	() => route('settings'),
 	preferencesChanged,
@@ -167,6 +169,7 @@ let active: {command: Command; project: string; messages: Message[]; focus?: Rev
 let question: Prompt | undefined;
 let receipt: Receipt | undefined;
 const history: Receipt[] = [];
+let activityState = initialActivity();
 const names: Record<View, string> = {
 	library: 'Project library',
 	activity: 'Session activity',
@@ -193,17 +196,38 @@ function headerBar(title: string, total?: number) {
 	if (total !== undefined) label.append(node('span', 'count', String(total)));
 	return group('section-head', label);
 }
-// Keep navigation in this window only. A return always reads the project again.
-interface Position {
-	view: 'library' | 'project';
-	id: string;
-	page: ReturnType<typeof initialPage>;
-	scroll: number;
-	profileKey?: string;
-}
+// Remember where to look, never a snapshot, preview or approval.
+type Position = {scroll: number} & (
+	| {view: 'library'; page: ReturnType<typeof initialPage>}
+	| {view: 'project' | 'remotes'; id: string; page: ReturnType<typeof initialPage>; profileKey: string}
+	| {view: 'settings'; settings: Settings['position']}
+	| {view: 'activity'; activity: ActivityState}
+);
+type ProjectPosition = Extract<Position, {id: string}>;
 const positions: Position[] = [];
+const forward: Position[] = [];
+function forgetPositions(matches: (entry: Position) => boolean) {
+	for (const stack of [positions, forward]) {
+		for (let i = stack.length - 1; i >= 0; i--) {
+			if (matches(stack[i]!)) stack.splice(i, 1);
+		}
+	}
+}
+function resetProfileSearches(current: (id: string) => string | undefined) {
+	for (const entry of [...positions, ...forward]) {
+		if (!('id' in entry)) continue;
+		const key = current(entry.id);
+		if (key !== undefined && entry.profileKey !== key) {
+			entry.profileKey = key;
+			entry.page = initialPage();
+			entry.scroll = 0;
+		}
+	}
+}
 function clearPrivateViews(clearHistory: boolean) {
 	positions.length = 0;
+	forward.length = 0;
+	activityState = initialActivity();
 	browserPage = initialPage();
 	checks.clear();
 	lastScan = '';
@@ -221,30 +245,47 @@ function clearPrivateViews(clearHistory: boolean) {
 		if (!settings.backupsOpen) settings.go('general');
 	}
 }
-function rememberPosition() {
-	if (!workspace || workspaceError || loadError || (view !== 'library' && view !== 'project')) return;
-	positions.push({
-		view,
-		id: view === 'project' ? project : '',
-		page: {...browserPage},
-		scroll: content.scrollTop,
-		...(inspection && {profileKey: inspection.profileKey}),
-	});
-	if (positions.length > 20) positions.shift();
+function savePosition(stack: Position[]) {
+	if (!workspace || workspace.locked || workspaceError || loadError) return;
+	const scroll = content.scrollTop;
+	if (view === 'settings') stack.push({view, scroll, settings: settings.position});
+	else if (view === 'activity') stack.push({view, scroll, activity: {...activityState}});
+	else if (view === 'library') stack.push({view, scroll, page: {...browserPage}});
+	else
+		stack.push({
+			view,
+			scroll,
+			id: project,
+			page: {...browserPage},
+			profileKey: inspection?.profileKey ?? repository?.profileKey ?? '',
+		});
+	if (stack.length > 20) stack.shift();
 }
-function goBack(index = positions.length - 1) {
-	const position = positions[index];
-	if (!position || listing || syncing || document.querySelector('dialog[open]')) return;
-	positions.length = index;
-	if (position.view === 'library') route('library', position);
-	else void openProject(position.id, 'project', {position});
+function rememberPosition() {
+	forward.length = 0;
+	savePosition(positions);
+}
+function navigateHistory(stack: Position[], index = stack.length - 1) {
+	const position = stack[index];
+	if (!position || listing || syncing || active || document.querySelector('dialog[open]')) return;
+	const destination = stack === positions ? forward : positions;
+	savePosition(destination);
+	// The library breadcrumb can jump over several previous visits.
+	destination.push(...stack.splice(index + 1).reverse());
+	stack.pop();
+	if ('id' in position) void openProject(position.id, position.view, {position});
+	else {
+		if (position.view === 'settings') settings.go(position.settings.section, position.settings.project);
+		route(position.view, position);
+	}
 }
 function route(next: View, position?: Position) {
 	// A completed dialog refreshes its workspace before closing. It can
 	// discover that another process removed or replaced the open project.
 	if (listing || syncing || active) return;
 	if (view !== next && !position) rememberPosition();
-	browserPage = position?.page ?? initialPage();
+	browserPage = position?.view === 'library' ? position.page : initialPage();
+	activityState = position?.view === 'activity' ? position.activity : initialActivity();
 	if (inspection) {
 		inspection = undefined;
 		void api.forgetComparison();
@@ -256,9 +297,9 @@ function route(next: View, position?: Position) {
 	render();
 	if (position) {
 		content.scrollTop = position.scroll;
-		const row = Array.from(content.querySelectorAll<HTMLElement>('.project')).find(
-			item => item.dataset.project === project,
-		);
+		const row =
+			position.view === 'library' &&
+			Array.from(content.querySelectorAll<HTMLElement>('.project')).find(item => item.dataset.project === project);
 		if (row) {
 			row.focus({preventScroll: true});
 			row.scrollIntoView({block: 'nearest'});
@@ -275,7 +316,7 @@ async function reload(resume = false) {
 		// Revoke the visible list at the same time as the main process
 		// revokes its comparison snapshot. An old row must not start a new request.
 		listing = true;
-		$<HTMLButtonElement>('refresh').disabled = true;
+		updateNavigationState();
 		content.inert = true;
 		content.setAttribute('aria-busy', 'true');
 		const next = await api
@@ -295,11 +336,13 @@ async function reload(resume = false) {
 		const switched = workspace !== null && (workspace.key !== next?.key || workspace.locked !== next?.locked);
 		if (switched || workspace?.key !== next?.key || next?.locked) clearPrivateViews(switched || !!next?.locked);
 		if (next) {
-			const ids = new Set(next.projects);
-			for (let i = positions.length - 1; i >= 0; i--) {
-				const entry = positions[i]!;
-				if (entry.view === 'project' && !ids.has(entry.id)) positions.splice(i, 1);
-			}
+			const ids = new Map(next.projects.map((id, i) => [id, next.activeProfileKeys[i]]));
+			forgetPositions(
+				entry =>
+					('id' in entry && !ids.has(entry.id)) ||
+					(entry.view === 'settings' && !!entry.settings.project && !ids.has(entry.settings.project)),
+			);
+			resetProfileSearches(id => ids.get(id));
 			for (const id of checks.keys()) if (!ids.has(id)) checks.delete(id);
 			for (const [index, id] of next.projects.entries()) {
 				const cached = checks.get(id);
@@ -325,7 +368,7 @@ async function reload(resume = false) {
 		}
 		if (view === 'project' || view === 'remotes') {
 			if ((switched && !saved) || !next?.projects.includes(project))
-				route('library', {view: 'library', id: '', page: initialPage(), scroll: 0});
+				route('library', {view: 'library', page: initialPage(), scroll: 0});
 			else await openProject(project, view);
 		} else render();
 	} catch (error) {
@@ -342,7 +385,12 @@ async function reload(resume = false) {
 async function openProject(
 	id: string,
 	page: 'project' | 'remotes' = 'project',
-	{query, full, attention, position}: {query?: string; full?: boolean; attention?: boolean; position?: Position} = {},
+	{
+		query,
+		full,
+		attention,
+		position,
+	}: {query?: string; full?: boolean; attention?: boolean; position?: ProjectPosition} = {},
 ) {
 	if (listing || syncing || workspace?.locked) return;
 	if (project !== id || page !== 'project') feedback = undefined;
@@ -350,7 +398,7 @@ async function openProject(
 	const navigating = project !== id || view !== page || query !== undefined || attention;
 	const previousProfile =
 		position?.profileKey ??
-		(!navigating ? inspection?.profileKey : undefined) ??
+		(!navigating ? (inspection?.profileKey ?? repository?.profileKey) : undefined) ??
 		checks.get(id)?.profileKey ??
 		workspace?.activeProfileKeys[workspace.projects.indexOf(id)];
 	let scroll = position?.scroll ?? (navigating ? 0 : content.scrollTop);
@@ -376,13 +424,15 @@ async function openProject(
 		if (ticket === listVersion && view === page && project === id) {
 			if (result.status !== 'completed') throw new Error(result.message ?? 'Listing failed.');
 			inspection = result.inspection;
+			const current = inspection?.profileKey ?? result.repository?.profileKey;
+			// Names can be reused. Never restore a search into a different profile.
+			resetProfileSearches(name => (name === id ? current : undefined));
+			if (previousProfile !== undefined && previousProfile !== current) {
+				browserPage = initialPage();
+				scroll = 0;
+				feedback = undefined;
+			}
 			if (inspection && result.profile) {
-				// Names can be reused. Never restore a search into a different profile.
-				if (previousProfile !== undefined && previousProfile !== inspection.profileKey) {
-					browserPage = initialPage();
-					scroll = 0;
-					feedback = undefined;
-				}
 				checks.set(id, indexCheck(projectCheck(inspection.rows, result.profile.current, inspection.profileKey)));
 			}
 			profile = result.profile;
@@ -391,12 +441,10 @@ async function openProject(
 	} catch (error) {
 		if (ticket === listVersion && view === page && project === id) {
 			loadError = errorText(error);
-			if (page === 'project') {
-				// The next listing cannot establish continuity with a failed inspection.
-				checks.set(id, null);
-				browserPage = initialPage();
-				feedback = undefined;
-			}
+			// The next listing cannot establish continuity with a failed inspection.
+			if (page === 'project') checks.set(id, null);
+			browserPage = initialPage();
+			feedback = undefined;
 		}
 	} finally {
 		listing = false;
@@ -624,11 +672,13 @@ function libraryView() {
 	const pinned = pinnedProjects();
 	const attention = new Set<string>();
 	const inSync = new Set<string>();
+	const empty = new Set<string>();
 	let unavailable = 0;
 	for (const [id, check] of checks) {
 		if (check === null) unavailable++;
 		if (check === null || check.attention) attention.add(id);
 		else if (check.files.length) inSync.add(id);
+		else empty.add(id);
 	}
 	const scanned = checks.size - unavailable;
 	const unchecked = projects.length - checks.size;
@@ -654,6 +704,8 @@ function libraryView() {
 	const filters: FilterOption[] = [['all', 'All projects', projects.length]];
 	if (checks.size) {
 		filters.push(['attention', 'Needs review', attention.size], ['same', 'In sync', inSync.size]);
+		if (unavailable) filters.push(['blocked', 'Unavailable', unavailable]);
+		if (empty.size) filters.push(['empty-result', 'No stored files', empty.size]);
 		if (unchecked) filters.push(['unchecked', 'Not checked', unchecked]);
 	}
 	filters.push(['pinned', 'Pinned', pinned.size]);
@@ -681,6 +733,7 @@ function libraryView() {
 			: {}),
 		projectLabel: id => (id === '.' ? projectName(id) : id),
 		sortPinned: id => pinned.has(id),
+		sortItems: (a, b) => compareProjects(a, b, checks, browserPage.sort),
 		filter: id => {
 			switch (browserPage.filter) {
 				case 'pinned':
@@ -689,6 +742,10 @@ function libraryView() {
 					return attention.has(id);
 				case 'same':
 					return inSync.has(id);
+				case 'blocked':
+					return checks.get(id) === null;
+				case 'empty-result':
+					return empty.has(id);
 				case 'unchecked':
 					return !checks.has(id);
 				default:
@@ -704,6 +761,7 @@ function libraryView() {
 			item.onclick = () => void openProject(id, 'project', match ? {query: fileQuery} : {});
 			const summary = checks.get(id);
 			const name = group('project-copy', node('h3', '', visiblePath(projectName(id))));
+			name.title = visiblePath(id === '.' ? projectName(id) : id);
 			if (id.includes('/')) name.append(node('span', 'path', visiblePath(id)));
 			const active = summary?.profile ?? profiles.get(id)!;
 			const profileName = node('span', 'library-profile', active);
@@ -738,7 +796,12 @@ function libraryView() {
 					if (file === match) return;
 					match = file;
 					item.querySelector('.file-match')?.remove();
-					if (file) meta.after(group('file-match', icon('file'), node('span', 'path', visiblePath(file))));
+					if (file) {
+						const label = visiblePath(file);
+						const path = node('span', 'path', label);
+						path.title = label;
+						meta.after(group('file-match', icon('file'), path));
+					}
 				},
 			};
 		},
@@ -967,6 +1030,9 @@ function projectView() {
 	const prefs = reviewFor(settings.preferences, projectKey(workspace, project));
 	files.append(
 		...fileBrowser(snapshot.rows, localProfile, browserPage, searchHint(), saveSession, {
+			onFilter: files => {
+				snapshot.filtered = files;
+			},
 			change: (action, target) => launch('profile', {action, target}),
 			...(workspace?.vault && {
 				link: (action: 'share' | 'detach' | 'sync', file: string) => launch('vault', {action, file}),
@@ -1015,18 +1081,29 @@ function projectView() {
 		group('comparison-note', node('span', '', at ? 'Checked locally at ' + localTime(at) : 'Local comparison'), guide),
 	);
 }
+async function restoreFromRepository() {
+	const key = workspace?.key;
+	const id = project;
+	if (!key || !repository?.ready || view !== 'remotes') return;
+	// Return to the project for the ordinary live Git check and file review.
+	// Local repository settings can be stale even when they look ready.
+	await openProject(id);
+	if (workspace?.key === key && project === id && inspection && !workspaceError && !loadError) launch('pull');
+}
+
+function returnToFiles() {
+	const previous = positions.at(-1);
+	if (previous?.view === 'project' && previous.id === project) navigateHistory(positions);
+	else void openProject(project);
+}
+
 function repositoryView() {
 	const refresh = button('Check again', () => void openProject(project, 'remotes'), '', 'refresh');
 	refresh.disabled = listing || !!workspaceError;
 	refresh.title = 'Read the local branch and Git remotes again without fetching';
 	content.append(
-		button(
-			'Project files',
-			() => (positions.at(-1)?.id === project ? goBack() : void openProject(project)),
-			'link back',
-			'back',
-		),
-		heading('Repository settings', project, refresh),
+		button('Project files', returnToFiles, 'link back', 'back'),
+		heading('Repository settings', visiblePath(project), refresh),
 	);
 	if (listing) {
 		content.append(node('p', 'muted', 'Reading local Git configuration…'));
@@ -1042,6 +1119,12 @@ function repositoryView() {
 	if (info.upstreamHint) upstream.title = info.upstreamHint;
 	const source = button('Choose restore source', () => launch('chooseRemote'));
 	source.disabled = !info.remotes.some(remote => remote.selectable && !remote.selected);
+	const actions = group('tool-actions', source, upstream);
+	if (info.ready) {
+		const restore = button('Check and restore…', () => void restoreFromRepository(), '', 'restore');
+		restore.title = 'Check the remote for updates and start a fresh Restore review in Project files';
+		actions.append(restore);
+	}
 	const tracking = node('p', 'message muted branch-distance');
 	if (info.upstream) {
 		const counts = info.distance;
@@ -1058,7 +1141,8 @@ function repositoryView() {
 		}
 	}
 	const row = (label: string, value: string) =>
-		group('detail-line', node('strong', '', label), node('span', 'path', value));
+		group('detail-line', node('strong', '', label), node('span', 'path', visiblePath(value)));
+	const branch = info.remotes.find(remote => remote.branchRemote && remote.primary);
 	content.append(
 		headerBar('Tracked source'),
 		group(
@@ -1067,60 +1151,140 @@ function repositoryView() {
 			row('Upstream branch', info.upstream ?? 'No resolved upstream'),
 			...(info.upstream ? [tracking] : []),
 			row('Restore source', info.source ?? 'None selected'),
+			...(info.source && branch && !branch.selected ? [row('Branch fetch URL', branch.address)] : []),
 			node('p', 'message ' + (info.ready ? 'success' : 'info'), info.status),
-			group('tool-actions', source, upstream),
+			actions,
 			...(info.upstreamHint ? [node('p', 'muted help-copy upstream-hint', info.upstreamHint)] : []),
 		),
 	);
-	const remoteList = group('panel');
-	for (const remote of info.remotes) {
-		const line = row(remote.name, remote.address);
-		line.classList.add('fetch-url');
-		if (!remote.selectable)
-			line.lastElementChild?.append(node('span', 'remote-source', 'Update this URL in Git before using it.'));
-		else if (remote.selected) line.lastElementChild?.append(node('span', 'remote-source', 'Restore source'));
+	remoteUrls(info.remotes);
+}
+
+function remoteUrls(remotes: NonNullable<Outcome['repository']>['remotes']) {
+	const heading = headerBar('Fetch URLs', remotes.length);
+	heading.append(button('Add remote', () => launch('addRemote'), '', 'plus'));
+	content.append(heading);
+	if (!remotes.length) {
+		content.append(node('p', 'muted', 'No Git remotes configured.'));
+		return;
+	}
+	const list = group('panel');
+	const pager = group('pager');
+	const row = (remote: (typeof remotes)[number]) => {
+		const name = visiblePath(remote.name);
+		const url = visiblePath(remote.address);
+		const address = node('span', 'path', url);
+		const line = group('detail-line fetch-url', node('strong', '', name), address);
+		line.tabIndex = -1;
+		if (remote.branchRemote && remote.primary)
+			address.append(node('span', 'remote-source branch-remote', 'Branch remote'));
+		if (!remote.primary) address.append(node('span', 'remote-source secondary-url', 'Additional URL'));
+		if (!remote.selectable) address.append(node('span', 'remote-source', 'Update this URL in Git before using it.'));
+		else if (remote.selected) address.append(node('span', 'remote-source', 'Restore source'));
 		else {
 			const use = button(
 				'Use as source',
 				() => launch('chooseRemote', {remote: remote.name, address: remote.address}),
 				'link',
 			);
-			use.setAttribute('aria-label', 'Use as source for Restore — ' + remote.name + ' — ' + remote.address);
+			use.setAttribute('aria-label', 'Use as source for Restore — ' + name + ' — ' + url);
 			line.append(use);
 		}
-		remoteList.append(line);
+		return line;
+	};
+	const state = browserPage;
+	if (remotes.length < 5 && !state.query && state.filter === 'all') {
+		list.append(...remotes.map(row));
+		content.append(list);
+		return;
 	}
-	if (!info.remotes.length) remoteList.append(node('p', 'muted', 'No Git remotes configured.'));
-	const remoteHeading = headerBar('Fetch URLs', info.remotes.length);
-	remoteHeading.append(button('Add remote', () => launch('addRemote'), '', 'plus'));
-	content.append(remoteHeading);
-	if (info.remotes.length >= 5) {
-		const search = searchInput('Filter remote names and URLs', 'Filter remote names and URLs', 'text-input');
-		const count = node('span', 'muted');
-		count.setAttribute('role', 'status');
-		const rows = Array.from(remoteList.querySelectorAll<HTMLElement>('.fetch-url'));
-		const keys = info.remotes.map(remote => searchKey(remote.name + ' ' + remote.address));
-		const update = () => {
-			const terms = searchTerms(search.value);
-			let matches = 0;
-			rows.forEach((item, index) => {
-				item.hidden = !terms.every(term => keys[index]!.includes(term));
-				if (!item.hidden) matches++;
-			});
-			count.textContent = matches ? matches + ' of ' + rows.length : 'No matching remotes.';
-			remoteList.hidden = !matches;
-		};
-		search.oninput = update;
-		search.onkeydown = event => {
-			if (event.key !== 'Escape' || event.isComposing || !search.value) return;
+	const search = searchInput('Filter remote names and URLs', 'Filter remote names and URLs', 'text-input');
+	search.value = state.query;
+	const filter = node('select');
+	filter.setAttribute('aria-label', 'Show fetch URLs');
+	filter.add(new Option('All URLs', 'all'));
+	filter.add(new Option('Branch remote', 'branch'));
+	filter.add(new Option('Restore source', 'source'));
+	if (state.filter === 'additional' || remotes.some(remote => !remote.primary))
+		filter.add(new Option('Additional URLs', 'additional'));
+	if (state.filter === 'unusable' || remotes.some(remote => !remote.selectable))
+		filter.add(new Option('Needs repair', 'unusable'));
+	filter.value = state.filter;
+	const count = node('span', 'muted');
+	count.setAttribute('role', 'status');
+	const clear = button(
+		'Clear filters',
+		() => {
+			search.value = '';
+			filter.value = 'all';
+			update();
+			search.focus();
+		},
+		'small link',
+	);
+	const keys = remotes.map(remote => searchKey(remote.name + ' ' + remote.address));
+	const pageSize = 20;
+	let matches = remotes;
+	function draw() {
+		const pages = Math.ceil(matches.length / pageSize);
+		state.page = Math.max(0, Math.min(state.page, pages - 1));
+		const first = state.page * pageSize;
+		list.replaceChildren(...matches.slice(first, first + pageSize).map(row));
+		list.hidden = !matches.length;
+		paginate(pager, state.page, pages, step => {
+			state.page += step;
+			draw();
+			list.querySelector<HTMLElement>('.fetch-url')?.focus();
+		});
+	}
+	function update(reset = true) {
+		if (reset) state.page = 0;
+		state.query = search.value;
+		state.filter = filter.value;
+		const terms = searchTerms(state.query);
+		matches = remotes.filter((remote, index) => {
+			if (state.filter === 'source' && !remote.selected) return false;
+			if (state.filter === 'branch' && !remote.branchRemote) return false;
+			if (state.filter === 'additional' && remote.primary) return false;
+			if (state.filter === 'unusable' && remote.selectable) return false;
+			return terms.every(term => keys[index]!.includes(term));
+		});
+		clear.hidden = !state.query && state.filter === 'all';
+		count.textContent = matches.length ? matches.length + ' of ' + remotes.length : 'No matching remotes.';
+		draw();
+	}
+	search.oninput = filter.onchange = () => update();
+	search.onkeydown = event => {
+		if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+		if (event.key === 'Escape' && !clear.hidden) {
 			event.preventDefault();
+			if (!search.value) filter.value = 'all';
 			search.value = '';
 			update();
-		};
-		update();
-		content.append(group('remote-filter', search, count));
-	}
-	content.append(remoteList);
+		} else if (event.key === 'ArrowDown' && matches.length) {
+			event.preventDefault();
+			list.querySelector<HTMLElement>('.fetch-url')?.focus();
+		}
+	};
+	list.onkeydown = event => {
+		if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+		const line = document.activeElement?.closest('.fetch-url');
+		if (!line || !['ArrowDown', 'ArrowUp', 'Home', 'End', 'Escape'].includes(event.key)) return;
+		event.preventDefault();
+		const target =
+			event.key === 'Escape'
+				? search
+				: event.key === 'Home'
+					? list.firstElementChild
+					: event.key === 'End'
+						? list.lastElementChild
+						: event.key === 'ArrowUp'
+							? (line.previousElementSibling ?? search)
+							: line.nextElementSibling;
+		if (target instanceof HTMLElement) target.focus();
+	};
+	update(false);
+	content.append(group('remote-filter', search, filter, count, clear), list, pager);
 }
 
 function settingsView() {
@@ -1150,9 +1314,12 @@ function activityView() {
 			id => void openProject(id),
 			() => {
 				history.length = 0;
+				activityState = initialActivity();
+				forgetPositions(entry => entry.view === 'activity');
 				render();
 				content.focus({preventScroll: true});
 			},
+			activityState,
 		),
 	);
 }
@@ -1173,6 +1340,14 @@ function preferencesChanged() {
 	$('quick').title = 'Quick switcher · ' + settings.keyLabel('quick');
 	$('refresh').title = 'Reload workspace · ' + settings.keyLabel('reload');
 	renderProjectNav();
+}
+// Reload keeps the old view mounted until the workspace is known. Disable
+// its navigation immediately so a click cannot silently disappear.
+function updateNavigationState() {
+	for (const action of document.querySelectorAll<HTMLButtonElement>(
+		'#sidebar button, .topbar button, .app-prompt button',
+	))
+		action.disabled = listing || syncing || (action.id === 'vault-lock' && !!action.hidden);
 }
 function renderProjectNav() {
 	const nav = $('project-nav');
@@ -1199,13 +1374,11 @@ function renderProjectNav() {
 				item.title += ' · ' + status.label;
 				item.setAttribute('aria-label', item.title);
 			}
-			item.disabled = syncing || listing;
 			if (selected && project === id) item.setAttribute('aria-current', 'page');
 			nav.append(item);
 		}
 		if (ids.length > visible.length) {
 			const all = button('View all projects', () => route('library'), 'project-shortcut');
-			all.disabled = syncing || listing;
 			nav.append(all);
 		}
 	};
@@ -1226,11 +1399,11 @@ function renderProjectNav() {
 	}
 	const switcher = $<HTMLButtonElement>('workspaces');
 	switcher.hidden = !workspace;
-	switcher.disabled = syncing || listing;
 	$('workspace-name').textContent = workspace?.name ?? '';
 	switcher.title = workspace
 		? `Worktree: ${visiblePath(workspace.worktreeRoot)}\nLibrary: ${visiblePath(workspace.libraryRoot)}`
 		: '';
+	updateNavigationState();
 }
 function openWorkspaces() {
 	if (!workspace || listing || syncing || document.querySelector('dialog[open]')) return;
@@ -1266,8 +1439,23 @@ function openQuick() {
 				action('Sync linked files', 'sync', () => launch('vault', {action: 'sync', file: ''}), 'Worktree ↔ Library');
 		}
 	}
+	if (view === 'remotes' && !loadError && repository) {
+		action('Project files', 'folder', returnToFiles);
+		action('Add remote', 'plus', () => launch('addRemote'));
+		if (repository.remotes.some(remote => remote.selectable && !remote.selected))
+			action('Choose restore source', 'git', () => launch('chooseRemote'));
+		if (!repository.upstreamHint) action('Set upstream', 'git', () => launch('setUpstream'));
+		if (repository.ready)
+			action('Check and restore…', 'restore', () => void restoreFromRepository(), 'Check the remote for updates');
+	}
 	action('Project library', 'library', () => route('library'), settings.keyLabel('library'));
 	action('Library encryption', 'hide', openEncryption, 'Create, link or recover an encrypted library');
+	action(
+		'Recover encrypted backup…',
+		'restore',
+		() => launch('vault', {action: 'recover'}),
+		'Create a new encrypted library',
+	);
 	if (workspace) {
 		action('Switch workspace', 'drive', openWorkspaces, 'Manage worktrees and libraries');
 		action('Add workspace', 'plus', () => launch('workspace', {workspace: 'add'}));
@@ -1276,12 +1464,29 @@ function openQuick() {
 			if (workspace.vault) {
 				action('Lock library', 'hide', () => launch('lock'));
 				action(
+					'Export encrypted backup…',
+					'archive',
+					() => launch('vault', {action: 'backup'}),
+					'Active workspace only',
+				);
+				action(
 					'Verify saved files',
 					'scan',
 					() => launch('vault', {action: 'verify'}),
 					'Check encrypted data for this workspace',
 				);
-			} else action('Encrypt library', 'store', () => launch('vault', {action: 'encrypt'}));
+			} else {
+				action('Encrypt library', 'store', () => launch('vault', {action: 'encrypt'}));
+				action(
+					'Export plaintext backup…',
+					'archive',
+					() => {
+						go('backup')();
+						launch('exportWorkspace');
+					},
+					'Active workspace only · Unencrypted',
+				);
+			}
 			action('Add project', 'plus', fromLibrary('register'));
 			action('Clone repository', 'restore', fromLibrary('clone'));
 		}
@@ -1328,13 +1533,12 @@ function openQuick() {
 		projectLabel: id => (id === '.' ? projectName(id) : id),
 		open: (id, query) => void openProject(id, 'project', {query}),
 		reviewProject: id => void openProject(id, 'project', {attention: true}),
-		settings: term => settings.search(term),
+		settings: term => settings.search(term, false, workspace),
 		workspaces: workspace?.workspaces ?? [],
 		switchWorkspace: target => launch('workspace', {workspace: 'switch', target}),
 	});
 }
 function render() {
-	renderProjectNav();
 	content.replaceChildren();
 	const crumb = $('breadcrumb');
 	crumb.textContent =
@@ -1347,19 +1551,22 @@ function render() {
 				: names[view];
 	crumb.title = view === 'library' && workspace ? visiblePath(workspace.worktreeRoot) : crumb.textContent;
 	$('home-crumb').hidden = view === 'library' || view === 'activity' || view === 'settings';
-	const previous = positions.at(-1);
-	const back = $('go-back');
-	back.hidden = !previous;
-	back.title = previous
-		? 'Back to ' +
-			(previous.id ? visiblePath(previous.id) : 'Project library') +
-			(settings.state.mac ? ' · ⌘[' : ' · Alt+Left')
-		: '';
-	for (const id of ['go-back', 'home-crumb', 'quick', 'encryption'])
-		$<HTMLButtonElement>(id).disabled = listing || syncing;
+	for (const [id, target, direction, key] of [
+		['go-back', positions.at(-1), 'Back', settings.state.mac ? '⌘[' : 'Alt+Left'],
+		['go-forward', forward.at(-1), 'Forward', settings.state.mac ? '⌘]' : 'Alt+Right'],
+	] as const) {
+		const control = $(id);
+		control.hidden = !target;
+		const destination =
+			target?.view === 'project'
+				? visiblePath(target.id)
+				: target?.view === 'remotes'
+					? names.remotes + ' · ' + visiblePath(target.id)
+					: target && names[target.view];
+		control.title = destination ? direction + ' to ' + destination + ' · ' + key : '';
+	}
 	const lock = $<HTMLButtonElement>('vault-lock');
 	lock.hidden = !workspace?.vault;
-	lock.disabled = syncing || listing || lock.hidden;
 	lock.textContent = workspace?.locked ? 'Unlock' : 'Lock';
 	lock.title = workspace?.locked ? 'Unlock library' : 'Lock library';
 	lock.setAttribute('aria-label', lock.title);
@@ -1369,9 +1576,8 @@ function render() {
 		el.classList.toggle('active', selected);
 		if (selected) el.setAttribute('aria-current', 'page');
 		else el.removeAttribute('aria-current');
-		el.disabled = syncing || listing;
 	});
-	$<HTMLButtonElement>('refresh').disabled = syncing || listing;
+	renderProjectNav();
 	if (view === 'library') libraryView();
 	else if (view === 'project') projectView();
 	else if (view === 'remotes') repositoryView();
@@ -1379,9 +1585,6 @@ function render() {
 	else activityView();
 	if (listing)
 		for (const action of content.querySelectorAll<HTMLButtonElement>('.page-head button,.back')) action.disabled = true;
-	for (const action of document.querySelectorAll<HTMLButtonElement>('.app-prompt button, #ready-update'))
-		action.disabled = listing || syncing;
-	$<HTMLButtonElement>('toggle-sidebar').disabled = listing || syncing;
 	$('refresh').title = 'Reload workspace · ' + settings.keyLabel('reload');
 	saveSession();
 }
@@ -1551,8 +1754,11 @@ async function execute(command: Command, request: CommandRequest | undefined, re
 		request.action !== 'backup' &&
 		request.action !== 'verify' &&
 		(request.action !== 'info' || workspace?.locked)
-	)
-		view = 'library';
+	) {
+		// Unlocking from Backups returns there without starting an export.
+		if (request.action === 'info' && view === 'settings' && settings.backupsOpen) pendingResume = undefined;
+		else view = 'library';
+	}
 	if (command === 'workspace' && request && 'workspace' in request && outcome.status === 'completed') {
 		const message = running.messages.at(-1)?.message;
 		if (request.workspace === 'switch' || request.workspace === 'add') view = 'library';
@@ -1727,6 +1933,17 @@ function showQuestion(prompt: Prompt) {
 			actions.querySelector('button')?.focus();
 		}
 	};
+	const correction = () => {
+		if (!prompt.canEdit) return [];
+		const edit = button('Edit entries', () => {
+			if (question?.id !== prompt.id || !active) return;
+			active.messages.length = 0;
+			$('operation-messages').replaceChildren();
+			void respond({edit: true});
+		});
+		edit.title = 'Return to the first step with your text filled in. Choose options and review changes again.';
+		return [edit];
+	};
 	if (prompt.kind === 'review') {
 		const count =
 			prompt.plan.create.length +
@@ -1754,6 +1971,9 @@ function showQuestion(prompt: Prompt) {
 			},
 			reviewFor(settings.preferences, projectKey(workspace, active?.project ?? '')),
 			active?.focus,
+			inspection?.filtered && profile && (active?.command === 'push' || active?.command === 'pull')
+				? {files: inspection.filtered, rows: inspection.rows, profile}
+				: undefined,
 		);
 		field.append(review.panel);
 		actions.replaceChildren(selection, ...(review.selectionTools ? [review.selectionTools] : []), cancel, apply);
@@ -1769,6 +1989,7 @@ function showQuestion(prompt: Prompt) {
 		const no = button('No', () => void respond(false));
 		actions.replaceChildren(
 			stopButton(),
+			...correction(),
 			no,
 			button(prompt.acceptLabel ?? 'Yes, continue', () => void respond(true), 'primary'),
 		);
@@ -1843,7 +2064,7 @@ function showQuestion(prompt: Prompt) {
 			next.click();
 		}
 	};
-	actions.replaceChildren(stopButton(), next);
+	actions.replaceChildren(stopButton(), ...correction(), next);
 	(field.querySelector<HTMLInputElement>('#question-filter') ?? control).focus();
 	if (control instanceof HTMLInputElement && prompt.kind === 'text' && prompt.initial && !prompt.draft)
 		control.select();
@@ -1910,11 +2131,12 @@ $('quick').onclick = openQuick;
 $('encryption').onclick = openEncryption;
 $('vault-lock').onclick = () => (workspace?.locked ? launch('vault', {action: 'info'}) : launch('lock'));
 $('workspaces').onclick = openWorkspaces;
-$('go-back').onclick = () => goBack();
+$('go-back').onclick = () => navigateHistory(positions);
+$('go-forward').onclick = () => navigateHistory(forward);
 $('home-crumb').onclick = () => {
 	const index = positions.findLastIndex(entry => entry.view === 'library');
 	if (index < 0) route('library');
-	else goBack(index);
+	else navigateHistory(positions, index);
 };
 $('backups').onclick = () => {
 	settings.go('backup');
@@ -1932,32 +2154,43 @@ window.addEventListener('online', connection);
 window.addEventListener('offline', connection);
 connection();
 document.addEventListener('keydown', event => {
-	if (
-		event.defaultPrevented ||
-		event.isComposing ||
-		event.repeat ||
-		document.querySelector('dialog[open]') ||
-		syncing ||
-		listing ||
-		$<HTMLButtonElement>('refresh').disabled
-	)
-		return;
+	if (event.defaultPrevented || event.isComposing || event.repeat) return;
 	const editing = ['INPUT', 'TEXTAREA', 'SELECT'].includes((event.target as HTMLElement)?.tagName);
-	if (
-		!editing &&
-		positions.length &&
-		!event.ctrlKey &&
-		!event.shiftKey &&
-		((event.altKey && !event.metaKey && event.key === 'ArrowLeft') ||
-			(settings.state.mac && event.metaKey && !event.altKey && event.key === '['))
-	) {
-		event.preventDefault();
-		goBack();
+	const binding = bindingFor(event, settings.state.mac);
+	const action = binding && shortcutFor(binding, settings.preferences);
+	const dialog = document.querySelector('dialog[open]');
+	if (dialog) {
+		// Find may target a control inside the current dialog. All other global shortcuts stay suspended.
+		if (action !== 'find' || (editing && binding === '/')) return;
+		const targets = Array.from(
+			dialog.querySelectorAll<HTMLInputElement | HTMLButtonElement>('[data-dialog-find]'),
+		).filter(el => !el.disabled && el.getClientRects().length);
+		const target = targets.find(el => el instanceof HTMLButtonElement) ?? targets[0];
+		if (target) {
+			event.preventDefault();
+			if (target instanceof HTMLButtonElement) target.click();
+			else {
+				target.focus();
+				target.select();
+			}
+		}
 		return;
 	}
-	const binding = bindingFor(event, settings.state.mac);
-	if (!binding) return;
-	const action = shortcutFor(binding, settings.preferences);
+	if (syncing || listing || $<HTMLButtonElement>('refresh').disabled) return;
+	if (!editing && !event.ctrlKey && !event.shiftKey) {
+		const alt = event.altKey && !event.metaKey;
+		const mac = settings.state.mac && event.metaKey && !event.altKey;
+		if ((alt && event.key === 'ArrowLeft') || (mac && event.key === '[')) {
+			event.preventDefault();
+			navigateHistory(positions);
+			return;
+		}
+		if ((alt && event.key === 'ArrowRight') || (mac && event.key === ']')) {
+			event.preventDefault();
+			navigateHistory(forward);
+			return;
+		}
+	}
 	if (!action) return;
 	if (action === 'quick') {
 		event.preventDefault();

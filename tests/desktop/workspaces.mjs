@@ -6,6 +6,23 @@ import {mkdir, readFile, readdir, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 
+async function visitProjectHistory({run, until, click}) {
+	await click('Session activity');
+	await click('Go back');
+	await until("!!document.querySelector('.file-row') && !document.querySelector('#refresh').disabled");
+	assert.ok(await run("['#go-back','#go-forward'].every(id => !document.querySelector(id).hidden)"));
+}
+
+async function assertHistoryCleared(run) {
+	assert.ok(
+		await run(`['#go-back','#go-forward'].every(id => {
+			const button = document.querySelector(id);
+			return button.hidden && !button.title;
+		})`),
+		'Previous workspace destinations should disappear in both directions',
+	);
+}
+
 export async function checkWorkspaces({scratch, win, run, until, click, input, select}) {
 	const configPath = path.join(scratch, 'config.json');
 	const worktreeRoot = path.join(scratch, 'personal');
@@ -13,11 +30,11 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 	const work = path.join(scratch, 'work');
 	const saved = path.join(scratch, 'saved');
 	const app = root => path.join(root, 'app');
-	const personalSearch = async () => {
+	const personalSearch = async (query = 'personal-only') => {
 		await run("document.querySelector('#quick').click()");
 		await run(`{
 			const input = document.querySelector('.switcher input');
-			input.value = 'personal-only';
+			input.value = ${JSON.stringify(query)};
 			input.dispatchEvent(new Event('input'));
 		}`);
 		const count = await run("document.querySelectorAll('.switcher .quick-option').length");
@@ -79,7 +96,7 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 	await click('Add workspace', '#operation button');
 	await click('Yes, continue', '#operation button');
 	await ready('Client work');
-	assert.equal(await run("document.querySelector('#go-back')?.hidden"), true);
+	await assertHistoryCleared(run);
 	assert.deepEqual(await readdir(app(saved)), []);
 	assert.equal(await run("!!document.querySelector('.project-result.unchecked')"), true);
 	assert.equal(await run("document.querySelector('.pin').getAttribute('aria-pressed')"), 'false');
@@ -129,6 +146,7 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 	await until("document.querySelector('.file-row .path')?.textContent==='personal-only'");
 
 	// Use the staged CLI workflow while a same-named desktop project is open.
+	await visitProjectHistory({run, until, click});
 	const {workspaceWorkflow} = await import(
 		pathToFileURL(path.join(process.env.REPO_LIB_TEST_APP, 'src/core/workflows.js')).href
 	);
@@ -138,6 +156,7 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 	assert.match(await run("document.querySelector('#operation-prompt').innerText"), /workspace changed/);
 	await click('Done', '#operation button');
 	await ready('Client work');
+	await assertHistoryCleared(run);
 	assert.equal(await run("document.querySelector('main h1').textContent"), 'Project library');
 	assert.equal(await run("document.body.innerText.includes('personal-only')"), false);
 	const invalid = await run("window.repoLib.run('workspace',undefined,{workspace:'switch',target:'unknown'})");
@@ -159,6 +178,16 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 	execFileSync('git', ['init', '-q', '-b', 'main'], {cwd: app(copy)});
 	await writeFile(path.join(app(copy), 'personal-only'), 'local edit');
 	await click('Backups');
+	const beforeRecovery = await readFile(configPath, 'utf8');
+	await click('Recover encrypted backup…', '#backup-recover button');
+	await until(
+		"document.querySelector('#operation-title').textContent === 'Recover encrypted backup' && !!document.querySelector('#question-value')",
+	);
+	await click('Cancel operation', '#operation button');
+	await click('Done', '#operation button');
+	await ready('Personal');
+	assert.equal(await readFile(configPath, 'utf8'), beforeRecovery);
+	assert.deepEqual(await readdir(backups), []);
 	await click('Export backup…');
 	await input(backups);
 	await until("document.querySelector('.prompt-title')?.innerText.includes('only the active workspace')");
@@ -234,6 +263,7 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 			})}))`,
 		);
 	const focusedLabel = () => run("document.activeElement.getAttribute('aria-label')");
+	const find = () => managerKey('f', process.platform === 'darwin' ? {metaKey: true} : {ctrlKey: true});
 	const showArchived = manager =>
 		run(`{
 			const filter = document.querySelector('${manager} .manager-filter');
@@ -241,6 +271,7 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 			filter.dispatchEvent(new Event('change'));
 		}`);
 	assert.ok(await filterWorkspace('example'));
+	assert.equal(await managerKey('End'), true, 'Leave caret movement in the search field alone');
 	await managerKey('ArrowDown', {isComposing: true});
 	assert.equal(await run("document.activeElement.matches('.workspace-switcher input')"), true);
 	await managerKey('ArrowDown');
@@ -249,6 +280,22 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 	assert.equal(await focusedLabel(), 'Switch to Example 8');
 	await managerKey('ArrowUp');
 	assert.equal(await focusedLabel(), 'Switch to Example 7');
+	await managerKey('End');
+	assert.equal(await focusedLabel(), 'Switch to Example 19');
+	await managerKey('ArrowDown');
+	assert.equal(await focusedLabel(), 'Unarchive Example 20');
+	await managerKey('End');
+	assert.equal(await focusedLabel(), 'Unarchive Example 39');
+	await managerKey('Home');
+	await managerKey('ArrowUp');
+	assert.equal(await focusedLabel(), 'Switch to Example 19');
+	await managerKey('Home');
+	assert.equal(await focusedLabel(), 'Switch to Example 0');
+	await find();
+	assert.ok(
+		await run("document.activeElement.matches('.workspace-switcher input') && document.activeElement.selectionEnd===7"),
+	);
+	await managerKey('ArrowDown');
 	await managerKey('Escape');
 	assert.equal(await run('document.activeElement.value'), 'example');
 	await showArchived('.workspace-switcher');
@@ -280,6 +327,10 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 		archived: i >= 9,
 		active: false,
 	}));
+	const {profileRoot} = await import(
+		pathToFileURL(path.join(process.env.REPO_LIB_TEST_APP, 'src/core/profiles.js')).href
+	);
+	for (const entry of personal.profiles) await mkdir(profileRoot(personal, entry), {recursive: true, mode: 0o700});
 	await writeFile(configPath, JSON.stringify(edited));
 	await click('Reload workspace');
 	await ready('Personal');
@@ -295,6 +346,10 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 	assert.equal(await focusedLabel(), 'Switch Build 5');
 	await managerKey('ArrowUp');
 	assert.equal(await focusedLabel(), 'Switch Build 4');
+	await managerKey('End');
+	assert.equal(await focusedLabel(), 'Unarchive Build 11');
+	await managerKey('Home');
+	assert.equal(await focusedLabel(), 'Switch Build 0');
 	await managerKey('Escape');
 	await showArchived('.profile-manager');
 	assert.equal(await run("document.querySelectorAll('.profile-entry').length"), 3);
@@ -334,6 +389,22 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 	assert.equal(await run("document.activeElement.getAttribute('aria-controls')"), 'profile-manager');
 	assert.equal(await run("document.activeElement.getAttribute('aria-expanded')"), 'false');
 	await run("document.querySelector('#quick').click()");
+	const selectedGroup = () =>
+		run(
+			"document.querySelector('.quick-option[aria-selected=true]').closest('.quick-section').getAttribute('aria-label')",
+		);
+	assert.equal(await selectedGroup(), 'Commands');
+	await managerKey('ArrowDown', {ctrlKey: true, isComposing: true});
+	assert.equal(await selectedGroup(), 'Commands');
+	await managerKey('ArrowDown', {ctrlKey: true});
+	assert.equal(await selectedGroup(), 'Projects');
+	await managerKey('ArrowUp', {ctrlKey: true});
+	await managerKey('ArrowUp', {ctrlKey: true});
+	assert.equal(await selectedGroup(), 'Workspaces');
+	assert.ok(await run("document.activeElement.matches('.switcher input') && !document.activeElement.value"));
+	await run("document.querySelector('.quick-scope').focus()");
+	await find();
+	assert.ok(await run("document.activeElement.matches('.switcher input')"));
 	await run(
 		"{const e=document.querySelector('.switcher input');e.value='switch profile build';e.dispatchEvent(new Event('input'));}",
 	);
@@ -358,12 +429,32 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 		"{const e=document.querySelector('.switcher input');e.value='VAULT-19';e.dispatchEvent(new Event('input'));}",
 	);
 	assert.equal(await run("document.querySelector('.quick-option .option-title').textContent"), 'Switch to Example 19');
+	assert.ok(await run("document.querySelector('.quick-option .option-hint').textContent.includes('vault-19')"));
 	await click('Close quick switcher');
 	assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')), edited);
 	assert.doesNotMatch(
 		await readFile(path.join(scratch, 'profile', 'repo-lib-desktop.json'), 'utf8'),
 		/Build 11|archived|switch profile build/,
 	);
+	await click('Manage');
+	await click('Switch Build 1');
+	await until(
+		"document.querySelector('.profile-select')?.value==='Build 1' && !document.querySelector('dialog[open]')",
+	);
+	await click('Manage');
+	await run(`{
+		const input = document.querySelector('.profile-manager input');
+		input.value = 'active';
+		input.dispatchEvent(new Event('input'));
+	}`);
+	assert.deepEqual(await run("Array.from(document.querySelectorAll('.profile-entry strong'), e=>e.textContent)"), [
+		'Build 1',
+	]);
+	assert.match(await run("document.querySelector('.profile-entry button:last-child').title"), /1 saved file /);
+	await click('Switch to Shared', '.profile-entry button');
+	await until("document.querySelector('.profile-select')?.value==='Shared' && !document.querySelector('dialog[open]')");
+	assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')), edited);
+	assert.equal(await readFile(path.join(app(libraryRoot), 'personal-only'), 'utf8'), 'private');
 	console.log(
 		'Verified workspace setup, cancellation, switching, archiving, restart, stale desktop actions and project isolation.',
 	);
@@ -407,6 +498,7 @@ async function checkEncryptedLibraries({scratch, win, run, until, click, input, 
 	};
 	const secret = async (value = phrase, cancel = false) => {
 		await until("document.activeElement.matches('#question-secret[type=password]')");
+		assert.equal(await run("document.querySelector('#operation-actions').textContent.includes('Edit entries')"), false);
 		assert.ok(
 			await run(`{
 			const field = window.lastPassword = document.activeElement;
@@ -448,18 +540,13 @@ async function checkEncryptedLibraries({scratch, win, run, until, click, input, 
 	const locked = async name => {
 		await until("!!document.querySelector('.locked-library')");
 		await ready(name);
+		await assertHistoryCleared(run);
 		assert.equal(await run("document.body.textContent.includes('personal-only')"), false);
 		assert.equal(
 			await run("!!document.querySelector('#project-nav button, .comparison, .file-row, .review-panel')"),
 			false,
 		);
 		assert.equal(await personalSearch(), 0);
-	};
-	const unlock = async (name = 'Default') => {
-		await click('Unlock library');
-		await secret();
-		await done(name);
-		await until("document.querySelector('#vault-lock').textContent === 'Lock'");
 	};
 	const scope = text => until("document.querySelector('.file-row .scope')?.textContent === " + JSON.stringify(text));
 
@@ -483,6 +570,7 @@ async function checkEncryptedLibraries({scratch, win, run, until, click, input, 
 	await click('app', '#project-nav button');
 	await scope('Private');
 	assert.equal(await personalSearch(), 1);
+	await visitProjectHistory({run, until, click});
 	assert.equal((await run("window.repoLib.run('vault', 'app', {action:'share', file:'new.env'})")).status, 'failed');
 	const listing = await run("window.repoLib.run('list', 'app')");
 	assert.equal(listing.status, 'completed');
@@ -490,6 +578,8 @@ async function checkEncryptedLibraries({scratch, win, run, until, click, input, 
 	assert.equal((await compare()).kind, 'text');
 	await click('Lock library');
 	await locked('Default');
+	assert.equal(await personalSearch('Find project overrides'), 0);
+	assert.equal(await personalSearch('Verify saved files'), 0);
 	assert.deepEqual(await compare(), {kind: 'unavailable'});
 	// Restart with an encrypted last view. It must stay hidden until a successful unlock.
 	await until("window.repoLib.settings().then(state => state.session?.view === 'project')");
@@ -645,7 +735,49 @@ async function checkEncryptedLibraries({scratch, win, run, until, click, input, 
 	await click('Switch workspace');
 	await click('Switch to Default');
 	await locked('Default');
-	await unlock();
+	await click('Backups');
+	assert.equal(await run("!!document.querySelector('#backup-verify, #backup-recover')"), false);
+	assert.equal(await run("document.querySelector('main').textContent.includes('personal-only')"), false);
+	await click('Unlock library', '#backup-export button');
+	await secret();
+	await done();
+	await until("document.querySelector('#vault-lock').textContent === 'Lock'");
+	await until("document.querySelector('#backup-export button')?.textContent === 'Export backup…'");
+	assert.equal(await run("!!document.querySelector('dialog[open]')"), false);
+	// The invocation reply can beat the last progress message to the renderer.
+	const send = win.webContents.send;
+	let delayed = false;
+	win.webContents.send = function (channel, event, ...rest) {
+		if (channel === 'repo:progress' && event.kind === 'message' && event.level === 'success') {
+			delayed = true;
+			setTimeout(() => send.call(this, channel, event, ...rest), 100);
+			return;
+		}
+		return send.call(this, channel, event, ...rest);
+	};
+	try {
+		await click('Verify saved files', '#backup-verify button');
+		await until("!!document.querySelector('#operation-state .completed')");
+		assert.ok(delayed);
+		const report = await run("document.querySelector('#operation-messages').textContent");
+		assert.equal(report.match(/Verified /gu)?.length, 1);
+		assert.doesNotMatch(report, /personal-only/);
+	} finally {
+		win.webContents.send = send;
+	}
+	await done();
+	await run("document.querySelector('#quick').click()");
+	await run(`{
+		const input = document.querySelector('.switcher input');
+		input.value = 'export encrypted backup';
+		input.dispatchEvent(new Event('input'));
+	}`);
+	await click('Export encrypted backup…', '.quick-option .option-title');
+	await until(
+		"document.querySelector('#operation-title').textContent === 'Export encrypted backup' && !!document.querySelector('#question-value')",
+	);
+	await click('Cancel operation', '#operation button');
+	await done('Default', 'cancelled');
 	await click('app', '#project-nav button');
 	await scope('Linked');
 

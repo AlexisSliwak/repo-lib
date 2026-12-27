@@ -1,5 +1,95 @@
 import assert from 'node:assert/strict';
 
+async function checkActivityState(run) {
+	// Two operations can finish at the same time. Back must restore the same
+	// receipt after insertions and must never expand a replacement in its slot.
+	const snapshot = await run(`(async () => {
+		const {activityPanel,initialActivity}=await import(new URL('./activity.js',document.baseURI).href);
+		const state=initialActivity();
+		const time=new Date(2000,0,1);
+		const warning={kind:'message',level:'warn',message:'private warning'};
+		const first={title:'Refresh',project:'Atlas',time,messages:[warning,warning],
+			outcome:{status:'completed',summary:{copied:['report.env','notes.env'],removed:[],skipped:[]}}};
+		const second={...first,messages:[],
+			outcome:{status:'completed',summary:{copied:['report.env'],removed:['report.old'],skipped:[],notSelected:['later']}}};
+		const failed={...first,title:'Restore',project:'Other',messages:[],outcome:{status:'failed',message:'private error'}};
+		const cancelled={...failed,project:'',outcome:{status:'cancelled'}};
+		const history=[first,second,failed,cancelled];
+		let actions=0;
+		const action=()=>actions++;
+		const host=document.createElement('div');
+		host.style.containerType='inline-size';
+		host.style.width='480px';
+		document.querySelector('main').append(host);
+		try {
+			const mount=(rows,position)=>host.replaceChildren(activityPanel(rows,['Atlas'],action,action,position));
+			const el=selector=>host.querySelector(selector);
+			const choose=(label,value)=>{
+				const field=el('select[aria-label="'+label+'"]');
+				field.value=value;
+				field.dispatchEvent(new Event('change'));
+			};
+			mount(history,state);
+			const all=el('.activity-stats').textContent;
+			const result='Filter activity by result';
+			choose(result,'review');
+			const outcomes=Array.from(host.querySelectorAll('.activity-item .pill'),node=>node.textContent);
+			choose(result,'changed');
+			const changed=el('.activity-stats').textContent;
+			choose('Order activity by time','oldest');
+			choose('Filter activity by operation','Refresh');
+			const project=el('select[aria-label="Filter activity by project"]');
+			choose(project.getAttribute('aria-label'),Array.from(project.options).find(item=>item.textContent==='Atlas').value);
+			el('.condition-tab.completed').click();
+			const input=el('.activity-tools input');
+			input.value='report';
+			input.dispatchEvent(new Event('input'));
+			const firstHeading=el('.activity-item > summary');
+			const toggled=new Promise(resolve=>firstHeading.parentElement.addEventListener('toggle',resolve,{once:true}));
+			firstHeading.click();
+			await toggled;
+			const saved={...state};
+			el('.activity-summary .link').click();
+			mount([{...first},...history],saved);
+			const selected=Array.from(host.querySelectorAll('.activity-tools select'),menu=>menu.selectedOptions[0].textContent);
+			const restored={
+				query:el('.activity-tools input').value,
+				status:el('.condition-tab[aria-pressed=true]').textContent,
+				count:el('.activity-count').textContent,
+				paths:el('.activity-stats').textContent,
+				expanded:Array.from(host.querySelectorAll('.activity-item'),row=>row.open),
+				fits:host.scrollWidth<=host.clientWidth,
+				privateHistory:JSON.stringify(saved).includes('private'),
+			};
+			mount([{...second},first],saved);
+			const replaced=host.querySelectorAll('.activity-item[open]').length;
+			mount([failed],saved);
+			return {all,outcomes,changed,selected,restored,replaced,actions,project:saved.project,operation:saved.operation};
+		} finally {
+			host.remove();
+		}
+	})()`);
+	assert.deepEqual(snapshot, {
+		all: '3 copied · 1 pruned · 1 left out · 1 with warnings',
+		outcomes: ['completed', 'completed', 'failed'],
+		changed: '3 copied · 1 pruned · 1 with warnings',
+		selected: ['Atlas', 'Refresh', 'Files changed', 'Oldest first'],
+		restored: {
+			query: 'report',
+			status: 'Completed3',
+			count: '3 of 5 operations',
+			paths: '3 copied · 1 pruned · 2 with warnings',
+			expanded: [true, false, false],
+			fits: true,
+			privateHistory: false,
+		},
+		replaced: 0,
+		actions: 0,
+		project: null,
+		operation: '',
+	});
+}
+
 async function checkLongResult({run, click, until}) {
 	// A synthetic result exercises paging without syncing hundreds of files.
 	await run(`(async () => {
@@ -15,12 +105,17 @@ async function checkLongResult({run, click, until}) {
 	const search = "document.querySelector('#large-result .activity-tools input')";
 	const type = (selector, value) =>
 		run(`{const e=${selector}; e.focus(); e.value=${JSON.stringify(value)}; e.dispatchEvent(new Event('input'));}`);
+	const key = (name, options = {}) =>
+		run(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {
+			bubbles:true, cancelable:true, key:${JSON.stringify(name)}, ...${JSON.stringify(options)}
+		}))`);
 	try {
 		await run("document.querySelector('#large-result .activity-item > summary').click()");
 		await click('105 copied', '#large-result summary');
 		await until(`${files}?.textContent.split('\\n').length===50`);
 		await type(search, 'item-101.env');
 		assert.match(await run(`${files}.textContent`), /nested\/item-101\.env/u);
+		assert.equal(await run(`${files}.querySelector('mark').textContent`), 'nested/item-101.env');
 		assert.equal(await run(`document.activeElement===${search}`), true);
 		await type(search, 'item-1.env');
 		assert.equal(await run(`${files}.textContent.startsWith('nested/item-0.env')`), true);
@@ -35,6 +130,25 @@ async function checkLongResult({run, click, until}) {
 		await click('Clear path filter', '#large-result button');
 		assert.equal(await run(`document.activeElement===${filter}`), true);
 		assert.match(await run(`${files}.textContent`), /nested\/item-103\.env/u);
+		await type(search, 'item-10');
+		assert.equal(await run("document.querySelector('#large-result .activity-stats').textContent"), '6 copied');
+		await click('Matches only', '#large-result button');
+		assert.deepEqual(await run(`${files}.textContent.split('\\n')`), [
+			'nested/item-10.env',
+			'nested/item-100.env',
+			'nested/item-101.env',
+			'nested/item-102.env',
+			'nested/item-103.env',
+			'nested/item-104.env',
+		]);
+		assert.equal(await run(`${files}.querySelectorAll('mark').length`), 6);
+		await type(filter, 'item-1');
+		assert.equal(await run(`${files}.textContent.split('\\n').length`), 6);
+		await type(filter, 'item-4');
+		assert.equal(await run(`${files}.textContent`), 'No matching paths');
+		await key('Escape');
+		assert.equal(await run(`${files}.textContent.split('\\n').length`), 6);
+		await click('Matches only', '#large-result button');
 		await type(search, '');
 		assert.equal(await run(`${files}.textContent.startsWith('nested/item-0.env')`), true);
 		await click('Next', '#large-result button');
@@ -53,6 +167,62 @@ async function checkLongResult({run, click, until}) {
 			await run(
 				`document.activeElement===${filter} && !${filter}.value && ${files}.textContent.startsWith('nested/item-0.env')`,
 			),
+			true,
+		);
+		await key('PageDown');
+		assert.equal(
+			await run(`document.activeElement===${filter} && ${files}.textContent.startsWith('nested/item-50.env')`),
+			true,
+		);
+		await key('PageDown');
+		assert.equal(await run(`${files}.textContent.split('\\n').length`), 5);
+		await key('PageUp');
+		assert.equal(await run(`${files}.textContent.startsWith('nested/item-50.env')`), true);
+		await key('Escape');
+		assert.equal(
+			await run("document.activeElement===document.querySelector('#large-result .activity-item > summary')"),
+			true,
+		);
+		await key('ArrowLeft');
+		await type(search, 'item-88.env');
+		for (const flags of [{isComposing: true}, {altKey: true}, {repeat: true}]) {
+			await key('Enter', flags);
+			assert.equal(await run("document.querySelector('#large-result .activity-item').open"), false);
+		}
+		await key('Enter');
+		await until("document.activeElement===document.querySelector('#large-result .summary-counts summary')");
+		await until(`(() => {
+			const pre=${files}.getBoundingClientRect();
+			const match=${files}.querySelector('mark')?.getBoundingClientRect();
+			return match && match.top>=pre.top && match.bottom<=pre.bottom;
+		})()`);
+		assert.equal(await run(`${files}.querySelector('mark').textContent`), 'nested/item-88.env');
+		await key('ArrowRight');
+		assert.equal(await run(`document.activeElement===${filter}`), true);
+		await key('PageDown');
+		assert.equal(await run(`${files}.querySelector('mark')`), null);
+		await key('Escape');
+		await key('Escape');
+		assert.equal(await run(`document.activeElement===${search} && ${search}.value==='item-88.env'`), true);
+		await run(`{
+			const order=document.querySelector('#large-result select[aria-label="Order activity by time"]');
+			order.value='oldest';
+			order.dispatchEvent(new Event('change'));
+		}`);
+		assert.equal(await run(`${files}.textContent.startsWith('nested/item-100.env')`), true);
+		// Revisit the search hit after browsing away, without retyping the query.
+		await key('Enter');
+		assert.equal(await run(`${files}.querySelector('mark')?.textContent`), 'nested/item-88.env');
+		await key('ArrowLeft');
+		assert.equal(await run("document.querySelector('#large-result .summary-counts details').open"), false);
+		await key('ArrowLeft');
+		assert.equal(
+			await run("document.activeElement===document.querySelector('#large-result .activity-item > summary')"),
+			true,
+		);
+		await key('ArrowRight');
+		assert.equal(
+			await run("document.activeElement===document.querySelector('#large-result .summary-counts summary')"),
 			true,
 		);
 	} finally {
@@ -118,16 +288,44 @@ export async function checkActivity({run, click, until}) {
 	await choose('Filter activity by result', 'Files pruned');
 	await matches(1);
 	assert.equal(await run("document.querySelector('.activity-match').textContent"), 'pruned · .gitignore');
+	await search('');
+	await key('Enter');
+	assert.match(await run('document.activeElement.textContent'), /pruned/);
+	await move('Escape');
+	await move('ArrowLeft');
+	assert.equal(await run("document.querySelector('.activity-item').open"), false);
+	await search('');
 	await key('Escape');
 	await matches(9);
 	assert.deepEqual(await tabCounts(), ['9', '7', '2', '0']);
 	assert.deepEqual(
 		await run("Array.from(document.querySelectorAll('.activity-tools select'), el=>el.selectedIndex)"),
-		[0, 0],
+		[0, 0, 0, 0],
 	);
+	await choose('Order activity by time', 'Oldest first');
+	assert.equal(await run("document.querySelector('.activity-caption strong').textContent"), 'Set up library');
+	await choose('Filter activity by operation', 'Set up library');
+	await matches(1);
+	await click('Clear filters');
+	await matches(9);
+	assert.equal(await run("document.querySelector('.activity-caption strong').textContent"), 'Set up library');
+	await choose('Order activity by time', 'Newest first');
+	await checkActivityState(run);
 	await checkLongResult({run, click, until});
 	await filter('cancelled');
 	await matches(2);
+	await click('Expand shown');
+	await until("document.querySelectorAll('.activity-item[open] .inner').length===2");
+	await filter('all');
+	assert.equal(await run("document.querySelectorAll('.activity-item[open]').length"), 2);
+	await filter('completed');
+	await click('Expand shown');
+	await click('Collapse shown');
+	await filter('all');
+	assert.equal(await run("document.querySelectorAll('.activity-item[open]').length"), 2);
+	await click('Collapse shown');
+	assert.equal(await run("document.querySelectorAll('.activity-item[open]').length"), 0);
+	await filter('cancelled');
 	await search('refresh');
 	await matches(1);
 	assert.equal(await run("document.querySelector('.activity-count').textContent"), '1 of 9 operations');
@@ -169,10 +367,19 @@ export async function checkActivity({run, click, until}) {
 	await matches(0);
 	await search('field-notes\\notes.env add');
 	await matches(1);
+	await choose('Filter activity by result', 'Files copied');
 	await click('Open project', '.activity-item button');
 	await until(
 		"document.querySelector('main h1')?.textContent==='field-notes' && !document.querySelector('#refresh').disabled && !!document.querySelector('.file-row') && !document.querySelector('dialog[open]')",
 	);
+	await click('Go back');
+	await until("!!document.querySelector('.activity-item[open] .inner')");
+	await matches(1);
+	assert.equal(await run(input + '.value'), 'field-notes\\notes.env add');
+	assert.equal(await run('document.querySelector(\'select[aria-label="Filter activity by result"]\').value'), 'copied');
+	await click('Go forward');
+	await until("!!document.querySelector('.file-row') && !document.querySelector('#refresh').disabled");
+	assert.equal(await run("!!document.querySelector('dialog[open]')"), false);
 	await click('Session activity');
 	await until(rows + '.length===9');
 	assert.equal(await run(input + '.value'), '');

@@ -56,15 +56,13 @@ async function main(args: readonly string[]): Promise<number> {
 			case 'pull':
 				return core.pullWorkflow(ui);
 			case 'list':
-				return core.listWorkflow(ui);
+				return core.listWorkflow(ui, {}, command.paths);
 			case 'status': {
 				const {statusReport, showStatus} = await import('./ui/status.js');
-				const {rows, profile} = await core.inspectProjectWorkflow(ui, {}, command.full, command.linked);
-				const selected = command.changed ? rows.filter(row => row.condition !== 'same') : rows;
-				const result = statusReport(selected, profile);
-				if (command.check && result.counts.same !== selected.length) comparisonExit = 3;
-				if (!command.json) showStatus(ui, result, rows, command.linked);
-				return result;
+				const {rows, profile} = await core.inspectProjectWorkflow(ui, {}, command.full, command);
+				if (command.check && rows.some(row => row.condition !== 'same')) comparisonExit = 3;
+				if (!command.json) return showStatus(ui, rows, profile, command);
+				return statusReport(command.changed ? rows.filter(row => row.condition !== 'same') : rows, profile);
 			}
 			case 'profile':
 				return core.profileWorkflow(ui, command.request);

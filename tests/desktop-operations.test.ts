@@ -2,6 +2,8 @@ import path from 'node:path';
 import {mkdir, readFile, stat, writeFile} from 'node:fs/promises';
 import {expect, it} from 'vitest';
 import {Operations, sameBinding, vaultView} from '../desktop/operations.js';
+import {FormDrafts} from '../desktop/drafts.js';
+import {DesktopStore} from '../desktop/state.js';
 import type {Progress, Prompt, Workspace} from '../desktop/contracts.js';
 import {initWorkflow, registerWorkflow, pushWorkflow, listWorkflow, vaultWorkflow} from '../src/core/workflows.js';
 import {VaultKeyring} from '../src/core/vault-keyring.js';
@@ -21,6 +23,75 @@ function session() {
 	};
 	return {messages, operations, question};
 }
+
+it('reopens only typed entries before first approval and invalidates the abandoned review', async () => {
+	await using box = await createSandbox();
+	const drafts = new FormDrafts(new DesktopStore(box.root, box), {
+		isAsyncEncryptionAvailable: async () => false,
+		getSelectedStorageBackend: () => 'unknown',
+		encryptStringAsync: async () => {
+			throw new Error('No keyring');
+		},
+		decryptStringAsync: async () => {
+			throw new Error('No keyring');
+		},
+	});
+	const prompts: Prompt[] = [];
+	const attempts: boolean[] = [];
+	const accepted: string[] = [];
+	const operations = new Operations(event => {
+		if (event.kind !== 'prompt') return;
+		drafts.prompt(event.prompt);
+		prompts.push(event.prompt);
+	});
+	const pending = operations.run(async (ui, editing) => {
+		attempts.push(editing);
+		drafts.begin('init', null, undefined, undefined, editing);
+		if (editing) drafts.validateRecovery(null);
+		await ui.select('Library type', [{label: 'Create', value: 'create'}]);
+		const folder = await ui.text('Library directory');
+		if (await ui.confirm('Create in ' + folder + '?')) accepted.push(folder);
+		await ui.confirm('Scan for projects?');
+		return {};
+	});
+	const prompt = async () => {
+		await new Promise<void>(resolve => setImmediate(resolve));
+		return prompts.at(-1)!;
+	};
+	const answer = (id: number, value: unknown) => operations.answer(id, value, text => drafts.answered(id, text));
+	const first = await prompt();
+	expect(answer(first.id, {edit: true})).toBe(false);
+	expect(answer(first.id, 'create')).toBe(true);
+	const field = await prompt();
+	expect(answer(field.id, 'first folder')).toBe(true);
+	const review = await prompt();
+	expect(review).toMatchObject({kind: 'confirm', canEdit: true});
+	expect(answer(review.id, {edit: true, approved: true})).toBe(false);
+	expect(answer(review.id, {edit: true})).toBe(true);
+	expect(answer(review.id, true)).toBe(false);
+	const repeat = await prompt();
+	expect(repeat).toMatchObject({kind: 'select'});
+	expect(answer(repeat.id, {edit: true})).toBe(false);
+	expect(answer(repeat.id, 'create')).toBe(true);
+	const next = await prompt();
+	expect(next).toMatchObject({kind: 'text', draft: 'first folder'});
+	expect(accepted).toEqual([]);
+	expect(answer(next.id, 'correct folder')).toBe(true);
+	const revised = await prompt();
+	expect(revised).toMatchObject({kind: 'confirm', message: 'Create in correct folder?', canEdit: true});
+	expect(answer(review.id, true)).toBe(false);
+	expect(answer(revised.id, true)).toBe(true);
+	const later = await prompt();
+	expect(later).not.toHaveProperty('canEdit');
+	expect(answer(later.id, {edit: true})).toBe(false);
+	expect(answer(later.id, false)).toBe(true);
+	const result = await pending;
+	drafts.finish(result);
+	expect(result).toEqual({status: 'completed'});
+	expect(attempts).toEqual([false, true]);
+	expect(accepted).toEqual(['correct folder']);
+	expect(drafts.summary(null)).toBeUndefined();
+});
 
 it('binds a cached key to the opened worktree, library and member, including after a CLI rebind', () => {
 	const vault = {id: 'a'.repeat(32), member: 'b'.repeat(32)};

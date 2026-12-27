@@ -61,12 +61,16 @@ it('takes the two typed workspace paths without prepending the first library or 
 		instance.stdin.write('\u001b[B');
 		await expect.poll(() => instance.lastFrame()).toMatch(selected);
 	}
+	instance.stdin.write('\u001b[200~PLAINTEXT  empty\u001b[201~');
+	await waitFor('1 of 1');
+	expect(instance.lastFrame()).toContain('> Create an empty plaintext library');
 	instance.stdin.write('\r');
 	for (const [prompt, value] of [
 		['Library directory', 'client-files'],
 		['Worktree directory', 'client-projects'],
 	] as const) {
 		await waitFor(prompt);
+		expect(instance.lastFrame()).not.toContain('PLAINTEXT');
 		instance.stdin.write(value);
 		await waitFor(value);
 		instance.stdin.write('\r');

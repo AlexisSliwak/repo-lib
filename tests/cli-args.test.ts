@@ -1,6 +1,6 @@
 import {describe, expect, it} from 'vitest';
-import {HELP_TEXT, parseCliArguments} from '../src/core/cli-args.js';
-import {CancelledError, errorMessage} from '../src/core/errors.js';
+import {HELP_TEXT, helpText, parseCliArguments} from '../src/core/cli-args.js';
+import {CancelledError, errorMessage, UsageError} from '../src/core/errors.js';
 
 describe('CLI argument parsing', () => {
 	it('shows help with no command or --help', () => {
@@ -64,6 +64,66 @@ describe('CLI argument parsing', () => {
 			expect(() => parseCliArguments(['help', topic])).toThrow(/Unknown command/u);
 		}
 		expect(() => parseCliArguments(['help', 'push', 'pull'])).toThrow(/one command/u);
+	});
+
+	it('accepts repeatable project paths on local reports and a text summary on status', () => {
+		const paths = ['config', 'local files/.env', '-file'];
+		const query = ['--path', './config/', '--path=local files/.env', '--path=-file'];
+		expect(parseCliArguments(['list', ...query])).toEqual({name: 'list', paths});
+		expect(parseCliArguments([...query, 'status', '--summary', '--changed', '--linked', '--full', '--check'])).toEqual({
+			name: 'status',
+			paths,
+			full: true,
+			json: false,
+			summary: true,
+			changed: true,
+			linked: true,
+			check: true,
+		});
+		expect(parseCliArguments(['list', '--path=.', '--path', 'dir\\file'])).toMatchObject({
+			paths: ['.', process.platform === 'win32' ? 'dir/file' : 'dir\\file'],
+		});
+		expect(parseCliArguments(['add', '--', '--path', '--summary'])).toEqual({
+			name: 'add',
+			paths: ['--path', '--summary'],
+		});
+		expect(helpText('status')).toContain('[--json | --summary]');
+		for (const topic of ['status', 'list']) {
+			expect(helpText(topic)).toContain('--path <path>');
+			expect(helpText(topic)).toContain('--path=-file');
+		}
+	});
+
+	it('rejects ambiguous output and invalid report filters without repeating private input', () => {
+		expect(() => parseCliArguments(['status', '--summary', '--json'])).toThrow(/--summary.*--json/u);
+		for (const prefix of [[], ['push'], ['workspace'], ['add', 'file'], ['vault', 'sync']]) {
+			expect(() => parseCliArguments([...prefix, '--path', 'file'])).toThrow(/only.*status.*list/u);
+			expect(() => parseCliArguments([...prefix, '--summary'])).toThrow(/only.*status/u);
+		}
+		expect(() => parseCliArguments(['list', '--summary'])).toThrow(/only.*status/u);
+		for (const name of ['list', 'status']) {
+			expect(() => parseCliArguments([name, 'file'])).toThrow(/positional.*--path/u);
+			expect(() => parseCliArguments([name, '--path', '-file'])).toThrow(/--path=-file/u);
+			expect(() => parseCliArguments([name, '--path'])).toThrow(UsageError);
+			for (const value of [
+				'',
+				'/private',
+				'C:\\private',
+				'\\\\server\\private',
+				'../private',
+				'private/../file',
+				'private/.GiT/config',
+				'private/REMOTE-REPO.TXT',
+				'.Repo-Lib-Profiles/private',
+				'.repo-lib-vault/private',
+				'private\0',
+				'private\uD800',
+			]) {
+				const parse = () => parseCliArguments([name, '--path', 'valid', '--path', value]);
+				expect(parse).toThrow(UsageError);
+				expect(parse).not.toThrow(/private/u);
+			}
+		}
 	});
 
 	it('parses named workspace commands separately from project and profile names', () => {

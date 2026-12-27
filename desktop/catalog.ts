@@ -80,6 +80,12 @@ function needsChoice(row: StoredFile) {
 	return row.linkChange === 'conflict' || row.linkChange === 'unknown';
 }
 
+function missingDirection(row: StoredFile) {
+	// Unequal sizes prove a difference even when the automatic limit prevented
+	// checking which side of a link changed.
+	return row.linked === true && row.condition === 'different' && !row.linkChange;
+}
+
 export function projectIcon(id: string) {
 	let hash = 0;
 	for (const c of id) hash = (hash * 31 + c.charCodeAt(0)) >>> 0;
@@ -98,12 +104,12 @@ export function fileIcon(file: string) {
 interface Page {
 	page: number;
 	descending: boolean;
-	sort: 'name' | 'filename' | 'status' | 'largest' | 'smallest';
+	sort: 'name' | 'filename' | 'status' | 'largest' | 'smallest' | 'attention' | 'files';
 	query: string;
 	searchIn: 'all' | 'projects' | 'files' | 'filename' | 'folder';
 	folder: string;
 	filter: string;
-	scope: string;
+	scope: 'all' | 'shared' | 'profile' | 'private' | 'linked' | 'local' | 'incoming' | 'match';
 }
 export const initialPage = (): Page => ({
 	page: 0,
@@ -158,6 +164,7 @@ interface ListOptions {
 	hint: string;
 	items: string[];
 	filter?: (item: string) => boolean;
+	filterResults?: (matches: string[]) => string[];
 	projectLabel?: (id: string) => string;
 	matchedFile?: (item: string, terms: string[]) => string | undefined;
 	onResults?: (matches: readonly string[]) => void;
@@ -165,11 +172,24 @@ interface ListOptions {
 	save: () => void;
 	clearFilters: () => void;
 	sortPinned?: (id: string) => boolean;
-	sortFiles?: (a: string, b: string) => number;
+	sortItems?: (a: string, b: string) => number;
 }
 const order = new Intl.Collator(undefined, {numeric: true});
 const statusOrder = Object.keys(conditions);
 const filename = (path: string) => path.slice(path.lastIndexOf('/') + 1);
+
+export function compareProjects(
+	a: string,
+	b: string,
+	checks: ReadonlyMap<string, ProjectCheck | null>,
+	sort: Page['sort'],
+) {
+	const left = checks.get(a);
+	const right = checks.get(b);
+	if (!left || !right) return Number(!left) - Number(!right) || order.compare(a, b);
+	const difference = sort === 'attention' ? right.attention - left.attention : right.files.length - left.files.length;
+	return difference || order.compare(a, b);
+}
 
 export function compareFiles(a: StoredFile, b: StoredFile, sort: Page['sort']) {
 	if (sort === 'filename') {
@@ -283,12 +303,51 @@ export function indexCheck(check: ProjectCheck | null) {
 	return {...check, matches};
 }
 
+export function verticalMove(index: number, down: boolean, width: number, pageSize: number, total: number) {
+	const offset = index % pageSize;
+	const column = offset % width;
+	const start = index - offset;
+	if (!down) {
+		if (offset >= width) return index - width;
+		if (!start) return -1;
+		const previousRow = start - (pageSize % width || width);
+		return Math.min(previousRow + column, start - 1);
+	}
+	const end = Math.min(start + pageSize, total);
+	if (index - column + width < end) return Math.min(index + width, end - 1);
+	return end === total ? index : Math.min(end + column, total - 1);
+}
+
+function browseIndex(key: string, index: number, pageSize: number, total: number, grid?: HTMLElement) {
+	switch (key) {
+		case 'ArrowDown':
+		case 'ArrowUp': {
+			// Read the live CSS tracks only on vertical moves. The last page may have just one item.
+			const width = grid ? getComputedStyle(grid).gridTemplateColumns.split(' ').length : 1;
+			return verticalMove(index, key === 'ArrowDown', width, pageSize, total);
+		}
+		case 'ArrowLeft':
+		case 'ArrowRight':
+			return grid ? Math.max(0, index + (key === 'ArrowRight' ? 1 : -1)) : undefined;
+		case 'PageUp':
+		case 'PageDown':
+			return Math.max(0, index + (key === 'PageDown' ? pageSize : -pageSize));
+		case 'Home':
+			return 0;
+		case 'End':
+			return total - 1;
+		default:
+			return;
+	}
+}
+
 export function listView({
 	files,
 	state,
 	hint,
 	items,
 	filter,
+	filterResults,
 	projectLabel,
 	matchedFile,
 	onResults,
@@ -296,7 +355,7 @@ export function listView({
 	save,
 	clearFilters,
 	sortPinned,
-	sortFiles,
+	sortItems,
 }: ListOptions) {
 	const fields: [Page['searchIn'], string, string][] = files
 		? [
@@ -344,7 +403,8 @@ export function listView({
 				: matchedFile && state.searchIn === 'all'
 					? 'Combine a project name and words from one saved path.'
 					: 'Match words in any order.';
-		input.title = help + ' Down focuses results. Enter opens the first match. Esc clears the search, then filters.';
+		input.title =
+			help + ' Use arrow keys to browse results. Enter opens the first match. Esc clears the search, then filters.';
 		input.setAttribute('aria-description', input.title);
 	}
 	describeSearch();
@@ -357,7 +417,39 @@ export function listView({
 		'small name-order',
 		'sort',
 	);
-	const controls = group('tools catalog-tools', search, sort);
+	const choices: [Page['sort'], string][] = files
+		? [
+				['name', 'By path'],
+				['filename', 'By filename'],
+				['status', 'By status'],
+				['largest', 'Largest first'],
+				['smallest', 'Smallest first'],
+			]
+		: [
+				['name', 'By name'],
+				['attention', 'Most to review'],
+				['files', 'Most files'],
+			];
+	const sortBy = node('select', files ? 'file-sort' : 'project-sort');
+	sortBy.hidden = !files && !matchedFile;
+	sortBy.setAttribute('aria-label', files ? 'Sort files by' : 'Sort projects by');
+	sortBy.title = files
+		? 'Sort by full path, filename, status or size in the library'
+		: 'Use the last check for counts. Pinned projects stay first. Unknown counts come last in each group.';
+	for (const [value, label] of choices) {
+		const option = node('option', '', label);
+		option.value = value;
+		sortBy.append(option);
+	}
+	if (sortBy.hidden || !choices.some(([value]) => value === state.sort)) state.sort = 'name';
+	sortBy.value = state.sort;
+	sortBy.onchange = () => {
+		const choice = choices[sortBy.selectedIndex];
+		if (!choice) return;
+		state.sort = choice[0];
+		arrange();
+	};
+	const controls = group('tools catalog-tools', search, sortBy, sort);
 	const list = group('row-list ' + (files ? 'file-list' : 'project-list'));
 	const pager = group('pager catalog-pager');
 	const count = node('span', 'count');
@@ -425,25 +517,6 @@ export function listView({
 				),
 			);
 		paginate(pager, state.page, pages, step => focusAt((state.page + step) * pageSize));
-		if (pages > 2) {
-			const page = node('input', 'page-number');
-			page.type = 'number';
-			page.min = '1';
-			page.max = String(pages);
-			page.required = true;
-			page.value = String(state.page + 1);
-			page.setAttribute('aria-label', 'Jump to page');
-			const jump = () => {
-				if (page.reportValidity()) focusAt((page.valueAsNumber - 1) * pageSize);
-			};
-			page.onkeydown = event => {
-				if (event.key === 'Enter' && !event.isComposing) {
-					event.preventDefault();
-					jump();
-				}
-			};
-			pager.append(page, button('Go', jump, 'small'));
-		}
 	}
 	function focusAt(index: number) {
 		if (!matches.length) return;
@@ -484,10 +557,14 @@ export function listView({
 			fileMatches.set(id, {file, query});
 			return true;
 		});
+		if (filterResults) matches = filterResults(matches);
 		// A quick-switcher file choice should land on its full path even when it is
 		// also a suffix of many other names. Keep all other matches available.
 		if (files && terms.length && state.sort === 'name' && matches.length > 1) {
-			const exact = matches.indexOf(state.query);
+			// The switcher puts the escaped label in the search field. Keep raw paths in the result and action callbacks.
+			let exact = matches.indexOf(state.query);
+			if (exact < 0 && state.query.includes('\\u{'))
+				exact = matches.findIndex(file => visiblePath(file) === state.query);
 			if (exact > 0) matches.unshift(...matches.splice(exact, 1));
 		}
 		onResults?.(matches);
@@ -506,8 +583,8 @@ export function listView({
 		ordered.sort((a, b) => {
 			const pinned = sortPinned && Number(sortPinned(b)) - Number(sortPinned(a));
 			if (pinned) return pinned;
-			if (!byName && sortFiles)
-				return state.sort === 'filename' && state.descending ? sortFiles(b, a) : sortFiles(a, b);
+			if (!byName && sortItems)
+				return state.sort === 'filename' && state.descending ? sortItems(b, a) : sortItems(a, b);
 			return state.descending ? order.compare(b, a) : order.compare(a, b);
 		});
 		normalized = undefined;
@@ -534,44 +611,26 @@ export function listView({
 		const searching = event.target === input;
 		const target = event.target;
 		if (!(target instanceof HTMLElement) || (!searching && !target.matches(primary))) return;
-		const index = searching ? start : start + Array.from(list.children).findIndex(row => row.contains(target));
-		switch (event.key) {
-			case 'ArrowRight':
-			case 'ArrowLeft':
-				if (!files || searching) return;
-				if (target.getAttribute('aria-expanded') !== String(event.key === 'ArrowRight')) target.click();
-				break;
-			case 'ArrowDown':
-				focusAt(searching ? start : index + 1);
-				break;
-			case 'ArrowUp':
-				if (!index && !searching) input.focus();
-				else focusAt(searching ? start + Math.min(list.childElementCount, pageSize) - 1 : index - 1);
-				break;
-			case 'PageDown':
-			case 'PageUp':
-				focusAt(index + (event.key === 'PageDown' ? pageSize : -pageSize));
-				break;
-			case 'Home':
-			case 'End':
-				if (searching) return;
-				focusAt(event.key === 'Home' ? 0 : matches.length - 1);
-				break;
-			case 'Escape':
-				if (searching) return;
-				input.focus();
-				break;
-			case 'Enter':
-				if (!searching || !state.query.trim()) return;
-				if (!event.repeat) focusAt(start)?.click();
-				break;
-			default:
-				return;
+		const {key} = event;
+		if (searching && key === 'Enter' && state.query.trim()) {
+			if (!event.repeat) focusAt(start)?.click();
+		} else if (searching && (key === 'ArrowDown' || key === 'ArrowUp')) {
+			focusAt(key === 'ArrowDown' ? start : start + list.childElementCount - 1);
+		} else if (!searching && key === 'Escape') input.focus();
+		else if (!searching && files && (key === 'ArrowLeft' || key === 'ArrowRight')) {
+			if (target.getAttribute('aria-expanded') !== String(key === 'ArrowRight')) target.click();
+		} else {
+			if (searching && key !== 'PageUp' && key !== 'PageDown') return;
+			const index = searching ? start : start + Array.from(list.children).findIndex(row => row.contains(target));
+			const next = browseIndex(key, index, pageSize, matches.length, list.dataset.layout === 'grid' ? list : undefined);
+			if (next === undefined) return;
+			if (next < 0) input.focus();
+			else focusAt(next);
 		}
 		event.preventDefault();
 	};
 	arrange(true);
-	return {controls, list, pager, count: summary, reset, arrange};
+	return {controls, list, pager, count: summary, sortBy, reset};
 }
 
 function folderNavigation(files: readonly string[], state: Page, reset: () => void) {
@@ -600,11 +659,23 @@ function folderNavigation(files: readonly string[], state: Page, reset: () => vo
 		},
 		'browse-folders',
 	);
+	toggle.setAttribute('aria-description', 'Use arrow keys to browse folders and Backspace to go up one level.');
 	panel.onkeydown = event => {
-		if (event.key !== 'Escape' || event.isComposing || event.repeat) return;
-		event.preventDefault();
-		if (expanded) toggle.click();
-		toggle.focus();
+		if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)
+			return;
+		if (event.target instanceof HTMLInputElement) return;
+		if (event.key === 'Escape') {
+			event.preventDefault();
+			if (event.repeat) return;
+			if (expanded) toggle.click();
+			toggle.focus();
+		} else if (event.key === 'Backspace' && state.folder) {
+			event.preventDefault();
+			if (!event.repeat) choose(state.folder.slice(0, state.folder.lastIndexOf('/', state.folder.length - 2) + 1));
+		} else if (event.key === 'ArrowDown' && expanded && event.target instanceof Node && trail.contains(event.target)) {
+			event.preventDefault();
+			focusFolder(children.querySelector('button'));
+		}
 	};
 	function focusFolder(item?: HTMLButtonElement | null) {
 		(item ?? trail.querySelector<HTMLElement>('[aria-current]'))?.focus({preventScroll: true});
@@ -656,6 +727,20 @@ function folderNavigation(files: readonly string[], state: Page, reset: () => vo
 				children.append(item);
 			}
 			if (!names.length) children.append(node('span', 'muted', 'No matching subfolders'));
+			children.onkeydown = event => {
+				if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+				const target = event.target;
+				if (!(target instanceof HTMLButtonElement)) return;
+				const index = page * pageSize + Array.from(children.children).indexOf(target);
+				const requested = browseIndex(event.key, index, pageSize, names.length, children);
+				if (requested === undefined) return;
+				event.preventDefault();
+				if (requested < 0) return focusFolder();
+				const next = Math.min(names.length - 1, requested);
+				const destination = Math.floor(next / pageSize);
+				if (page !== destination) show(destination);
+				focusFolder(children.querySelectorAll('button')[next % pageSize]);
+			};
 			paginate(pager, page, Math.ceil(names.length / pageSize), step => {
 				show(page + step);
 				children.querySelector('button')?.focus();
@@ -671,6 +756,54 @@ function folderNavigation(files: readonly string[], state: Page, reset: () => vo
 	return {toggle, panel, choose, onResults};
 }
 
+// Totals on the status buttons describe all search results. The size and
+// files below them describe just the active status across every page.
+function summarizeFiles(files: readonly string[], byPath: ReadonlyMap<string, StoredFile>, filter = 'all') {
+	const counts = new Map<string, number>();
+	const selected: string[] | undefined = filter === 'all' ? undefined : [];
+	let bytes = 0;
+	let unknown = 0;
+	counts.set('all', files.length);
+	for (const file of files) {
+		const row = byPath.get(file)!;
+		counts.set(row.condition, 1 + (counts.get(row.condition) ?? 0));
+		const conflict = needsChoice(row);
+		if (conflict) counts.set('conflicts', 1 + (counts.get('conflicts') ?? 0));
+		if (selected) {
+			const matches =
+				row.condition === filter ||
+				(filter === 'attention' && row.condition !== 'same') ||
+				(filter === 'conflicts' && conflict);
+			if (!matches) continue;
+			selected.push(file);
+		}
+		if (row.storedBytes === undefined) unknown++;
+		else bytes += row.storedBytes;
+	}
+	counts.set('attention', files.length - (counts.get('same') ?? 0));
+	const total = selected?.length ?? files.length;
+	const volume =
+		unknown === total ? 'Size unavailable' : size(bytes) + (unknown ? ' + ' + unknown + ' unknown' : ' saved');
+	return {counts, selected, volume};
+}
+
+export function matchesScope(row: StoredFile, override: boolean, scope: Page['scope']) {
+	switch (scope) {
+		case 'all':
+			return true;
+		case 'profile':
+			return override;
+		case 'shared':
+			return !override;
+		case 'private':
+			return !override && row.linked === false;
+		case 'linked':
+			return !override && row.linked === true;
+		default:
+			return !override && row.linked === true && row.linkChange === scope;
+	}
+}
+
 export function fileBrowser(
 	rows: StoredFile[],
 	profile: ProfileView,
@@ -683,50 +816,88 @@ export function fileBrowser(
 		link?: (action: 'share' | 'detach' | 'sync', file: string) => void;
 		full: () => void;
 		clearFilters: () => void;
+		onFilter?: (files: readonly string[] | undefined) => void;
 	},
 ) {
 	const overrides = new Set(profile.overrides);
 	const shared = new Set(profile.shared);
 	const active = profile.profiles.some(p => p.active);
-	const map = new Map(rows.map(row => [row.file, row]));
-	const counts = new Map<FileCondition, number>();
-	for (const row of rows) counts.set(row.condition, 1 + (counts.get(row.condition) ?? 0));
+	const map = new Map<string, StoredFile>();
+	const availableScopes = new Set<string>();
+	let limited = false;
+	for (const row of rows) {
+		map.set(row.file, row);
+		if (row.linked) {
+			availableScopes.add('linked');
+			if (row.linkChange) availableScopes.add(row.linkChange);
+		} else if (row.linked === false) availableScopes.add('private');
+		limited ||= row.condition === 'unchecked' || missingDirection(row);
+	}
+	const items = [...map.keys()];
+	const overview = summarizeFiles(items, map);
+	const {counts} = overview;
 	const filters: FilterOption[] = [['all', 'All files', rows.length]];
-	const attention = rows.length - (counts.get('same') ?? 0);
+	const attention = counts.get('attention');
 	if (attention) filters.push(['attention', 'Needs review', attention]);
-	const links = rows.filter(row => row.linked).length;
-	const conflicts = rows.filter(needsChoice).length;
-	if (links) filters.push(['linked', 'Linked', links]);
+	const conflicts = counts.get('conflicts');
 	if (conflicts) filters.push(['conflicts', 'Needs a choice', conflicts]);
 	for (const condition of Object.keys(conditions) as FileCondition[]) {
 		const n = counts.get(condition);
 		if (n) filters.push([condition, conditions[condition].label, n]);
 	}
 	if (!filters.some(([id]) => id === state.filter)) state.filter = 'all';
-	if (!active) state.scope = 'all';
-	const items = rows.map(row => row.file);
+	const scopes: [Page['scope'], string][] = [['all', 'All scopes']];
+	if (active)
+		scopes.push(
+			['profile', actions.link ? 'Profile · ' + profile.current : profile.current],
+			['shared', actions.link ? 'Base files' : 'Shared'],
+		);
+	if (actions.link) {
+		// Keep a selected scope even when empty so a recheck cannot reveal private filenames.
+		const linked = availableScopes.has('linked');
+		for (const [scope, title] of [
+			['linked', 'Linked'],
+			['private', 'Private'],
+			['local', 'Local edits'],
+			['incoming', 'Incoming'],
+			['match', 'Match found'],
+		] as const) {
+			if (state.scope === scope || (linked && availableScopes.has(scope))) scopes.push([scope, title]);
+		}
+	}
+	if (!scopes.some(([value]) => value === state.scope)) state.scope = 'all';
 	const folders = folderNavigation(items, state, () => browser.reset());
+	const tabs = filterTabs(state, 'Filter by local file status', filters, () => browser.reset());
+	const badges = tabs.querySelectorAll('button span');
+	const volume = node('span', 'file-volume muted');
+	volume.title =
+		'Library size of all matching files across pages. Tracked and unavailable files have no reported size.';
 	const browser = listView({
 		files: true,
 		state,
 		hint,
 		items,
 		clearFilters: actions.clearFilters,
-		...(folders && {onResults: folders.onResults}),
 		save,
-		sortFiles: (a, b) => compareFiles(map.get(a)!, map.get(b)!, state.sort),
-		filter: file => {
-			const row = map.get(file)!;
-			const matches =
-				state.filter === 'all' ||
-				(state.filter === 'attention'
-					? row.condition !== 'same'
-					: state.filter === 'linked'
-						? row.linked === true
-						: state.filter === 'conflicts'
-							? needsChoice(row)
-							: row.condition === state.filter);
-			return matches && (state.scope === 'all' || overrides.has(file) === (state.scope === 'profile'));
+		sortItems: (a, b) => compareFiles(map.get(a)!, map.get(b)!, state.sort),
+		filter: file => state.scope === 'all' || matchesScope(map.get(file)!, overrides.has(file), state.scope),
+		filterResults: matches => {
+			const available =
+				matches.length === items.length && state.filter === 'all'
+					? overview
+					: summarizeFiles(matches, map, state.filter);
+			badges.forEach((badge, i) => {
+				const value = String(available.counts.get(filters[i]![0]) ?? 0);
+				if (badge.textContent !== value) badge.textContent = value;
+			});
+			const shown = available.selected ?? matches;
+			volume.hidden = !shown.length;
+			volume.textContent = available.volume;
+			return shown;
+		},
+		onResults: matches => {
+			folders?.onResults(matches);
+			actions.onFilter?.(hasListFilters(state) ? matches : undefined);
 		},
 		render: file => {
 			const info = map.get(file)!;
@@ -734,8 +905,11 @@ export function fileBrowser(
 			const original = override ? profile.current : actions.link ? (info.linked ? 'Linked' : 'Private') : 'Shared';
 			const label = visiblePath(file);
 			const {condition, localBytes, storedBytes} = info;
-			const details =
-				info.linkChange && condition !== 'missing' ? linkedChanges[info.linkChange] : conditions[condition];
+			const details = missingDirection(info)
+				? {...conditions.different, description: 'Sizes differ. Use Check all sizes to see which copy changed.'}
+				: info.linkChange && condition !== 'missing'
+					? linkedChanges[info.linkChange]
+					: conditions[condition];
 			const status = group(
 				'file-condition ' + (needsChoice(info) ? 'conflict' : condition),
 				icon(details.glyph),
@@ -848,57 +1022,33 @@ export function fileBrowser(
 			return {row};
 		},
 	});
-	if (folders) browser.controls.insertBefore(folders.toggle, browser.controls.lastChild);
-	if (active) {
+	browser.count.firstChild?.after(volume);
+	if (folders) browser.sortBy.before(folders.toggle);
+	if (scopes.length > 1) {
 		const scope = node('select', 'scope-filter');
-		scope.setAttribute('aria-label', 'Filter by profile scope');
-		for (const [value, label] of [
-			['all', 'All scopes'],
-			['profile', profile.current],
-			['shared', actions.link ? 'Base files' : 'Shared'],
-		] as const) {
+		scope.setAttribute('aria-label', 'Filter by file scope or linked change');
+		for (const [value, label] of scopes) {
 			const option = node('option', '', label);
 			option.value = value;
 			scope.append(option);
 		}
 		scope.value = state.scope;
 		scope.onchange = () => {
-			state.scope = scope.value;
+			const selected = scopes[scope.selectedIndex];
+			if (!selected) return;
+			state.scope = selected[0];
 			browser.reset();
 		};
-		browser.controls.insertBefore(scope, browser.controls.lastChild);
+		browser.sortBy.before(scope);
 	}
-	const sort = node('select', 'file-sort');
-	sort.setAttribute('aria-label', 'Sort files by');
-	for (const [value, label] of [
-		['name', 'By path'],
-		['filename', 'By filename'],
-		['status', 'By status'],
-		['largest', 'Largest first'],
-		['smallest', 'Smallest first'],
-	] as const) {
-		const option = node('option', '', label);
-		option.value = value;
-		sort.append(option);
-	}
-	sort.value = state.sort;
-	sort.title = 'Sort by full path, filename, status or size in the library';
-	sort.onchange = () => {
-		const value = sort.value;
-		if (value === 'name' || value === 'filename' || value === 'status' || value === 'largest' || value === 'smallest') {
-			state.sort = value;
-			browser.arrange();
-		}
-	};
-	browser.controls.insertBefore(sort, browser.controls.lastChild);
 	const head = group(
 		'section-head files-head',
 		group('section-title', node('h2', '', 'Stored files'), browser.count),
 		browser.controls,
 	);
-	const result = [head, filterTabs(state, 'Filter by local file status', filters, browser.reset)];
+	const result = [head, tabs];
 	if (folders) result.push(folders.panel);
-	if (counts.has('unchecked'))
+	if (limited)
 		result.push(
 			group(
 				'limited-check',

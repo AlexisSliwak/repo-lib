@@ -3,6 +3,7 @@ import {GitCommandError} from '../src/core/git.js';
 import {CancelledError} from '../src/core/errors.js';
 import {workflowFailure} from '../src/ui/workflow-failure.js';
 import type {VaultKeyring} from '../src/core/vault-keyring.js';
+import {record} from './preferences.js';
 import {
 	lockedWorkspace,
 	type Answer,
@@ -15,6 +16,7 @@ import {
 } from './contracts.js';
 
 type Binding = Pick<Workspace, 'libraryRoot' | 'worktreeRoot' | 'vault'>;
+class EditEntries extends Error {}
 export function sameBinding(a: Binding | null, b: Binding | null) {
 	return (
 		a?.libraryRoot === b?.libraryRoot &&
@@ -121,6 +123,17 @@ export class Operations {
 		const pending = this.prompt;
 		if (!pending || pending.question.id !== id) return false;
 		const q = pending.question;
+		if (
+			q.canEdit &&
+			record(value) &&
+			Object.keys(value).length === 1 &&
+			Object.hasOwn(value, 'edit') &&
+			value.edit === true
+		) {
+			this.prompt = undefined;
+			pending.reject(new EditEntries());
+			return true;
+		}
 		if (q.kind === 'review') {
 			if (value !== false && !isReviewSelection(q.plan, value)) return false;
 		} else if (q.kind === 'confirm') {
@@ -148,7 +161,7 @@ export class Operations {
 		return this.completion;
 	}
 
-	run(work: (ui: WorkflowUi) => Promise<Omit<Outcome, 'status'>>, quiet = false): Promise<Outcome> {
+	run(work: (ui: WorkflowUi, editing: boolean) => Promise<Omit<Outcome, 'status'>>, quiet = false): Promise<Outcome> {
 		if (this.active) throw new Error('Another operation is already running.');
 		this.forgetComparison();
 		const controller = new AbortController();
@@ -202,9 +215,20 @@ export class Operations {
 				signal.throwIfAborted();
 				if (this.previewController) await this.previewFinished;
 				signal.throwIfAborted();
-				const data = await work(ui);
-				signal.throwIfAborted();
-				return {status: 'completed', ...data};
+				let editing = false;
+				for (;;) {
+					signal.throwIfAborted();
+					try {
+						const data = await work(ui, editing);
+						signal.throwIfAborted();
+						return {status: 'completed', ...data};
+					} catch (error) {
+						// Let the abandoned attempt unwind before opening a fresh form.
+						// A cancellation or cleanup error must still end the operation.
+						if (!(error instanceof EditEntries)) throw error;
+						editing = true;
+					}
+				}
 			} catch (error) {
 				this.forgetComparison();
 				if (!signal.aborted && error instanceof GitCommandError) {

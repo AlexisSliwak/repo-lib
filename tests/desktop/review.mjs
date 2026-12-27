@@ -36,9 +36,35 @@ export async function checkReview({scratch, win, run, until, click}) {
 		await run(`{ const e=document.querySelector('.diff-filter'); e.focus(); e.value=${JSON.stringify(value)};
 			e.dispatchEvent(new Event('input')); }`);
 	};
+	const chooseKind = async value => {
+		await run(`{ const e=document.querySelector('.review-kind'); e.focus(); e.value=${JSON.stringify(value)};
+			e.dispatchEvent(new Event('change')); }`);
+	};
+	const findText = async value => {
+		await run(`{ const e=document.querySelector('.diff-search input'); e.focus(); e.value=${JSON.stringify(value)};
+			e.dispatchEvent(new Event('input')); }`);
+	};
+	const matched = () =>
+		run(`(() => {
+		const panel = document.querySelector('.diff-content').getBoundingClientRect();
+		const marked = document.querySelector('.diff-code mark');
+		const bounds = marked?.getBoundingClientRect();
+		return [document.querySelector('.diff-match-count').textContent, marked?.parentNode.textContent,
+			!!bounds && bounds.top >= panel.top - 1 && bounds.bottom <= panel.bottom + 1];
+	})()`);
+	const cleanSearch = async () => {
+		assert.deepEqual(
+			await run(`[document.querySelector('.diff-search').hidden, document.querySelector('.diff-search input').value,
+				!!document.querySelector('.diff-code mark'), document.querySelector('.diff-match-count').textContent]`),
+			[true, '', false, ''],
+		);
+	};
 	const key = async (key, shiftKey = false) =>
 		run(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
 			${JSON.stringify({key, shiftKey, bubbles: true, cancelable: true})}))`);
+	const findShortcut = () =>
+		run(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
+		{key: 'f', bubbles: true, cancelable: true, ${process.platform === 'darwin' ? 'metaKey' : 'ctrlKey'}: true}))`);
 	const selected = async n => {
 		assert.equal(await run("document.querySelector('.selection-count').textContent"), n + ' of 55 selected');
 	};
@@ -85,6 +111,27 @@ export async function checkReview({scratch, win, run, until, click}) {
 	await checkPosition(3);
 	await click('Next change');
 	await checkPosition(1);
+	assert.equal(await findShortcut(), false);
+	assert.equal(await run("document.activeElement.matches('.diff-search input')"), true);
+	await findText('setting-1500=');
+	assert.deepEqual(await matched(), ['No matches', undefined, false]);
+	await findText('setting-5001=');
+	assert.deepEqual(await matched(), ['1 / 1', 'setting-5001=original', true]);
+	assert.equal(await run("document.querySelectorAll('.diff-pair mark').length"), 2);
+	await findText('=UPDATED');
+	assert.deepEqual(await matched(), ['1 / 3', 'setting-2=updated', true]);
+	await key('Enter', true);
+	assert.deepEqual(await matched(), ['3 / 3', 'setting-10036=updated', true]);
+	await click('Unified', '.diff-layout button');
+	assert.deepEqual(await matched(), ['3 / 3', 'setting-10036=updated', true]);
+	await click('Next match');
+	assert.deepEqual(await matched(), ['1 / 3', 'setting-2=updated', true]);
+	await run("document.querySelector('.diff-search input').focus()");
+	await key('Enter');
+	assert.deepEqual(await matched(), ['2 / 3', 'setting-5000=updated', true]);
+	await key('Escape');
+	await cleanSearch();
+	assert.equal(await run("document.activeElement.matches('button[data-dialog-find]')"), true);
 	await click('Review restore', '.comparison button');
 	await until("!!document.querySelector('.review-panel .focused-file')");
 	await selected(1);
@@ -105,6 +152,37 @@ export async function checkReview({scratch, win, run, until, click}) {
 
 	await click('Restore');
 	await until("document.querySelectorAll('.review-group').length === 3");
+	await selected(55);
+	assert.equal(await findShortcut(), false);
+	assert.equal(await run("document.activeElement.matches('.diff-filter')"), true);
+	await chooseKind('Overwrite in worktree');
+	assert.deepEqual(await run("Array.from(document.querySelectorAll('.diff-file'), el => el.textContent)"), [file]);
+	assert.equal(await run("document.querySelector('.hidden-selection').textContent"), '54 selected out of view');
+	await click(file, '.diff-file');
+	await until("!!document.querySelector('.diff-code')");
+	assert.equal(await findShortcut(), false);
+	assert.equal(await run("document.activeElement.matches('.diff-search input')"), true);
+	await findText('=updated');
+	assert.deepEqual(await matched(), ['1 / 3', 'setting-2=updated', true]);
+	await chooseKind('Remove from library · now tracked by Git');
+	await cleanSearch();
+	assert.equal(await run("!!document.querySelector('.diff-code')"), false);
+	assert.deepEqual(await run("Array.from(document.querySelectorAll('.diff-file'), el => el.textContent)"), [
+		'batch-tracked.txt',
+	]);
+	await filter('batch-config');
+	assert.equal(await run("document.querySelector('.review-bulk input').disabled"), true);
+	await key('Escape');
+	await run("document.querySelector('.review-bulk input').click()");
+	await selected(54);
+	await click('Show selected');
+	assert.deepEqual(
+		await run(`[document.querySelector('.review-kind').value, document.querySelector('.diff-filter').value,
+			!!document.querySelector('.diff-file.remove'), document.querySelectorAll('.review-group').length]`),
+		['', '', false, 2],
+	);
+	await click('Show all');
+	await run("document.querySelector('.review-bulk input').click()");
 	await selected(55);
 	// Moving focus never reads a file or changes a checkmark, even across pages and actions.
 	await run("document.querySelector('.diff-filter').focus()");
@@ -129,8 +207,13 @@ export async function checkReview({scratch, win, run, until, click}) {
 	await click(file, '.diff-file');
 	await until("document.querySelectorAll('.review-panel .diff-hunk').length===3");
 	await previewing(file, 54);
+	await click('Find in displayed lines');
+	await findText('updated');
+	await key('F8');
+	await previewing(file, 54);
 	await click('Previous file');
 	await previewing('unrelated.txt', 53);
+	await cleanSearch();
 	assert.equal(await run("document.querySelector('dialog .pager span').textContent"), '2 / 2');
 	await key('F8');
 	await previewing(file, 54);
@@ -268,8 +351,99 @@ export async function checkReview({scratch, win, run, until, click}) {
 		await assert.rejects(readFile(path.join(local, omitted)), {code: 'ENOENT'});
 	await until("!document.querySelector('dialog[open]') && !document.querySelector('#refresh').disabled");
 	await checkPreviewRace(run);
+	await checkReviewPageJump(run);
 	await checkSelectiveBulk(run);
+	await checkProfileFilters(run);
+	await checkBrowserLimit(run);
+	await checkVisibleText(run);
 	console.log('Verified scoped selections across pages and navigation through private file changes.');
+}
+
+async function checkVisibleText(run) {
+	const result = await run(String.raw`(async () => {
+		const {openComparison} = await import('./review.js');
+		openComparison('sample', 'Shared', 'Unified', async () => ({
+			kind:'text', before:'<b>\u202e value  \r\n', after:'<b>\u202e value \nnew', beforeBytes:16, afterBytes:17
+		}), () => {}, () => {});
+		await new Promise(requestAnimationFrame);
+		const host = document.querySelector('.comparison');
+		const find = selector => host.querySelector(selector);
+		try {
+			find('[data-dialog-find]').click();
+			const search = value => {
+				const input = find('.diff-search input');
+				input.value = value;
+				input.dispatchEvent(new Event('input'));
+				return find('.diff-match-count').textContent;
+			};
+			const escaped = [search('\\u{202e}'), find('mark')?.textContent, !!find('.diff-code b')];
+			const space = [search('e  '), find('mark .trailing-space')?.textContent, find('.remove .line-ending')?.textContent];
+			const annotations = [search('CRLF'), search('No final newline'), search('@@')];
+			return {escaped, space, annotations, final: find('.diff-line.add:last-child .line-ending')?.textContent};
+		} finally {
+			find('[aria-label="Close comparison"]').click();
+		}
+	})()`);
+	assert.deepEqual(result, {
+		escaped: ['1 / 2', '\\u{202e}', false],
+		space: ['1 / 1', '  ', 'CRLF'],
+		annotations: ['No matches', 'No matches', 'No matches'],
+		final: 'No final newline',
+	});
+}
+
+async function checkReviewPageJump(run) {
+	const result = await run(`(async () => {
+		const {reviewPanel} = await import('./review.js');
+		const replace = Array.from({length: 117}, (_, i) => 'item-' + i);
+		const plan = {direction:'restore', sourceRoot:'saved', destinationRoot:'local', create:[], removeFromLibrary:[],
+			replace, linkedFiles:['item-100'], atRisk:['item-100']};
+		const reads = [];
+		const review = reviewPanel(plan, async file => {
+			reads.push(file);
+			return {kind:'unavailable'};
+		}, () => {}, {layout:'Unified', selectAll:false});
+		const dialog = document.createElement('dialog');
+		dialog.append(review.panel);
+		document.body.append(dialog);
+		try {
+			dialog.showModal();
+			const find = selector => dialog.querySelector(selector);
+			const field = find('.page-number');
+			const key = (key, extra = {}) => field.dispatchEvent(new KeyboardEvent('keydown',
+				{key, bubbles:true, cancelable:true, ...extra}));
+			let escaped = 0;
+			dialog.onkeydown = () => escaped++;
+			find('.review-paths input').click();
+			field.focus();
+			const invalid = ['', '0', '4', '1.5'].every(value => {
+				field.value = value;
+				return !key('Enter') && field === document.activeElement && find('.pager span').textContent === '1 / 3';
+			});
+			const reset = [key('Escape'), field.value, dialog.open];
+			field.value = '3';
+			const ignored = [{repeat:true}, {isComposing:true}, {ctrlKey:true}].every(extra =>
+				!key('Enter', extra) && field.isConnected);
+			const moved = [key('Enter'), document.activeElement.value, document.activeElement.checked,
+				find('.pager span').textContent, review.selectedFiles(), dialog.open];
+			find('.page-number').value = '1';
+			find('.page-jump button').click();
+			const back = [document.activeElement.value, document.activeElement.checked, review.selectedFiles()];
+			return {invalid, reset, ignored, moved, back, escaped, reads};
+		} finally {
+			dialog.close();
+			dialog.remove();
+		}
+	})()`);
+	assert.deepEqual(result, {
+		invalid: true,
+		reset: [false, '1', true],
+		ignored: true,
+		moved: [false, 'item-100', false, '3 / 3', ['item-0'], true],
+		back: ['item-0', true, ['item-0']],
+		escaped: 0,
+		reads: [],
+	});
 }
 
 async function checkSelectiveBulk(run) {
@@ -277,7 +451,7 @@ async function checkSelectiveBulk(run) {
 		const {reviewPanel} = await import(new URL('./review.js', document.baseURI).href);
 		const changes = Array.from({length:51},(_,i) => 'item-' + i);
 		const plan = {direction:'restore',sourceRoot:'saved',destinationRoot:'local',create:['new'],removeFromLibrary:[],
-			replace:changes,linkedFiles:['item-1','item-50'],atRisk:['item-1','item-50']};
+			replace:changes,linkedFiles:['item-1','item-10','item-50'],atRisk:['item-1','item-50']};
 		const review = reviewPanel(plan, async()=>({kind:'unavailable'}),()=>{},{layout:'Unified',selectAll:false});
 		const host = document.createElement('dialog');
 		host.append(review.panel);
@@ -300,7 +474,19 @@ async function checkSelectiveBulk(run) {
 			const filter = host.querySelector('.diff-filter');
 			filter.value='item-50';
 			filter.dispatchEvent(new Event('input'));
-			return {selected,cleared,grouped,manualOnly,individual:bulk.disabled};
+			const individual = bulk.disabled;
+			filter.value='';
+			const choose = kind => {
+				const select = host.querySelector('.review-kind');
+				select.value = kind;
+				select.dispatchEvent(new Event('change'));
+				return Array.from(host.querySelectorAll('.review-paths input'), box => box.value);
+			};
+			const warnings = choose('warnings');
+			const disabled = [bulk.disabled, host.querySelector('.review-heading input').disabled];
+			const linked = choose('linked');
+			bulk.click();
+			return {selected,cleared,grouped,manualOnly,individual,warnings,disabled,linked,afterLinked:state()};
 		} finally {
 			host.close();
 			host.remove();
@@ -312,7 +498,82 @@ async function checkSelectiveBulk(run) {
 		grouped: [50, true, false],
 		manualOnly: [1, true, false],
 		individual: true,
+		warnings: ['item-1', 'item-50'],
+		disabled: [true, true],
+		linked: ['item-1', 'item-10', 'item-50'],
+		afterLinked: [2, true, false],
 	});
+}
+
+async function checkBrowserLimit(run) {
+	const result = await run(`(async () => {
+		const {reviewPanel} = await import('./review.js');
+		const missing = Array.from({length: 52}, (_, index) => 'file-' + index);
+		const replace = ['different', 'profile', 'moved', 'linked', 'detached', 'just-linked', 'appeared', 'outside'];
+		const plan = {
+			direction: 'restore', sourceRoot: 'saved', destinationRoot: 'local', create: missing, replace,
+			removeFromLibrary: ['tracked'], linkedFiles: ['linked', 'just-linked'], atRisk: ['linked'],
+			copyProfiles: {profile: 'active', moved: 'new-id'}
+		};
+		const files = [...missing, ...replace.slice(0, -1), 'tracked'];
+		const rows = files.map(file => ({
+			file, linked: file === 'linked' || file === 'detached',
+			condition: missing.includes(file) || file === 'appeared' ? 'missing' : file === 'tracked' ? 'tracked' : 'different'
+		}));
+		const profile = {profiles: [{active: true, id: 'active'}], overrides: ['profile', 'moved']};
+		const create = selectAll => reviewPanel(plan, () => {throw new Error('Unexpected preview')}, () => {},
+			{layout:'Unified', selectAll}, undefined, {files, rows, profile});
+		const host = document.createElement('dialog');
+		document.body.append(host);
+		try {
+			const first = create(true);
+			host.append(first.panel);
+			host.showModal();
+			first.panel.querySelector('input[value="file-2"]').click();
+			first.panel.querySelector('.browser-notice button').click();
+			const none = create(false);
+			host.replaceChildren(none.panel);
+			none.panel.querySelector('.browser-notice button').click();
+			const initiallyEmpty = none.selectedFiles();
+			none.panel.querySelector('.review-bulk input').click();
+			return {limited: first.selectedFiles(), initiallyEmpty, bulk: none.selectedFiles(),
+				manual: none.panel.querySelector('input[value="linked"]').checked};
+		} finally {
+			host.close();
+			host.remove();
+		}
+	})()`);
+	const expected = [...Array.from({length: 52}, (_, index) => 'file-' + index), 'different', 'profile'];
+	assert.deepEqual(
+		result.limited,
+		expected.filter(file => file !== 'file-2'),
+	);
+	assert.deepEqual(result.initiallyEmpty, []);
+	assert.deepEqual(result.bulk, expected);
+	assert.equal(result.manual, false);
+}
+
+async function checkProfileFilters(run) {
+	const result = await run(`(async () => {
+		const {reviewPanel} = await import('./review.js');
+		const plan = {direction:'restore', sourceRoot:'saved', destinationRoot:'local',
+			create:['new'], replace:['different'], removeFromLibrary:[], removeFromWorktree:['old'],
+			profileChange:{operation:'switch', explanation:'Switch all three together', label:'Switch profile'}};
+		const reads = [];
+		const review = reviewPanel(plan, async file => {
+			reads.push(file);
+			return {kind:'unavailable'};
+		}, () => {}, {layout:'Unified', selectAll:false});
+		const kind = review.panel.querySelector('.review-kind');
+		kind.selectedIndex = kind.options.length - 1;
+		kind.dispatchEvent(new Event('change'));
+		return {
+			visible:Array.from(review.panel.querySelectorAll('.diff-file'), e => e.textContent),
+			checks:review.panel.querySelectorAll('input[type=checkbox]').length,
+			reads, selected:review.selectedFiles()
+		};
+	})()`);
+	assert.deepEqual(result, {visible: ['old'], checks: 0, reads: [], selected: ['new', 'different', 'old']});
 }
 
 // Exercise an out-of-order response deterministically without a live workspace or an IPC timing race.

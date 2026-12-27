@@ -1,12 +1,15 @@
 ## In this nightly
 
-- Run `repo-lib vault verify` or choose **Encryption → Verify saved files** to check an encrypted workspace, including inactive profiles. In a backup review, expand **Included files** to see names, scopes and sizes before confirming.
-- Focus `repo-lib status` with `--linked` or `--changed`. Add `--check` to return exit code 3 for differences or incomplete comparisons. Type to filter terminal choices, including `repo-lib vault join --pick`. For back-to-back confirmations, press Space then Y to approve the next review.
-- Filter projects and choose **Check matches** to check that group across pages. Browse folders, search just filenames and use **Needs review** in the quick switcher.
+- Run `repo-lib status --path config --summary --check` for counts without filenames. Repeat `--path` to combine files and folders in `status` or `list`. With `--check`, differences and incomplete comparisons return exit code 3. You can still narrow the report with `--linked` or `--changed`.
+- Type words in any order to filter terminal choices. Use Ctrl+Left or Ctrl+Right to edit a path by component and Ctrl+W to remove the previous word. For back-to-back confirmations, press Space then Y to approve the next review.
+- Sort projects by **Most to review** or **Most files**. Filter and choose **Check matches** across pages. Jump to a page by number, browse folders with the keyboard and use **Back** and **Forward** to return to a search.
+- Search the displayed comparison with **Ctrl/Cmd+F**. In a Refresh or Restore review, **Limit to matches** unchecks changes outside your filtered file list, including tracked cleanup. Use **Show selected** before applying.
 - In a review, use **F8** and **Shift+F8** to move between matching previews. Shift-click or Shift+Space extends a selection within one group and page. Group and range selection leave linked overwrites with a warning for individual review.
 - **Resume the last view** can return to an encrypted project after you unlock it at startup. Private previews and searches stay closed.
-- Find a result in **Session activity** by project, warning or file outcome. Use **Changed** to find customized settings and search the running and offered release notes separately.
-- **Repository settings** shows commits ahead or behind the locally known upstream without fetching. Filter long remote lists by name or URL.
+- Use **Edit entries** before approving a form to correct text and review the new choices. Find workspaces by folder or storage type, search for customized projects in Preferences and use **Find by key** to identify a shortcut.
+- Filter **Session activity** by operation or file result. Press Enter to reveal a matching path. Search the local diagnostic log and read matching release notes in context.
+- **Repository settings** distinguishes the branch remote from the approved restore source. Filter fetch URLs or choose **Check and restore…** to start a fresh review. Opening settings stays offline.
+- Run `repo-lib vault verify` or choose **Verify saved files** in **Encryption** or **Backups**. Filter **Included files** by project and scope before confirming a backup. The transfer still includes the entire reviewed inventory.
 
 - Choose **Encryption** or run `repo-lib vault --help` to create or link an encrypted library. **Encrypt library…** verifies a new copy of an existing plaintext workspace. Protect the original, which stays unencrypted.
 - **Share with worktrees** offers one saved base file. Use **Join shared file…** in each project that needs it. **Detach** keeps an independent copy. Linking a worktree alone shares no files. Anyone with the library passphrase can decrypt the entire library.

@@ -22,6 +22,50 @@ export async function checkSettings({run, click, until, key, select, saved, shot
 	// Changing both project overrides must leave the global defaults alone.
 	assert.match(await customized(), /Customized/u);
 	await select('review-layout', 'Unified');
+	// Browsing a filtered list is read-only until an explicit choice changes the scope.
+	const projects = () => run("document.querySelector('#review-project-matches').innerText");
+	const browse = async () => {
+		await run("{const el=document.querySelector('#review-projects summary');el.focus();el.click();}");
+		await until("document.activeElement.id==='review-project-filter'");
+	};
+	await browse();
+	await type('FIELD notes');
+	assert.match(await projects(), /field-notes/u);
+	assert.doesNotMatch(await projects(), /second-project/u);
+	assert.equal(await value('review-scope'), 'second-project');
+	await click('Show customized projects');
+	assert.doesNotMatch(await projects(), /field-notes/u);
+	await type('unknown-project');
+	await press('Enter');
+	assert.equal(await value('review-scope'), 'second-project');
+	assert.match(await projects(), /No matching projects/u);
+	await type('PROJECT second');
+	assert.match(await projects(), /second-project/u);
+	assert.match(await projects(), /Unified.*All files/u);
+	await shot('review-projects');
+	await press('ArrowDown');
+	assert.equal(await run("!!document.activeElement.closest('#review-project-matches')"), true);
+	await press('Escape');
+	assert.equal(await focus(), 'review-project-filter');
+	assert.equal(await value('review-project-filter'), 'PROJECT second');
+	await press('Escape');
+	assert.equal(await value('review-project-filter'), '');
+	await type('field-notes');
+	await press('Enter');
+	assert.equal(await focus(), 'review-scope');
+	assert.equal(await value('review-scope'), 'field-notes');
+	assert.equal(await value('review-selection'), '');
+	await key('f');
+	await type('find project overrides');
+	await press('Enter');
+	assert.equal(await focus(), 'review-project-filter');
+	await click('Show customized projects');
+	assert.match(await projects(), /second-project/u);
+	assert.doesNotMatch(await projects(), /field-notes/u);
+	await press('Enter');
+	assert.equal(await value('review-scope'), 'second-project');
+	assert.equal(await value('review-layout'), 'Unified');
+	assert.equal(await value('review-selection'), 'all');
 	// Browse section headings without visiting them or losing the selected project.
 	await run("document.querySelector('.settings-tab[aria-pressed=true]').focus()");
 	await press('ArrowLeft');
@@ -53,6 +97,12 @@ export async function checkSettings({run, click, until, key, select, saved, shot
 	assert.equal(await value('review-layout'), '');
 	assert.equal(await value('review-selection'), 'all');
 	assert.match(await customized(), /Customized/u);
+	await browse();
+	await type('second');
+	assert.match(await projects(), /Side by side \(global\).*All files/u);
+	await press('Escape');
+	await press('Escape');
+	assert.equal(await run("document.querySelector('#review-projects').open"), false);
 	await select('review-layout', 'Unified');
 	await key('f');
 	assert.equal(await focus(), 'find-setting');
@@ -79,6 +129,11 @@ export async function checkSettings({run, click, until, key, select, saved, shot
 	await click('Use global defaults');
 	await saved();
 	assert.doesNotMatch(await customized(), /Customized/u);
+	await browse();
+	await click('Show customized projects');
+	assert.doesNotMatch(await projects(), /second-project/u);
+	await press('Escape');
+	await press('Escape');
 	assert.equal(await value('review-layout'), '');
 	assert.equal(await value('review-selection'), '');
 	assert.equal(
@@ -89,6 +144,15 @@ export async function checkSettings({run, click, until, key, select, saved, shot
 		await run("document.querySelector('#review-selection').selectedOptions[0].textContent"),
 		'Default · None',
 	);
+	// An explicit override still belongs in Customized when it matches the global choice.
+	await select('review-selection', 'none');
+	await browse();
+	await click('Show customized projects');
+	assert.match(await projects(), /second-project/u);
+	assert.match(await projects(), /Side by side \(global\) · None/u);
+	assert.doesNotMatch(await projects(), /None \(global\)/u);
+	await press('Escape');
+	await press('Escape');
 	await select('review-selection', 'all');
 	assert.match(await customized(), /Customized/u);
 
@@ -141,6 +205,25 @@ export async function checkSettings({run, click, until, key, select, saved, shot
 	await type('PROFILES');
 	assert.match(await run("document.querySelector('#running-notes-content').innerText"), /profiles/iu);
 	assert.doesNotMatch(await run("document.querySelector('#running-notes-content').innerText"), /passphrase/u);
+	await press('Enter');
+	assert.equal(await focus(), 'running-notes-filter');
+	assert.match(
+		await run("document.querySelector('#running-notes-content mark[aria-current]').textContent"),
+		/profiles/iu,
+	);
+	assert.match(await run("document.querySelector('#running-notes-content').innerText"), /passphrase/u);
+	await press('Escape');
+	assert.equal(await run("document.querySelector('#running-notes-context').hidden"), true);
+	assert.equal(await run("document.querySelectorAll('#running-notes-content mark').length"), 0);
+	await type('passphrase');
+	await click('Show context');
+	assert.match(
+		await run("document.querySelector('#running-notes-content mark[aria-current]').textContent"),
+		/passphrase/u,
+	);
+	await click('Show context');
+	assert.doesNotMatch(await run("document.querySelector('#running-notes-content').innerText"), /profiles/iu);
+	await run("document.querySelector('#running-notes-filter').focus()");
 	await press('Escape');
 	assert.equal(await value('running-notes-filter'), '');
 	assert.ok(await run("document.querySelectorAll('#running-notes-content li').length > 1"));
@@ -156,6 +239,36 @@ export async function checkSettings({run, click, until, key, select, saved, shot
 	await type('keyboard reload');
 	await press('Enter');
 	assert.equal(await focus(), 'key-reload');
+	const identify = async () => {
+		await click('Find by key');
+		assert.equal(await focus(), 'find-by-key');
+		assert.equal(await run("document.activeElement.getAttribute('aria-pressed')"), 'true');
+	};
+	const keyMessage = () => run("document.querySelector('.preference-status').textContent");
+	// The lookup consumes the key without dispatching the command or arming the editor.
+	await identify();
+	await key('k');
+	assert.equal(await focus(), 'key-quick');
+	assert.equal(await run("!!document.querySelector('dialog[open], [data-listening]')"), false);
+	assert.match(await keyMessage(), /Quick switcher/u);
+	await identify();
+	await press('/');
+	assert.equal(await focus(), 'key-find');
+	await identify();
+	await key('b');
+	assert.match(await keyMessage(), /unassigned/u);
+	assert.equal(await focus(), 'find-by-key');
+	await key('z');
+	assert.match(await keyMessage(), /reserved/u);
+	await press('Escape');
+	assert.equal(await run("document.activeElement.getAttribute('aria-pressed')"), 'false');
+	await identify();
+	await run("document.querySelector('#find-setting').focus()");
+	assert.equal(await run("document.querySelector('#find-by-key').getAttribute('aria-pressed')"), 'false');
+	await type('find by key');
+	await press('Enter');
+	assert.equal(await focus(), 'find-by-key');
+	assert.equal(await run("!!document.querySelector('[data-listening]')"), false);
 	const bind = async (action, letter) => {
 		await run(`document.getElementById('key-${action}').click()`);
 		await key(letter);
@@ -173,6 +286,10 @@ export async function checkSettings({run, click, until, key, select, saved, shot
 	assert.equal(await run("document.querySelectorAll('#setting-matches .setting-match').length"), 1);
 	await press('Escape');
 	await bind('quick', 'r');
+	await identify();
+	await key('r');
+	assert.equal(await focus(), 'key-quick');
+	assert.match(await run("document.querySelector('#key-reload').innerText"), /B$/u);
 	await key('f');
 	const binding = process.platform === 'darwin' ? 'Command + R' : 'Control + R';
 	await type(binding);
@@ -207,6 +324,12 @@ export async function checkSettings({run, click, until, key, select, saved, shot
 	await saved();
 	assert.match(await run("document.querySelector('#key-find').innerText"), /Shift \+ 1$/u);
 	assert.equal(await focus(), 'key-find');
+	await identify();
+	await press('/');
+	assert.match(await keyMessage(), /unassigned.*Find projects or files.*Shift \+ 1/u);
+	await shiftedDigit();
+	assert.equal(await focus(), 'key-find');
+	assert.equal(await run("!!document.querySelector('[data-listening]')"), false);
 	await shiftedDigit();
 	assert.equal(await focus(), 'find-setting');
 	await click('Reset Find projects or files shortcut');
@@ -230,8 +353,30 @@ export async function checkSettings({run, click, until, key, select, saved, shot
 
 export async function checkDiagnostics({run, click, until}) {
 	const log = () => run("document.querySelector('.diagnostic-log').innerText");
+	const filter = text =>
+		run(`{
+			const input=document.querySelector('#diagnostic-filter');
+			input.focus();
+			input.value=${JSON.stringify(text)};
+			input.dispatchEvent(new Event('input'));
+		}`);
+	const escape = () =>
+		run(
+			"document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))",
+		);
 	const all = await log();
 	assert.match(all, /completed/u);
+	await filter('RESTORE network');
+	const errors = all.split('\n').filter(line => line.includes('pull  failed  network or ref'));
+	assert.deepEqual((await log()).split('\n').slice(1), errors);
+	assert.match(await run("document.querySelector('.desktop-settings').innerText"), /Clear entire log/u);
+	assert.match(await run("document.querySelector('.diagnostic-advice').innerText"), /connection/u);
+	await filter('launch completed');
+	assert.match(await log(), /launch  completed/u);
+	assert.doesNotMatch(await log(), /pull  failed/u);
+	assert.equal(await run("document.querySelector('.diagnostic-advice').hidden"), true);
+	await escape();
+	assert.equal(await log(), all);
 	await click('Needs attention');
 	assert.match(await log(), /pull  failed  network or ref/u);
 	assert.doesNotMatch(await log(), /completed/u);
@@ -240,9 +385,23 @@ export async function checkDiagnostics({run, click, until}) {
 		await run("document.querySelector('.desktop-settings').innerText.includes('Copy all diagnostics')"),
 		true,
 	);
+	await filter('pull never-match-private-query');
+	assert.match(await run("document.querySelector('.diagnostic-count').innerText"), /0 of /u);
+	assert.doesNotMatch(await log(), /network|never-match-private-query/u);
+	assert.doesNotMatch(await run("document.querySelector('.diagnostic-advice').innerText"), /connection/u);
+	await run("document.querySelector('.diagnostic-refresh').focus()");
 	await click('Refresh log');
 	await until("!document.querySelector('.diagnostic-refresh').disabled");
+	assert.equal(await run("document.activeElement.matches('.diagnostic-refresh')"), true);
+	assert.equal(await run("document.querySelector('#diagnostic-filter').value"), 'pull never-match-private-query');
+	await filter('PULL ref');
+	assert.deepEqual((await log()).split('\n').slice(1), errors);
+	await click('Copy all diagnostics');
+	await until("document.querySelector('.preference-status')?.textContent.includes('copied')");
+	assert.deepEqual((await log()).split('\n').slice(1), errors);
+	await escape();
 	assert.doesNotMatch(await log(), /completed/u);
-	await click('Needs attention');
+	await escape();
 	assert.equal(await log(), all);
+	assert.equal(await run('document.activeElement.id'), 'diagnostic-filter');
 }

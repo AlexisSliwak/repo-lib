@@ -1,6 +1,7 @@
 import {parseArgs} from 'node:util';
 import {profileActions, type ProfileRequest, type VaultRequest, type WorkspaceRequest} from './requests.js';
 import {UsageError} from './errors.js';
+import {isReservedSegment, isWellFormedUnicode, toPortablePath} from './path-policy.js';
 
 export type CliCommand =
 	| {name: 'help'; topic?: CommandName}
@@ -11,11 +12,38 @@ export type CliCommand =
 	| {name: 'push'; all: boolean}
 	| {name: 'pull'}
 	| {name: 'add'; paths: string[]}
-	| {name: 'list'}
-	| {name: 'status'; full: boolean; json: boolean; changed?: boolean; linked?: boolean; check?: boolean}
+	| {name: 'list'; paths?: string[]}
+	| {
+			name: 'status';
+			full: boolean;
+			json: boolean;
+			summary?: boolean;
+			paths?: string[];
+			changed?: boolean;
+			linked?: boolean;
+			check?: boolean;
+	  }
 	| {name: 'vault'; request: VaultRequest}
 	| {name: 'workspace'; request: WorkspaceRequest}
 	| {name: 'profile'; request: ProfileRequest};
+
+// Match inventory names without resolving user input against the current directory.
+function reportPath(value: string) {
+	const file = toPortablePath(value);
+	const parts = file.split('/').filter(part => part && part !== '.');
+	if (
+		!file ||
+		!isWellFormedUnicode(file) ||
+		file.includes('\0') ||
+		file.startsWith('/') ||
+		file.startsWith('\\\\') ||
+		/^[a-zA-Z]:[/\\]/u.test(file) ||
+		(process.platform === 'win32' && file.includes(':')) ||
+		parts.some(part => part === '..' || isReservedSegment(part))
+	)
+		throw new UsageError('Use --path with a project-relative file or folder. Omit .. and reserved metadata names.');
+	return parts.join('/') || '.';
+}
 
 export function parseCliArguments(args: readonly string[]): CliCommand {
 	let parsed;
@@ -28,6 +56,8 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 				all: {type: 'boolean'},
 				full: {type: 'boolean'},
 				json: {type: 'boolean'},
+				summary: {type: 'boolean'},
+				path: {type: 'string', multiple: true},
 				changed: {type: 'boolean'},
 				linked: {type: 'boolean'},
 				check: {type: 'boolean'},
@@ -38,7 +68,10 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 		});
 	} catch {
 		// parseArgs can repeat a secret supplied as an unsupported option.
-		throw new UsageError('Unknown option or invalid option value. Use -- before paths starting with a dash.');
+		const hint = args.includes('--path')
+			? 'Give each --path a file or folder. Use --path=-file for a name starting with a dash.'
+			: 'Use -- before paths starting with a dash.';
+		throw new UsageError('Unknown option or invalid option value. ' + hint);
 	}
 
 	if (parsed.values.version === true) {
@@ -55,8 +88,11 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 	if (name !== 'push' && parsed.values.all === true) {
 		throw new UsageError('--all is supported only by "repo-lib push".');
 	}
+	if (parsed.values.path && name !== 'status' && name !== 'list') {
+		throw new UsageError('--path is supported only by "repo-lib status" and "repo-lib list".');
+	}
 	if (name !== 'status') {
-		for (const flag of ['full', 'json', 'changed', 'linked', 'check'] as const) {
+		for (const flag of ['full', 'json', 'summary', 'changed', 'linked', 'check'] as const) {
 			if (parsed.values[flag]) throw new UsageError(`--${flag} is supported only by "repo-lib status".`);
 		}
 	}
@@ -78,15 +114,21 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 		case 'status':
 		case 'list': {
 			if (positionals.length > 0) {
-				throw new UsageError(`"repo-lib ${name}" does not accept positional arguments.`);
+				const hint = name === 'status' || name === 'list' ? ' Use --path <path> for a saved file or folder.' : '';
+				throw new UsageError(`"repo-lib ${name}" does not accept positional arguments.` + hint);
 			}
 			if (name === 'push') return {name, all: parsed.values.all === true};
+			const paths = parsed.values.path?.map(reportPath);
+			if (name === 'list') return {name, ...(paths && {paths})};
 			if (name === 'status') {
-				const {full, json, changed, linked, check} = parsed.values;
+				const {full, json, summary, changed, linked, check} = parsed.values;
+				if (summary && json) throw new UsageError('Choose either --summary for text or --json for file details.');
 				return {
 					name,
 					full: !!full,
 					json: !!json,
+					...(summary && {summary}),
+					...(paths && {paths}),
 					...(changed && {changed}),
 					...(linked && {linked}),
 					...(check && {check}),
@@ -154,6 +196,11 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 }
 
 type CommandName = Exclude<CliCommand['name'], 'help' | 'version'>;
+
+const reportPathHelp = `  --path <path>  Include a saved file or everything under a folder. Repeat
+                 to combine selections. Use the exact spelling from the
+                 project root, without wildcards. Use --path=-file for a
+                 name starting with a dash.`;
 
 const commands: Record<CommandName, {usage: string; summary: string; details: string}> = {
 	init: {
@@ -224,28 +271,36 @@ desktop without copying files. Archiving keeps all projects and files.
 		details: `Run in a registered project. Check only the active profile and inherited files.
 This local check skips new files and makes no changes or network requests.
 
-  --full     Compare beyond the default 32 MiB per side.
-  --changed  Hide matching files. Keep differences and incomplete checks.
-  --linked   Check only linked base files visible in the current profile.
-  --json     Print the selected files, scopes and counts as JSON. Keep this
-             private. It includes filenames and the active profile name.
-  --check    Exit 3 if any selected file differs, is missing, tracked by Git,
-             unavailable or unchecked. An empty result exits 0.
+${reportPathHelp}
+  --linked       Check only linked base files visible in the current profile.
+  --full         Compare beyond the default 32 MiB per side. Only selected
+                 files count toward this limit.
+  --changed      Hide matching files. Keep differences and incomplete checks.
+  --summary      Show counts and next steps without listing filenames.
+  --json         Print the selected files, scopes and counts as JSON. Keep
+                 this private. It includes filenames and the profile name.
+  --check        Exit 3 if any selected file differs, is missing, tracked by
+                 Git, unavailable or unchecked. An empty result exits 0.
 
 Without --check, a completed comparison always exits 0. No file contents
 appear in the report. Combine filters to narrow the results.
 
   repo-lib status --linked --changed
+  repo-lib status --path config --path .env --summary --check
   repo-lib status --full --json --check
 
 With an encrypted library, set REPO_LIB_KEY_FILE to a protected key file path
 when redirecting input or output.`,
 	},
 	list: {
-		usage: 'list',
+		usage: 'list [--path <path>]...',
 		summary: 'List saved paths in the active profile',
 		details: `Run in a registered project. Paths are relative to the project root.
-Use repo-lib status to check the saved copies against your local files.`,
+Use repo-lib status to check the saved copies against your local files.
+
+${reportPathHelp}
+
+  repo-lib list --path config/ --path .env`,
 	},
 	add: {
 		usage: 'add <path...>',
@@ -347,8 +402,11 @@ function closeSpelling(input: string, name: string) {
 export function helpText(topic?: string) {
 	if (!topic || !isCommand(topic)) return HELP_TEXT;
 	const {usage, summary, details} = commands[topic];
-	const filters = topic === 'status' ? ' [--changed] [--linked] [--check]' : '';
-	return `${summary}\n\nUsage:\n  repo-lib ${usage}${filters}\n\n${details}\n`;
+	const synopsis =
+		topic === 'status'
+			? 'status [--full] [--json | --summary] [--changed] [--linked] [--check]\n                  [--path <path>]...'
+			: usage;
+	return `${summary}\n\nUsage:\n  repo-lib ${synopsis}\n\n${details}\n`;
 }
 
 export const HELP_TEXT = `repo-lib — keep untracked project files in a local library
@@ -362,6 +420,8 @@ ${Object.values(commands)
 
 Run repo-lib <command> --help or -h for details. Start with repo-lib init.
 See only files needing attention with repo-lib status --changed.
+Use --path with status or list to focus on a saved file or folder.
+Use repo-lib status --summary for counts and next steps without filenames.
 Change the active library with repo-lib workspace switch <name>.
 Encrypted files are private by default. See repo-lib vault --help for sharing
 and protected key file setup with REPO_LIB_KEY_FILE.

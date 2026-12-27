@@ -1,6 +1,6 @@
 import {ProfileRecoveryError} from '../core/profile-files.js';
 import {AtomicCleanupError} from '../core/atomic-file.js';
-import {errorMessage, exitCodeForError, RecoveryRequiredError} from '../core/errors.js';
+import {errorMessage, exitCodeForError, RecoveryRequiredError, RepoLibError} from '../core/errors.js';
 
 function hasCleanupFailure(error: unknown): boolean {
 	const visited = new Set<Error>();
@@ -18,7 +18,8 @@ function hasCleanupFailure(error: unknown): boolean {
 }
 
 function systemFailure(error: unknown) {
-	if (!(error instanceof Error) || !('code' in error)) return;
+	// Only translate a direct system error. Wrappers may contain specific recovery instructions.
+	if (!(error instanceof Error) || error instanceof RepoLibError || !('code' in error)) return;
 	if (error.code === 'ENOSPC')
 		return {
 			reason: 'disk full' as const,
@@ -29,10 +30,34 @@ function systemFailure(error: unknown) {
 			reason: 'permissions' as const,
 			message: 'Access was denied. Check folder permissions and close apps using the files before retrying.',
 		};
-	if (error.code === 'ENOENT' && error.message.includes('spawn git'))
+	if (error.code === 'EDQUOT')
+		return {message: 'Your storage quota is full. Free space within that quota or request more before retrying.'};
+	if (error.code === 'EROFS')
+		return {
+			message: 'The file system is read-only. Check that the drive or network folder is writable before retrying.',
+		};
+	if (error.code === 'EBUSY' || error.code === 'ETXTBSY')
+		return {
+			message: 'A file, folder or drive is in use. Wait for other operations to finish or close the app using it.',
+		};
+	if (error.code === 'EMFILE' || error.code === 'ENFILE')
+		return {
+			message:
+				'Too many files are open. Let other file operations finish. If this continues, check the open-file limit.',
+		};
+	if (error.code === 'ENODEV' || error.code === 'ENXIO' || error.code === 'ESTALE')
+		return {
+			message:
+				'Check that the drive or network folder is connected, then review any completed changes before retrying.',
+		};
+	if (
+		error.code === 'ENOENT' &&
+		('syscall' in error ? error.syscall === 'spawn git' : /^spawn git(?:\s|$)/u.test(error.message))
+	)
 		return {
 			reason: 'missing Git' as const,
-			message: 'Git is unavailable. Install Git, make sure it is on PATH and reopen Repo Lib.',
+			message:
+				'Git could not start. Check the working folder. Install Git if needed, make sure it is on PATH and reopen Repo Lib.',
 		};
 	return undefined;
 }

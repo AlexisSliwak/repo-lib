@@ -58,10 +58,13 @@ let displayed: Workspace | null = null;
 let drafts: FormDrafts;
 let interrupted = false;
 let services: Awaited<ReturnType<typeof startServices>>;
+let progressSequence = 0;
 function send(event: Progress) {
 	if (event.kind === 'prompt') drafts.prompt(event.prompt);
-	if (window && !window.webContents.isDestroyed() && !window.webContents.isCrashed())
-		window.webContents.send('repo:progress', event);
+	if (window && !window.webContents.isDestroyed() && !window.webContents.isCrashed()) {
+		window.webContents.send('repo:progress', event, progressSequence + 1);
+		progressSequence++;
+	}
 }
 const vaultKeys = new VaultKeyring();
 const operations = new Operations(send, vaultKeys);
@@ -214,7 +217,7 @@ async function run(command: Command, project: unknown, request: unknown, recover
 	}
 	const browsing = command === 'list' || command === 'compareAll';
 	return operations.run(
-		async ui => {
+		async (ui, editing) => {
 			const vault = command === 'vault' && isVaultRequest(request) && !('name' in request) ? request : undefined;
 			if (command === 'vault' && !vault) throw new Error('Invalid encrypted library request.');
 			if (
@@ -226,13 +229,16 @@ async function run(command: Command, project: unknown, request: unknown, recover
 				throw new Error('Unlock the library before continuing.');
 			// A fresh listing may reflect a CLI profile switch since the library last loaded.
 			const projectForm = command === 'profile' || command === 'addRemote' || command === 'setUpstream';
-			const checkedFile = projectForm || recover ? await readWorkspaceFile() : undefined;
+			const restoreForm = editing || recover;
+			const checkedFile = projectForm || restoreForm ? await readWorkspaceFile() : undefined;
 			const fresh =
 				checkedFile === undefined
 					? displayed
 					: checkedFile && vaultView(workspaceWithKeys(checkedFile, displayed), displayed, vaultKeys);
-			drafts.begin(command, recover ? displayed : fresh, project, request, recover);
-			if (recover) drafts.validateRecovery(fresh);
+			drafts.begin(command, fresh, project, request, restoreForm);
+			// An inline edit is bound to the fresh scope checked in begin. Only a
+			// recovered draft also needs to match the workspace shown at restart.
+			if (recover && !editing) drafts.validateRecovery(displayed);
 			if (
 				!browsing &&
 				command !== 'repository' &&
@@ -240,7 +246,7 @@ async function run(command: Command, project: unknown, request: unknown, recover
 				vault?.action !== 'verify' &&
 				!(command === 'profile' && isProfileRequest(request) && request.action === 'list')
 			) {
-				await services.store.begin(command);
+				if (!editing) await services.store.begin(command);
 				ui.signal?.throwIfAborted();
 			}
 			if (command === 'installUpdate') return services.install(ui);
@@ -336,8 +342,10 @@ async function run(command: Command, project: unknown, request: unknown, recover
 					return {};
 				case 'register':
 					return {project: await registerWorkflow(ui, options)};
-				case 'repository':
-					return {repository: await repositoryInfoWorkflow(options, ui.signal, ui)};
+				case 'repository': {
+					const {profileId, ...details} = await repositoryInfoWorkflow(options, ui.signal, ui);
+					return {repository: {...details, profileKey: profileKey(profileId)}};
+				}
 				case 'addRemote':
 				case 'chooseRemote':
 				case 'setUpstream':
@@ -625,6 +633,7 @@ if (!app.requestSingleInstanceLock()) {
 		handle('run', async (command, project, request, recover) => {
 			if (!commands.includes(command)) throw new Error('Unknown desktop command.');
 			if (operations.running) throw new Error('Finish the current operation first.');
+			const start = progressSequence;
 			changingWorkspace =
 				command === 'workspace' ||
 				(command === 'vault' &&
@@ -640,6 +649,7 @@ if (!app.requestSingleInstanceLock()) {
 				// A library scan can visit hundreds of checkouts. Don't write a preference
 				// file or evict prior diagnostics for each row in that read-only scan.
 				if (command !== 'checkProject') void services.store.note(command, result.status, result.reason);
+				if (progressSequence !== start) result.lastProgress = progressSequence;
 				return result;
 			} finally {
 				changingWorkspace = false;

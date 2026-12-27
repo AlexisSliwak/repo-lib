@@ -298,6 +298,15 @@ export async function checkDesktopControls({win, scratch, run, until, click, inp
 	await shot('backups');
 	await click('Export backup…');
 	await input(files);
+	await until("document.querySelector('.prompt-title')?.innerText.includes('Repo Lib backup')");
+	const firstDestination = await run("document.querySelector('.prompt-title').textContent");
+	await click('Edit entries', 'dialog button');
+	await until(`document.querySelector('#question-value')?.value===${JSON.stringify(files)}`);
+	assert.deepEqual(await readdir(files), []);
+	await click('Continue', 'dialog button');
+	await until("document.querySelector('.prompt-title')?.innerText.includes('Repo Lib backup')");
+	assert.notEqual(await run("document.querySelector('.prompt-title').textContent"), firstDestination);
+	assert.equal(await run('document.activeElement.textContent'), 'No');
 	await click('Export backup', 'dialog button');
 	await until("!!document.querySelector('#operation-state .completed')");
 	await click('Done', 'dialog button');

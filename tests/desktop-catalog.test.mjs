@@ -1,5 +1,14 @@
 import {expect, it, vi} from 'vitest';
-import {compareFiles, fileTerms, indexCheck, searchKey, searchTerms} from '../desktop/catalog.ts';
+import {
+	compareFiles,
+	compareProjects,
+	fileTerms,
+	indexCheck,
+	matchesScope,
+	searchKey,
+	searchTerms,
+	verticalMove,
+} from '../desktop/catalog.ts';
 import {quickResults} from '../desktop/switcher.ts';
 
 const checked = files => indexCheck({files, profile: 'Shared', profileKey: '', attention: 0, checkedAt: new Date()});
@@ -155,4 +164,61 @@ it('sorts actual library bytes with zero before nonzero, unavailable last, and n
 	expect(order('smallest')).toEqual(['empty', 'file-2', 'file-11', 'large', 'blocked', 'tracked']);
 	expect(order('status')).toEqual(['file-2', 'empty', 'tracked', 'blocked', 'large', 'file-11']);
 	expect(order('name')).toEqual(['blocked', 'empty', 'file-2', 'file-11', 'large', 'tracked']);
+});
+
+it('sorts projects by known counts, breaking ties naturally and keeping unchecked projects after zero', () => {
+	const files = checked(['one', 'two', 'three']);
+	const scan = vi.spyOn(files, 'matches');
+	const checks = new Map([
+		['disconnected', null],
+		['demo-10', {...checked(['one']), attention: 1}],
+		['demo-2', {...checked(['one']), attention: 1}],
+		['empty', checked([])],
+		['large', files],
+		['changes', {...checked(['one', 'two']), attention: 2}],
+	]);
+	const ids = ['unknown', ...checks.keys()];
+	const order = sort => ids.toSorted((a, b) => compareProjects(a, b, checks, sort));
+	expect(order('files')).toEqual(['large', 'changes', 'demo-2', 'demo-10', 'empty', 'disconnected', 'unknown']);
+	expect(order('attention')).toEqual(['changes', 'demo-2', 'demo-10', 'empty', 'large', 'disconnected', 'unknown']);
+	expect(scan).not.toHaveBeenCalled();
+});
+
+it('distinguishes private base files from overrides and uses only known directions for linked filters', () => {
+	const rows = [
+		{file: 'override'},
+		{file: 'private', linked: false},
+		{file: 'matched', linked: true, linkChange: 'match'},
+		{file: 'edit', linked: true, linkChange: 'local'},
+		{file: 'missing', linked: true, linkChange: 'incoming'},
+		{file: 'both', linked: true, linkChange: 'conflict'},
+		{file: 'unknown', linked: true, linkChange: 'unknown'},
+		{file: 'over-budget', linked: true, condition: 'different'},
+	];
+	const matching = scope => rows.filter(row => matchesScope(row, row.file === 'override', scope)).map(row => row.file);
+	expect(matching('all')).toHaveLength(rows.length);
+	expect(matching('profile')).toEqual(['override']);
+	expect(matching('shared')).toEqual(rows.slice(1).map(row => row.file));
+	expect(matching('private')).toEqual(['private']);
+	expect(matching('linked')).toEqual(rows.slice(2).map(row => row.file));
+	expect(matching('incoming')).toEqual(['missing']);
+	expect(matching('local')).toEqual(['edit']);
+	expect(matching('match')).toEqual(['matched']);
+});
+
+it('moves vertically across pages, short final rows and the search field without skipping a cell', () => {
+	// Two full rows per page, followed by two items on the final page.
+	const next = (index, down) => verticalMove(index, down, 3, 6, 8);
+	expect(next(0, true)).toBe(3);
+	expect(next(2, false)).toBe(-1);
+	expect(next(3, true)).toBe(6);
+	expect(next(5, true)).toBe(7);
+	expect(next(7, false)).toBe(4);
+	expect(next(6, true)).toBe(6);
+	// A grid might not fill the last row of each page.
+	expect(verticalMove(34, true, 5, 36, 37)).toBe(35);
+	expect(verticalMove(35, true, 5, 36, 37)).toBe(36);
+	expect(verticalMove(36, false, 5, 36, 37)).toBe(35);
+	expect(verticalMove(60, false, 1, 60, 61)).toBe(59);
+	expect(verticalMove(0, false, 1, 60, 1)).toBe(-1);
 });

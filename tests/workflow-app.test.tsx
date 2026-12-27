@@ -422,6 +422,137 @@ describe('WorkflowApp', () => {
 		expect(answers).toEqual([]);
 	});
 
+	it('matches all words in any order and pasted relative paths in either slash style on labels alone', async () => {
+		const answers: string[] = [];
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					answers.push(
+						await ui.select('Choose a shared file', [
+							{label: 'East/Café/deploy/.env.local', value: 'first'},
+							{label: 'West\\Café\\deploy\\.env.local', value: 'second'},
+							{label: 'Café/deploy/readme', value: '.env.local'},
+							{label: 'Other/.env.local', detail: 'Café/deploy', value: 'other'},
+							{label: 'Café/test/.env.local', value: 'test'},
+						]),
+					);
+					ui.success('Finished');
+				}}
+			/>,
+		);
+		Object.defineProperty(instance.stdout, 'columns', {value: 80});
+		Object.assign(instance.stdout, {rows: 24});
+		instance.stdout.emit('resize');
+		const first = await waitForInputFrame(instance, /Choose a shared file/u);
+		instance.stdin.write('\u001b[200~  .ENV   .\\CaFe\u0301/Deploy  \u001b[201~');
+		const filtered = await waitForInputFrame(instance, /1 of 2 \(5 total\)/u);
+		expect(first).toMatch(/Type to filter.*any order.*Enter.*Esc to cancel/u);
+		expect(filtered).toContain('> East/Café/deploy/.env.local');
+		expect(filtered).toContain('West\\Café\\deploy\\.env.local');
+		expect(filtered).not.toMatch(/readme|Other|test/u);
+		instance.stdin.write('wEST');
+		await waitForInputFrame(instance, /1 of 1 \(5 total\)/u);
+		instance.stdin.write('\r');
+		await waitForFrame(instance.frames, /Finished/u);
+		expect(answers).toEqual(['second']);
+	});
+
+	it.each(['u1234.json', 'u{61}.json', 'u{ffffff}.json'])('matches a pasted Windows path ending in %s', async file => {
+		const answers: string[] = [];
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					answers.push(
+						await ui.select('Pick a path', [
+							{label: 'another/file', value: 'other'},
+							{label: 'config/' + file, value: 'wanted'},
+						]),
+					);
+					ui.success('Finished');
+				}}
+			/>,
+		);
+		await waitForInputFrame(instance, /Pick a path/u);
+		instance.stdin.write('\u001b[200~config\\' + file + '\u001b[201~');
+		await waitForInputFrame(instance, /1 of 1 \(2 total\)/u);
+		instance.stdin.write('\r');
+		await waitForFrame(instance.frames, /Finished/u);
+		expect(answers).toEqual(['wanted']);
+	});
+
+	it('keeps visible control escapes distinct from path separators when filtering', async () => {
+		const answers: string[] = [];
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					answers.push(
+						await ui.select('Choose a label', [
+							{label: 'jobs/u202eops', value: 'path'},
+							{label: 'jobs\u202eops', value: 'escaped'},
+							{label: 'jobs\\u{202e}ops', value: 'transfer'},
+						]),
+					);
+					ui.success('Finished');
+				}}
+			/>,
+		);
+		await waitForInputFrame(instance, /Choose a label/u);
+		instance.stdin.write('jobs\\u202eops');
+		await waitForInputFrame(instance, /1 of 1 \(3 total\)/u);
+		instance.stdin.write('\u0015');
+		instance.stdin.write('\u001b[200~jobs\\u{202e}ops\u001b[201~');
+		await waitForInputFrame(instance, /> jobs\\u\{202e\}ops/u);
+		instance.stdin.write('\r');
+		await waitForFrame(instance.frames, /Finished/u);
+		expect(answers).toEqual(['transfer']);
+		expect(instance.frames.join('')).not.toContain('\u202e');
+	});
+
+	it('edits a pasted filter in place, preserves the focused match and never treats pasted controls as shortcuts', async () => {
+		const answers: string[] = [];
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					answers.push(
+						await ui.select('Pick a file', [
+							{label: 'app/env.local', value: 'one'},
+							{label: 'app/env.stage', value: 'two'},
+							{label: 'server/env.stage', value: 'three'},
+						]),
+					);
+					ui.success('Finished');
+				}}
+			/>,
+		);
+		await waitForInputFrame(instance, /Pick a file/u);
+		instance.stdin.write('\u001b[200~xapp\\wrong\u001b[201~');
+		const empty = await waitForInputFrame(instance, /No matches/u);
+		instance.stdin.write('\r');
+		instance.stdin.write('\u0017'); // Ctrl+W drops the last component.
+		instance.stdin.write('env');
+		instance.stdin.write('\u0001'); // Ctrl+A moves in the filter. Home and End still move through options.
+		instance.stdin.write('\u001b[3~');
+		const filtered = await waitForInputFrame(instance, /1 of 2 \(3 total\)/u);
+		expect(empty).toContain('Ctrl+W');
+		expect(filtered).toContain('app\\env');
+		instance.stdin.write('\u001b[F');
+		await waitForInputFrame(instance, /> app\/env.stage/u);
+		instance.stdin.write('\u0005');
+		instance.stdin.write('.');
+		instance.stdin.write('\u001b[200~\u0015\rignored\u001b[201~');
+		const warned = await waitForInputFrame(instance, /single line/u);
+		expect(warned).toContain('app\\env.');
+		expect(warned).toContain('> app/env.stage');
+		expect(warned).not.toContain('ignored');
+		instance.stdin.write('\r');
+		await waitForFrame(instance.frames, /Finished/u);
+		expect(answers).toEqual(['two']);
+	});
+
 	it.each(['\u0019', '\u001by', '\u001b[200~Y\u001b[201~', '\u001b[121;1:3u', '\u001b[121;1:2u'])(
 		'does not authorize changes with modified, pasted, repeated or released Y (%j)',
 		async key => {
@@ -623,6 +754,79 @@ describe('WorkflowApp', () => {
 		instance.stdin.write('\r');
 		await waitForFrame(instance.frames, /Finished/u);
 		expect(answers).toEqual(['base/nam!e', '  ~/new folder  ', '']);
+	});
+
+	it('jumps and deletes by word or folder without splitting filenames, changing slashes or trimming spaces', async () => {
+		const answers: string[] = [];
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					answers.push(await ui.text('Edit folder', 'C:\\Build Jobs\\old-folder/.env.local'));
+					answers.push(await ui.text('Edit description', 'First   second third'));
+					answers.push(await ui.text('Paste folder', 'Example', {initial: ''}));
+					ui.success('Finished');
+				}}
+			/>,
+		);
+		Object.defineProperty(instance.stdout, 'columns', {value: 80});
+		instance.stdout.emit('resize');
+		const first = await waitForInputFrame(instance, /Edit folder/u);
+		instance.stdin.write('\u001b[1;5D'); // Ctrl+Left to the start of .env.local
+		const editing = await waitForInputFrame(instance, /Ctrl\+K/u);
+		expect(editing).toMatch(/Home\/End.*Ctrl\+K clear rest\nCtrl\+W.*Esc to cancel/u);
+		instance.stdin.write('\u0017'); // Ctrl+W removes old-folder/
+		instance.stdin.write('\u001b[200~new-folder/\u001b[201~');
+		instance.stdin.write('\r');
+		const second = await waitForInputFrame(instance, /Edit description/u);
+		instance.stdin.write('\u0001');
+		instance.stdin.write('\u001b[1;5C'); // Ctrl+Right to the end of First
+		instance.stdin.write('\u001b[3;5~'); // Ctrl+Delete removes the spaces and second
+		instance.stdin.write('\u001b[1;5C');
+		instance.stdin.write('\u0017');
+		instance.stdin.write('last');
+		instance.stdin.write('\r');
+		const empty = await waitForInputFrame(instance, /Paste folder/u);
+		instance.stdin.write('\u001b[200~  one/two/three  \u001b[201~');
+		instance.stdin.write('\u001b[1;5D');
+		instance.stdin.write('\u000b'); // Ctrl+K clears the suffix
+		instance.stdin.write('four  ');
+		instance.stdin.write('\r');
+		await waitForFrame(instance.frames, /Finished/u);
+		expect(answers).toEqual(['C:\\Build Jobs\\new-folder/.env.local', 'First last', '  one/two/four  ']);
+		expect(first).toMatch(/Ctrl\+Left.*Right.*folder/u);
+		expect(first).not.toContain('Ctrl+K');
+		expect(second).toContain('Ctrl+W');
+		expect(second).not.toContain('or folder');
+		expect(empty).toContain('paste');
+	});
+
+	it('keeps complete graphemes at word boundaries and treats edits beyond either end as no-ops', async () => {
+		const answers: string[] = [];
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					answers.push(await ui.text('Edit components', '🇳🇱/\u0301e\u0301\\👩‍💻'));
+					ui.success('Finished');
+				}}
+			/>,
+		);
+		await waitForInputFrame(instance, /Edit components/u);
+		instance.stdin.write('\u001b[1;5C');
+		instance.stdin.write('\u001b[3;5~');
+		instance.stdin.write('\u001b[1;5D');
+		instance.stdin.write('\u001b[127;5u'); // Ctrl+Backspace removes é and the following separator.
+		instance.stdin.write('\u0001');
+		instance.stdin.write('\u001b[1;5D');
+		instance.stdin.write('\u0017');
+		instance.stdin.write('\u001b[1;5C');
+		instance.stdin.write('\u001b[C');
+		instance.stdin.write('new/');
+		instance.stdin.write('\r');
+		await waitForFrame(instance.frames, /Finished/u);
+		expect(answers).toEqual(['🇳🇱/\u0301new/👩‍💻']);
+		expect(instance.frames.join('')).not.toContain('\u200d');
 	});
 
 	it('rejects multiline or control-sequence pastes as a whole without submitting or changing the default', async () => {

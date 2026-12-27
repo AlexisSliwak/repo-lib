@@ -83,7 +83,9 @@ paths are revalidated for a partial apply and published or pruned.
 Check stale prompt IDs, ownership and index changes, directional text diffs,
 binary/oversize summaries and the absence of file contents in activity history.
 Use `tests/desktop/review.mjs` to check whole groups, deselection outside a
-filter, and hunk navigation across layouts. Check `desktop/activity.ts` with
+filter, and hunk and text search across layouts. With **Limit to matches**,
+change a scope, action or link before review. Verify only still-matching
+checked copies apply and no tracked copies are pruned. Check `desktop/activity.ts` with
 `tests/desktop/activity.mjs`. Search one result path at a time, clear hidden
 results and verify reopening a project reads fresh data without replaying work.
 For nested projects, follow the incoming Git tree changes before merge as well
@@ -137,12 +139,16 @@ check that its location can be recorded again. Can reopening a session expose
 previews, replay an approval or select a project from another workspace? Check
 offline Git failures, credential redaction and a fresh preflight on retry.
 Exercise `tests/desktop/catalog.mjs` and `tests/desktop/settings.mjs`. Verify
-back navigation restores page and search only within this window, a settings
-search does not read other tabs, and per-project reset preserves other settings.
+Back and Forward restore page and search only within this window. Replace a
+profile and check both file and repository searches. Verify settings search
+does not read other tabs and per-project reset preserves other settings.
 Use `tests/desktop-remotes.test.ts` to replace the selected fetch row before
 and during approval. Confirm that the original marker and HEAD survive.
 
 Trace a text prompt through `desktop/drafts.ts` and `desktop/main.ts`. Use
+**Edit entries** before approval. Change the profile before opening the form,
+then during the form. Only the latter should block editing. Try a secret
+prompt and consecutive approvals. Neither should offer inline edits. Use
 `tests/desktop-drafts.test.ts` and `tests/desktop/recovery.mjs` to check invalid
 input, renderer interruption, a locked keyring, stale encryption results and a
 changed workspace or active profile. Replace a named profile with a new ID
@@ -623,8 +629,11 @@ inherited files, 32 MiB budget and full comparison against the desktop.
 Parse redirected JSON, including control characters in names. Distinguish a
 completed comparison with differences from a failed command. Verify errors
 stay on stderr and that no registration, fetch or payload writes occurred.
-Combine `--linked`, `--changed` and `--check`. Check a large private file
-before a linked one, a profile override, an empty result and a broken pipe.
+Overlap `--path` selections in `list` and `status`. Combine `--linked`,
+`--changed` and `--check`. Check a large private file before a linked one,
+a profile override, an empty result and a broken pipe. Trigger a storage
+error outside the selected paths. Check both streams for private filenames,
+including with `--summary`.
 Counts must match reported rows. Only `--check` returns 3 for incomplete
 or differing files. The write error takes precedence.
 
@@ -677,6 +686,10 @@ No telemetry is sent. Compare the desktop's in-memory activity with the bounded,
 Operational messages flow through `WorkflowUi`. Check the choice of `WorkflowApp` or `runLineWorkflow` against the actual stream flags and command. Passphrase prompts require private terminal streams. Exercise listings on encrypted and plaintext workspaces, and keep JSON stdout free of prompts. A private terminal can prompt on stderr for encrypted JSON. Redirected streams require a protected key file. Check that each filename is written once, a redirected confirmation exits with a visible error, and a closed output pipe reports to stderr after cleanup. Exercise the final write and cancellation with `tests/line-workflow.test.ts`. Both use the same workflow failure and cancellation status mapping. Usage and bootstrap errors go to stderr in `src/cli.tsx`. Check a narrow captured output with the installed CLI. Follow filesystem/Git exceptions through `errorMessage` and error classes. `GitCommandError` keeps subprocess buffers internal. Inject synthetic remote output and check safe recovery advice and exit status in the terminal and desktop. Exercise new marker creation with a credential-bearing URL through both entry points. Verify that credentials, private paths and payload stay out of diagnostics and exported evidence.
 
 Check busy-label cleanup in `finally`, duplicate workflow prevention, cancellation without an active prompt, and whether `WorkflowUi.signal` reaches Git pulls and filesystem checkpoints. Verify the final visible result corresponds to completed work; absent messages do not prove no files changed. FakeUi checks establish core decisions, while rendered frames and packaged process checks cover different boundaries. If interactive timing or another OS cannot be tested, name that gap.
+
+In terminal choices, edit a path by component, change the filter around a
+highlighted choice and try a paste across prompts. Hold Enter while changing
+pages in a desktop list. Check focus without activating the new selection.
 
 ## Checks and guidance maintenance
 

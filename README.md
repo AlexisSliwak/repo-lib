@@ -84,9 +84,9 @@ share one active workspace per configuration file.
 **Rename** changes the label. **Archive** hides an inactive workspace from quick
 switching and keeps its name, folders and settings reserved. Open **Archived
 workspaces** and choose **Unarchive** to make it available again. With multiple
-workspaces, search by name or either folder. Use **Same library** to find
-other worktrees linked to this encrypted library, or **Archived** to find a
-pair to bring back. Use the arrows and Page Up or Page Down to navigate
+workspaces, search by name, folder, status or storage type. **Same library**
+shows other worktrees linked to this encrypted library. **Archived** finds
+pairs you can bring back. Use arrows, Home, End and Page Up or Page Down in
 workspace and profile lists. Esc returns to search or clears its filters.
 
 > [!IMPORTANT]
@@ -118,6 +118,9 @@ uninitialized.
   hidden by the current filter. To check a subset, filter by name, **Pinned**
   or **Needs review** and choose **Check matches**. This checks the matching
   projects on every page and keeps other results in place.
+- Sort by **Most to review** or **Most files** to prioritize checked projects.
+  **Unavailable** isolates checkouts to reconnect. **No stored files** finds
+  projects where you can start adding files.
 - Select a project's **to review** count to check it again and show the files
   that still need attention. If everything now matches, you see all files.
   Opening the project by name shows all files unless you entered a file search.
@@ -125,20 +128,24 @@ uninitialized.
   Words can appear in any order. You can paste paths with either slash style.
   Narrow the search to **Projects** or **Files** once you have checked projects.
   Press `/` or `Ctrl/Cmd+F` to focus search. Press Enter to open the first
-  match on this page or Down to move into the list. Use Page Up and Page Down
-  for longer lists and Esc to return to search.
+  match on this page or Down to move into the list. Use arrows to move
+  through a grid, Page Up and Page Down for longer lists and Esc to return
+  to search. On lists with three or more pages, enter a page number and
+  press Enter or choose **Go**.
 - **Quick switcher** (`Ctrl/Cmd+K`) finds projects, checked files, other
   workspaces, commands and settings. Choose **Files** to browse checked paths
   or **Settings** to jump to a control. **Workspaces** also searches folder
-  paths. Press Ctrl+Page Up or Ctrl+Page Down to change categories. **Needs
+  paths. Exact names and paths come first, including spaces inside a name.
+  Press Ctrl+Up or Ctrl+Down to jump between result groups. Ctrl+Page Up
+  and Ctrl+Page Down change categories. **Needs
   review** lets you pick a project to recheck. **Next project to review**
   moves to another project with outstanding changes.
-- **Back** (`Alt+Left` or `Cmd+[` on macOS) returns to the previous project
-  or library page with its filters and search. Reopening a project checks its
-  files again. Searches use names, never file contents. Back history and
-  results stay in this window and clear when you switch workspaces. If a
-  different profile is active when you return, Repo Lib drops the previous
-  profile’s file search and checks that project again.
+- **Back** and **Forward** (`Alt+Left` and `Alt+Right`, or `Cmd+[` and
+  `Cmd+]` on macOS) return to a project, library search, repository,
+  settings section or activity list. Reopening a project checks it again.
+  History stays in this window and clears on lock or workspace change.
+  Changing profiles clears the project's file and remote searches.
+  Library searches use names and paths, never file contents.
 
 ### Check and sync files
 
@@ -147,10 +154,18 @@ worktree. A profile copy takes precedence over Shared. Choose **Needs review**
 to hide matching files, or filter by an individual status or scope. Select a
 filename for details and profile actions. Search by path, filename or folder,
 and choose **Browse folder** to narrow the list while keeping your filters.
-Folder counts follow the search. Sort by path, filename, status or saved size.
-Unknown sizes come last. The active profile and **Sync project**
-controls sit beside the files or above them in a narrow window. List filters
-do not limit a project-wide sync. Choose which files to apply in the review.
+Use arrows to browse folders and Backspace to go up a level. Folder counts
+and saved sizes follow the search. Sort by path, filename, status or saved
+size. Unknown sizes come last. In encrypted libraries, use the file filters
+to distinguish **Linked** from **Private** and find **Local edits** or
+**Incoming** changes.
+
+**Refresh stored** and **Restore** still check the whole project. To apply
+only checked copies that match the filtered file list, choose **Limit to
+matches** in the review. This unchecks everything else, including tracked
+cleanup. It never checks a file for you. If a file's action, profile or
+link status changed, review it separately. **Show selected** lists all the
+changes that would apply.
 
 | Status | What to do |
 | --- | --- |
@@ -164,6 +179,9 @@ do not limit a project-wide sync. Choose which files to apply in the review.
 Comparisons show the local version first and the saved version second.
 Press `F7` for the next change or `Shift+F7` for the previous one. Switching
 between **Unified** and **Split** keeps the current change in view.
+Press `Ctrl/Cmd+F` (or your Find shortcut) to search the displayed text.
+Enter and Shift+Enter move between matches. Esc closes the search. Hidden
+lines and other files stay outside the search.
 For a linked file, choose **Review linked sync**. Check the proposed direction
 and select the file to apply it. For other files, choose **Review refresh**
 or **Review restore**. Repo Lib
@@ -181,7 +199,9 @@ Other changes, including cleanup, stay unchecked. Cancel to leave them all alone
 
 - For ordinary sync operations, the desktop shows both directories and groups
   the affected filenames by action. **Selected changes** counts the checked
-  files in each group across all filters and pages. Removals in sync reviews
+  files in each group across all filters and pages. Filter **All changes**
+  by action or **Linked warnings** to check one group at a time. Filtering
+  alone leaves checkmarks unchanged. Removals in sync reviews
   affect only library copies of files Git now tracks. Select a filename to see
   its line changes in **Unified** or **Split** view. The comparison runs
   from the current destination to the proposed result. File contents stay
@@ -214,11 +234,13 @@ Other changes, including cleanup, stay unchecked. Cancel to leave them all alone
   preflight stops the restore. A completed Git update stays in place if you
   cancel the private-file review.
 - When a check needs no action, the project shows the result inline.
-- **Session activity** keeps the last 30 operation results in memory for this
-  window. Choose a project and filter by outcome, warnings or files copied,
-  pruned, skipped or left out. Search by operation, project and filename.
-  Expand a result to filter long path lists or choose **Open project** to
-  check the files again.
+- **Session activity** keeps the last 30 results in this window. Filter by
+  project, operation, outcome or file result and change the time order.
+  **Files changed** includes copies and removals. **To review** finds
+  failures, warnings, non-reserved skips and files left out. Totals count
+  a path each time it appears. Press Enter in search to open the first
+  result, or choose **Expand shown**. Use **Matches only** in long path
+  lists or **Open project** to check the files again.
   **Clear activity** asks before removing all results, including hidden ones.
   Switching workspaces clears activity and local checks. The separate
   diagnostic log omits paths and content.
@@ -244,10 +266,13 @@ from a shortcut conflict to the action using that key.
 - **Preferences** sets the diff layout and initial file selection. Choose
   **All projects** or a project in the drop-down. A project can inherit either
   setting independently. **Review defaults** inside a project opens its overrides.
-  **Use global defaults** removes both overrides for just that project.
+  Use **Find a project** to search by name or path, or **Customized** to show
+  projects with overrides. **Use global defaults** removes both overrides
+  for just that project.
 - **Shortcuts** lets you select an action and press a key combination. Press
   Esc to cancel. Remapping Find replaces its `/` alias. Shortcuts use the same
-  reviews as the buttons. **Reset** restores just the selected shortcut.
+  reviews as the buttons. Use **Find by key** to identify an assignment
+  without running the action. **Reset** restores just the selected shortcut.
 - **Resume the last view** reopens the last library or project page in the
   same name sort direction, even after visiting **Workspace details** or **Session
   activity**. At startup, an encrypted workspace waits for a successful unlock
@@ -256,7 +281,9 @@ from a shortcut conflict to the action using that key.
   pending approvals and unfinished operations stay closed. Window size,
   position and maximization follow the available displays. Status and size
   sorting last only for the current window.
-- If a form fails, use **Edit and retry** to correct your entries. After an
+- Before the first approval, **Edit entries** lets you correct form text.
+  Choose options again and check the new review. Passphrase steps cannot
+  be reopened this way. If a form fails, use **Edit and retry**. After an
   interruption, **Recover draft** reopens the last form for review. It never
   submits an answer, repeats an approval or resumes a file operation. Check
   for completed changes first. Finishing, cancelling or discarding clears the
@@ -279,8 +306,9 @@ Keep `REPO_LIB_CONFIG` separate. On first launch, existing desktop review
 defaults carry over. **Help & logs** lets you read, copy or clear local
 diagnostics and open GitHub to report a bug or suggest an improvement.
 The log contains timestamps, operation names, outcomes and general failure
-categories. **Needs attention** shows failures and partial results with recovery
-advice. **Refresh log** reads recent entries. Copy and clear always apply to the
+categories. Filter by date, action, outcome or reason. **Needs attention**
+shows failures and partial results with recovery advice for the matching
+events. **Refresh log** reads recent entries. Copy and clear always apply to the
 whole log. A copy includes the version, OS and architecture. Review anything
 you post. No diagnostics or crash reports are sent automatically.
 
@@ -288,8 +316,10 @@ you post. No diagnostics or crash reports are sent automatically.
 
 Open **Workspace details → Updates**. Choose **Stable** (the default) or
 **Nightly**, then **Check now**. Expand **What’s New** for the running version
-or the offered release. Each has its own search. Checking the same version
-again keeps your search and position. Switching back can offer an older
+or the offered release. Each has its own search. Use **Show context** to see
+the surrounding notes. Press Enter or Shift+Enter to move between matches.
+Checking the same version again keeps your search and position.
+Switching back can offer an older
 Stable version.
 The running build stays the same until you launch the new one. Repo Lib
 blocks builds that cannot read your version 2 profiles or lack support for
@@ -353,8 +383,10 @@ For an encrypted workspace, follow [Encrypted backup and recovery](#encrypted-ba
 The instructions below cover **plaintext workspaces**.
 
 On the desktop, expand **Included files** before confirming a transfer.
-Search by file, project or profile to check names, scopes and sizes. The
-filter only changes what you see. The whole reviewed workspace transfers.
+Search by file, project or profile to check names, scopes and sizes. Select
+a project or scope in a row for an exact match. With the list focused, use
+Ctrl/Cmd+Page Up or Page Down to switch pages. Filters change what you see.
+The whole reviewed workspace transfers.
 This also works for encryption and encrypted backups.
 
 > [!WARNING]
@@ -464,9 +496,13 @@ They can be out of date until Git fetches. Shallow or incomplete history
 may leave counts unavailable. If Git needs missing objects to read the index
 or the current commit, Restore stops at the local check. Make those objects
 available in Git and retry.
-With several remotes, filter the list by name
-or URL. In long choice lists, type to filter and press Down to move to the
-choices. If your previous choice disappears, select a new one before continuing.
+**Branch remote** marks the first fetch URL Git uses for the upstream.
+**Restore source** marks the approved address. With five or more fetch URLs,
+search by name or URL and filter by role, **Additional URLs** or **Needs
+repair**. If no URL is usable, update one in Git or add a remote first.
+When local checks pass, **Check and restore…** starts the usual live check
+and review. In long choice lists, type to filter and press Down to move to
+the choices. If your previous choice disappears, select a new one before continuing.
 
 1. **Add remote** saves a name and fetch address in Git configuration shared by linked worktrees. Use an HTTPS,
    HTTP, SSH or `git://` URL, an SCP-style address such as `git@host:team/project.git`,
@@ -689,8 +725,10 @@ During a transfer, the byte count can advance while a large file is still
 being copied. Verification checks the encrypted copy and then rechecks the
 source. Wait for the success message before using the backup.
 
-Use `repo-lib vault recover` or **Recover encrypted backup…**. Select the
-backup, a separate new library folder and a worktree with matching Git
+Use `repo-lib vault recover` or open **Backups**. Choose **Import backup…**
+in an encrypted workspace or **Recover encrypted backup…** from a plaintext
+workspace or before setup. Select the backup, a separate new library folder
+and a worktree with matching Git
 checkouts. Review the scope and credentials. Recovery verifies the result
 and activates a new workspace. It leaves the old library, the backup and
 your checkouts untouched. Review `status` and `pull` separately. To change a
@@ -699,7 +737,8 @@ folders. Existing copies remain readable with their original credentials.
 
 ### Verify saved files
 
-Open **Encryption → Verify saved files** or run `repo-lib vault verify` to
+Choose **Verify saved files** under **Encryption** or in **Backups** after
+unlocking the library. You can also run `repo-lib vault verify` to
 read and authenticate the active worktree's encrypted files and restore
 addresses, including all profiles. The check reports totals without listing
 filenames. It leaves Git, checkout files and the saved revision untouched.
@@ -878,10 +917,16 @@ Discovery skips the contents of `.git` directories in any letter case.
 
 Run project commands from anywhere inside the intended Git project.
 
-In an interactive choice list, type to filter, use the arrows, Home, End or
-Page Up and Page Down to move, then press Enter. Ctrl+U clears a filter or
-ordinary text field. Esc or Ctrl+D cancels the prompt. At confirmation,
-press Y to approve or N or Enter to decline. If another confirmation follows
+In a choice list, type words in any order or paste a path with either slash
+style. The current choice stays highlighted while it matches. Use Up, Down,
+Home, End or Page Up and Page Down to move through choices, then press Enter.
+
+In filters and ordinary text fields, Left and Right move the cursor. Add Ctrl
+to move by word or path component. Ctrl+A and Ctrl+E jump to the start and
+end. Ctrl+W deletes the previous word, Ctrl+Delete the next and Ctrl+K the
+rest of the line. Ctrl+U clears the field. Esc or Ctrl+D cancels the prompt.
+
+At confirmation, press Y to approve or N or Enter to decline. If another confirmation follows
 an approval, press Space then Y to approve it. Wait for the review to appear.
 The terminal ignores early input and reported pastes at confirmations. Passphrases require private terminal input,
 output and error streams or a [protected key file](#unlock-and-automate).
@@ -1159,6 +1204,7 @@ repo-lib status
 repo-lib status --full
 repo-lib status --json
 repo-lib status --linked --changed
+repo-lib status --path config --path .env --summary --check
 repo-lib status --full --changed --json --check
 ```
 
@@ -1166,6 +1212,13 @@ The text report groups differences and files that need attention. The default
 comparison budget is 32 MiB per side. Add `--full` to lift it, including in
 JSON mode. Combine these flags as needed.
 
+- `--path <path>` selects an exact saved file or all files under a folder.
+  Use the spelling from the project root, even in a subdirectory. Repeat
+  the flag to combine paths. Overlapping matches appear once. Only selected
+  files count toward the comparison budget. Wildcards do not expand inside
+  Repo Lib. Use `--path=-name` for a name starting with a dash.
+- `--summary` gives the profile, counts, linked changes and next steps without
+  listing filenames. Choose either `--summary` or `--json`.
 - `--linked` checks only linked base files visible in the active profile.
   It applies before the size budget. Private files and overrides stay out.
   Unsafe profile storage still stops the check. Run ordinary `repo-lib status`
@@ -1176,6 +1229,10 @@ JSON mode. Combine these flags as needed.
   Git or could not be checked. A matching or empty selection returns `0`.
   Without this flag a completed comparison returns `0` even with differences.
   An operational error still returns `1`.
+
+These filters apply only to the report. A later `push` or `pull` still
+reviews the whole project. To investigate a failed filtered check, run
+`repo-lib status` in a private terminal for details.
 
 `--json` writes one object to standard output. `profile` holds the current
 name or `Shared`. `counts` gives a total for each condition. `files` contains
@@ -1190,15 +1247,16 @@ establish `different` without enough budget to suggest a direction. Use
 `--full` to check both copies. `missing` means the worktree copy is absent.
 `blocked` means the path was unavailable or unsafe to compare. `unchecked`
 means the size budget prevented comparison. Errors go to standard error.
-Keep the output private. It includes filenames and the profile name.
+Keep JSON output private. It includes filenames and the profile name.
 
 ### `repo-lib list`
 
-Lists the current project's stored payload files in stable, project-relative
-order:
+List the current project's saved files in stable, project-relative order.
+Use the same repeatable `--path` filter as `status` to narrow the listing.
 
 ```sh
 npx @alexissliwak/repo-lib list
+repo-lib list --path config/ --path .env
 ```
 
 The listing omits the reserved marker and nested projects. Each path is written

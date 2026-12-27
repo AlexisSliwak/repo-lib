@@ -1,5 +1,5 @@
 import {expect, it} from 'vitest';
-import {changeStarts, diffText, splitRows} from '../desktop/diff.js';
+import {changeStarts, diffText, findDiffMatches, splitRows} from '../desktop/diff.js';
 
 it('aligns replacements, insertions, deletions and repeated lines with their destination line numbers', () => {
 	const diff = diffText('start\nrepeat\nold\nrepeat\n', 'start\nrepeat\nnew\nextra\nrepeat\n')!;
@@ -121,4 +121,28 @@ it('navigates each contiguous edit once even when several edits share a hunk', (
 	}
 	expect(changeStarts([])).toEqual([]);
 	expect(changeStarts([{kind: 'context', text: 'same'}])).toEqual([]);
+});
+
+it('finds literal, case-insensitive occurrences in displayed text without changing character offsets', () => {
+	const lines = ['İ🙂[a].*', '[A].*[a].*', 'untouched', '  '];
+	const found = findDiffMatches(lines, '[A].*');
+	expect(found.count).toBe(3);
+	expect(found.at(0)).toEqual({line: 0, offset: 3});
+	expect(found.at(1)).toEqual({line: 1, offset: 0});
+	expect(found.at(2)).toEqual({line: 1, offset: 5});
+	expect(found.at(-1)).toBeUndefined();
+	expect(found.at(Number.NaN)).toBeUndefined();
+	expect(found.at(1.5)).toBeUndefined();
+	expect(found.at(3)).toBeUndefined();
+	expect(findDiffMatches(lines, '  ').at(0)).toEqual({line: 3, offset: 0});
+	expect(findDiffMatches(lines, '.*[').count).toBe(1);
+	expect(findDiffMatches(lines, '.*untouched').count).toBe(0);
+	expect(findDiffMatches(lines, '').count).toBe(0);
+	expect(findDiffMatches([], 'a').at(0)).toBeUndefined();
+});
+
+it('finds the last occurrence in a long wrapped line without producing a partial count', () => {
+	const found = findDiffMatches(['a'.repeat(262_143), 'a'], 'aa');
+	expect(found.count).toBe(131_071);
+	expect(found.at(found.count - 1)).toEqual({line: 0, offset: 262_140});
 });

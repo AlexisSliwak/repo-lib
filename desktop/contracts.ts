@@ -86,8 +86,8 @@ export type Question =
 	| {kind: 'select'; message: string; options: readonly SelectOption[]}
 	| {kind: 'confirm'; message: string; acceptLabel?: string; transfer?: TransferReview}
 	| {kind: 'review'; plan: SyncReview};
-export type Prompt = Question & {id: number};
-export type Answer = string | boolean | string[];
+export type Prompt = Question & {id: number; canEdit?: true};
+export type Answer = string | boolean | string[] | {edit: true};
 export type Preview = ReviewContents | {kind: 'unavailable'};
 export type Progress =
 	| {kind: 'locked'}
@@ -121,6 +121,8 @@ export function projectCheck(rows: readonly StoredFile[], profile: string, profi
 export type ProjectCheck = ReturnType<typeof projectCheck>;
 
 export interface Outcome {
+	/** The preload waits for this progress event before returning the result. */
+	lastProgress?: number;
 	reason?: FailureReason;
 	status: 'completed' | 'cancelled' | 'failed';
 	message?: string;
@@ -131,7 +133,7 @@ export interface Outcome {
 	profile?: ProfileView;
 	project?: string;
 	summary?: SyncSummary;
-	repository?: RepositoryInfo;
+	repository?: RepositoryInfo & {profileKey: string};
 	installed?: {version: string; directory: string};
 }
 export type SupportPage = 'report' | 'suggest' | 'guide' | 'releases';

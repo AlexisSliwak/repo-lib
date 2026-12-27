@@ -1,10 +1,13 @@
 import {highlights} from '../src/core/whats-new.js';
+import {searchKey, searchTerms} from './catalog.js';
 import {failureReasons, type Command, type FailureReason, type Workspace, type SupportPage} from './contracts.js';
-import {button, errorText, group, icon, node, searchInput, visiblePath, type Icon} from './elements.js';
+import {button, errorText, group, icon, iconButton, node, searchInput, visiblePath, type Icon} from './elements.js';
 import {
 	checkPreferences,
 	defaults,
 	projectKey,
+	reviewFor,
+	shortcutFor,
 	shortcuts,
 	shortcutLabels,
 	validShortcut,
@@ -14,7 +17,7 @@ import {
 	type Shortcut,
 } from './preferences.js';
 import type {UpdateStatus} from './updater.js';
-import type {Choice} from './switcher.js';
+import {managerRows, type Choice} from './switcher.js';
 
 const api = window.repoLib;
 const sections = {
@@ -31,6 +34,7 @@ const standard = defaults();
 const layoutLabel = (layout: ReviewPreferences['layout']) => (layout === 'Split' ? 'Side by side' : 'Unified');
 const selectionLabel = (all: boolean) => (all ? 'All files' : 'None');
 const switchLabel = (enabled: boolean) => (enabled ? 'On' : 'Off');
+const projectLabel = (id: string) => (id === '.' ? 'Worktree root' : visiblePath(id));
 
 // Index fixed controls, shortcuts and version labels only. Rendering other tabs to search
 // their contents would read diagnostics, dismiss offers and expose local paths.
@@ -39,6 +43,7 @@ const destinations: [Section, string, string, string][] = [
 	['general', 'project-layout', 'Project layout', 'library grid list cards view'],
 	['general', 'sidebarHidden', 'Hide the sidebar', 'show collapse expand navigation sidebar'],
 	['general', 'review-scope', 'Review preferences for a project', 'all projects customized overrides inherit defaults'],
+	['general', 'review-project-filter', 'Find project overrides', 'review search customized projects global defaults'],
 	['general', 'review-layout', 'Diff layout', 'review comparison unified side by side split project overrides'],
 	['general', 'review-selection', 'Initial selection', 'review checked files select all none project overrides'],
 	['general', 'restoreSession', 'Resume the last view', 'startup session open last project library page'],
@@ -49,6 +54,7 @@ const destinations: [Section, string, string, string][] = [
 		'manage workspaces library worktree folders locations paths registered projects',
 	],
 	['general', 'preference-reset', 'Restore default preferences', 'reset pins shortcuts overrides'],
+	['keys', 'find-by-key', 'Find by key', 'identify shortcut keyboard press assigned binding'],
 	['updates', 'update-channel', 'Update channel', 'stable nightly release'],
 	[
 		'updates',
@@ -66,9 +72,11 @@ const destinations: [Section, string, string, string][] = [
 	['updates', 'automaticDownloads', 'Download portable updates automatically', 'background automatic downloads'],
 	['updates', 'notifications', 'Show update notices', 'alerts notifications'],
 	['backup', 'backup-export', 'Export backup', 'save workspace encrypted vault'],
-	['backup', 'backup-import', 'Import backup', 'restore workspace recover encrypted vault'],
+	['backup', 'backup-import', 'Import backup', 'restore workspace'],
+	['backup', 'backup-recover', 'Recover encrypted backup', 'restore workspace vault'],
 	['help', 'support-links', 'Help & feedback', 'report bug github issue guide suggest improvement'],
 	['help', 'diagnostic-log', 'Local diagnostics', 'failures errors troubleshoot copy clear log'],
+	['help', 'diagnostic-filter', 'Filter diagnostic events', 'find search logs recovery needs attention'],
 	['help', 'app-data', 'Local app data', 'uninstall remove delete settings'],
 ];
 
@@ -152,9 +160,10 @@ export class Settings {
 	private saveStatus = node('p', 'preference-status');
 	private refreshControls: (() => void)[] = [];
 	private searchBox: {clear: () => void; refresh: () => void} | undefined;
+	private readonly offeredNotes = new WeakMap<HTMLDetailsElement, string>();
 	constructor(
 		private readonly version: string,
-		private readonly launch: (command: Command) => void,
+		private readonly launch: (command: Command, request?: {action: 'info' | 'verify' | 'recover'}) => void,
 		private readonly open: () => void,
 		private readonly changed: () => void,
 	) {
@@ -385,6 +394,9 @@ export class Settings {
 		}
 		return row;
 	}
+	get position() {
+		return {section: this.section, project: this.target};
+	}
 	get backupsOpen() {
 		return this.section === 'backup';
 	}
@@ -408,10 +420,12 @@ export class Settings {
 		field?.select();
 	}
 	private focusSetting(id: string) {
+		if (id === 'backup-recover' && this.workspace?.vault) id = 'backup-import';
 		const target =
 			this.host?.querySelector<HTMLElement>('#' + id) ??
 			this.host?.querySelector<HTMLElement>(this.section === 'updates' ? '#release-check' : '#review-layout');
-		if (target?.parentElement instanceof HTMLDetailsElement) target.parentElement.open = true;
+		const details = target?.closest('details');
+		if (details) details.open = true;
 		target?.focus({preventScroll: true});
 		(target?.closest('.setting') ?? target)?.scrollIntoView({block: 'center'});
 	}
@@ -434,7 +448,7 @@ export class Settings {
 			if (prefs.shortcuts[action] !== standard.shortcuts[action]) changed.set('key-' + action, this.keyLabel(action));
 		return changed;
 	}
-	search(term: string, changedOnly = false): Choice[] {
+	search(term: string, changedOnly = false, workspace = this.workspace): Choice[] {
 		const normalize = (text: string) =>
 			text
 				.toLowerCase()
@@ -476,9 +490,12 @@ export class Settings {
 			});
 		};
 		for (const entry of destinations) {
-			if (entry[1] === 'review-scope' && this.host?.isConnected && !this.workspace?.projects.length) continue;
+			if ((entry[1] === 'review-scope' || entry[1] === 'review-project-filter') && !workspace?.projects.length)
+				continue;
 			add(...entry);
 		}
+		if (workspace?.vault && !workspace.locked)
+			add('backup', 'backup-verify', 'Verify saved files', 'check encrypted workspace library vault');
 		const notes = (version: string, channel: string, offer: boolean) =>
 			add(
 				'updates',
@@ -652,13 +669,110 @@ export class Settings {
 		this.say(this.state.warning, !!this.state.warning);
 		this[this.section](this.host);
 	}
+	private reviewProjects(workspace: Workspace, scope: HTMLSelectElement) {
+		const details = node('details', 'review-projects');
+		details.id = 'review-projects';
+		const summary = node('summary');
+		const input = searchInput('Find a project', 'Find a project by name or path');
+		input.id = 'review-project-filter';
+		const results = group('setting-matches');
+		results.id = 'review-project-matches';
+		const count = node('p', 'muted');
+		count.setAttribute('role', 'status');
+		let customized = false;
+		const filter = button(
+			'Customized',
+			() => {
+				customized = !customized;
+				draw();
+				input.focus();
+			},
+			'small',
+		);
+		filter.setAttribute('aria-label', 'Show customized projects');
+		for (const el of [filter, input]) el.setAttribute('aria-controls', results.id);
+		// Keep project names local to this view. Filtering must never change the editable scope.
+		const index = () =>
+			workspace.projects.map((id, i) => ({id, key: workspace.projectKeys[i]!, name: searchKey(projectLabel(id))}));
+		let projects: ReturnType<typeof index> | undefined;
+		const draw = () => {
+			const prefs = this.preferences;
+			const terms = searchTerms(input.value);
+			const matches = (projects ??= index()).filter(
+				item => (!customized || prefs.overrides[item.key]) && terms.every(term => item.name.includes(term)),
+			);
+			filter.setAttribute('aria-pressed', String(customized));
+			count.textContent = matches.length
+				? `${matches.length} of ${workspace.projects.length} projects · Enter opens the first match`
+				: customized
+					? 'No matching projects. Turn off Customized to search all projects.'
+					: 'No matching projects. Try another name or path.';
+			const {list, pager, navigate} = managerRows(
+				matches,
+				8,
+				({id, key}) => {
+					const values = reviewFor(prefs, key);
+					const local = prefs.overrides[key];
+					const layout = layoutLabel(values.layout) + (local?.layout === undefined ? ' (global)' : '');
+					const selection = selectionLabel(values.selectAll) + (local?.selectAll === undefined ? ' (global)' : '');
+					const show = button(
+						'',
+						() => {
+							if (!show.isConnected || this.workspace !== workspace) return;
+							scope.value = id;
+							scope.dispatchEvent(new Event('change'));
+						},
+						'setting-match',
+					);
+					show.append(node('bdi', 'path', projectLabel(id)), node('span', 'muted', layout + ' · ' + selection));
+					if (id === scope.value) show.setAttribute('aria-current', 'true');
+					return group('', show);
+				},
+				input,
+			);
+			results.replaceChildren(count, list, pager);
+			results.scrollTop = 0;
+			input.onkeydown = event => {
+				if (plainKey(event) && event.key === 'Enter') {
+					event.preventDefault();
+					if (!event.repeat) list.querySelector('button')?.click();
+				} else navigate(event);
+			};
+		};
+		const refresh = () => {
+			const total = workspace.projectKeys.filter(key => this.preferences.overrides[key]).length;
+			summary.textContent = 'Find a project · ' + total + ' customized';
+			if (details.open) draw();
+		};
+		input.oninput = draw;
+		details.ontoggle = () => {
+			if (!details.isConnected || !details.open) return;
+			draw();
+			if (document.activeElement === summary) input.focus();
+		};
+		details.onkeydown = event => {
+			if (!details.open || event.defaultPrevented || !plainKey(event) || event.key !== 'Escape') return;
+			event.preventDefault();
+			if (event.repeat) return;
+			if (input.value || customized) {
+				input.value = '';
+				customized = false;
+				draw();
+				input.focus();
+			} else {
+				details.open = false;
+				summary.focus();
+			}
+		};
+		details.append(summary, group('tool-actions', group('setting-search', icon('search'), input), filter), results);
+		return {details, refresh};
+	}
 	private general(host: HTMLElement) {
 		const {workspace} = this;
 		const current = projectKey(workspace, this.target);
 		const prefs = this.preferences;
 		const review = current ? (prefs.overrides[current] ?? {}) : prefs.review;
-		const projectLabel = (id: string, customized: boolean) =>
-			(id === '.' ? 'Worktree root' : visiblePath(id)) + (customized ? ' · Customized' : '');
+		const scopeLabel = (id: string, customized: boolean) => projectLabel(id) + (customized ? ' · Customized' : '');
 		const scope = select(
 			'review-scope',
 			current ? this.target : '',
@@ -666,7 +780,7 @@ export class Settings {
 				['', 'All projects'],
 				...(workspace?.projects.map((id, index): [string, string] => [
 					id,
-					projectLabel(id, !!prefs.overrides[workspace.projectKeys[index]!]),
+					scopeLabel(id, !!prefs.overrides[workspace.projectKeys[index]!]),
 				]) ?? []),
 			],
 			id => {
@@ -676,6 +790,7 @@ export class Settings {
 			},
 		);
 		scope.setAttribute('aria-label', 'Apply review preferences to');
+		const finder = workspace?.projects.length ? this.reviewProjects(workspace, scope) : undefined;
 		const reset = button(
 			'Use global defaults',
 			() => {
@@ -690,9 +805,10 @@ export class Settings {
 			'small reset-project-review',
 		);
 		const refresh = () => {
+			finder?.refresh();
 			if (!current) return;
 			const custom = !!this.preferences.overrides[current];
-			scope.selectedOptions[0]!.textContent = projectLabel(scope.value, custom);
+			scope.selectedOptions[0]!.textContent = scopeLabel(scope.value, custom);
 			reset.hidden = !custom;
 		};
 		refresh();
@@ -716,6 +832,7 @@ export class Settings {
 				title('File review defaults', 'layers'),
 				...(workspace?.projects.length ? [scope] : []),
 			),
+			...(finder ? [finder.details] : []),
 			group(
 				'panel settings-panel',
 				this.preference(
@@ -838,8 +955,82 @@ export class Settings {
 		if (this.setup) host.append(this.setup);
 	}
 	private keys(host: HTMLElement) {
+		const panel = group('panel settings-panel shortcuts');
+		const clearConflict = () => panel.querySelector('.shortcut-conflict')?.remove();
+		const capture = (
+			key: HTMLButtonElement,
+			restore: () => void,
+			accept: (binding: string) => void,
+			slash: boolean,
+		) => {
+			key.onblur = restore;
+			key.onkeydown = event => {
+				if (!key.dataset.listening) return;
+				event.stopPropagation();
+				if (event.key === 'Tab') return;
+				event.preventDefault();
+				if (event.isComposing || event.repeat || ['Control', 'Shift', 'Meta', 'Alt'].includes(event.key)) return;
+				if (event.key === 'Escape') {
+					clearConflict();
+					restore();
+					this.say(this.state.warning, !!this.state.warning);
+					return;
+				}
+				const binding = bindingFor(event, this.state.mac);
+				if (!binding || !validShortcut(binding) || (binding === '/' && !slash)) {
+					clearConflict();
+					this.say('Use Ctrl or Command with a letter, digit or comma. Editing and system keys are reserved.', true);
+					return;
+				}
+				accept(binding);
+			};
+		};
+		const identify = button(
+			'Find by key',
+			() => {
+				clearConflict();
+				if (identify.dataset.listening) stop();
+				else {
+					identify.dataset.listening = 'true';
+					identify.setAttribute('aria-pressed', 'true');
+					identify.textContent = 'Press keys…';
+					identify.focus();
+				}
+				this.say(this.state.warning, !!this.state.warning);
+			},
+			'small',
+		);
+		identify.id = 'find-by-key';
+		identify.title = 'Press a shortcut to find its action without running or changing it. Esc cancels.';
+		identify.setAttribute('aria-description', identify.title);
+		const stop = () => {
+			if (identify.dataset.listening) this.say(this.state.warning, !!this.state.warning);
+			delete identify.dataset.listening;
+			identify.setAttribute('aria-pressed', 'false');
+			identify.textContent = 'Find by key';
+		};
+		stop();
+		capture(
+			identify,
+			stop,
+			binding => {
+				const action = shortcutFor(binding, this.preferences);
+				const label = this.bindingLabel(binding);
+				if (!action) {
+					const original = shortcutFor(binding, standard);
+					const hint = original
+						? shortcutLabels[original] + ' now uses ' + this.keyLabel(original) + '.'
+						: 'Try another key.';
+					this.say(label + ' is unassigned. ' + hint + ' Esc cancels.');
+					return;
+				}
+				this.focusSetting('key-' + action);
+				this.say(label + ' · ' + shortcutLabels[action]);
+			},
+			true,
+		);
 		host.append(
-			title('Keyboard shortcuts', 'keys'),
+			group('settings-titlebar', title('Keyboard shortcuts', 'keys'), identify),
 			node(
 				'p',
 				'muted help-copy',
@@ -848,8 +1039,6 @@ export class Settings {
 					' with a letter, digit or comma. Shift is optional. Esc cancels. Project actions open their usual review.',
 			),
 		);
-		const panel = group('panel settings-panel shortcuts');
-		const clearConflict = () => panel.querySelector('.shortcut-conflict')?.remove();
 		const bindings = standard.shortcuts;
 		for (const action of shortcuts) {
 			const key = button(
@@ -914,27 +1103,7 @@ export class Settings {
 				if (!key.dataset.listening && key.isConnected) refresh();
 			};
 			refresh();
-			key.onblur = refresh;
-			key.onkeydown = event => {
-				if (!key.dataset.listening) return;
-				event.stopPropagation();
-				if (event.key === 'Tab') return;
-				event.preventDefault();
-				if (event.key === 'Escape') {
-					clearConflict();
-					refresh();
-					this.say(this.state.warning, !!this.state.warning);
-					return;
-				}
-				if (['Control', 'Shift', 'Meta', 'Alt'].includes(event.key) || event.repeat) return;
-				const binding = bindingFor(event, this.state.mac);
-				if (!binding || !validShortcut(binding) || (binding === '/' && action !== 'find')) {
-					clearConflict();
-					this.say('Use Ctrl or Command with a letter, digit or comma. Editing and system keys are reserved.', true);
-					return;
-				}
-				void assign(binding);
-			};
+			capture(key, refresh, assign, action === 'find');
 			panel.append(row);
 		}
 		host.append(panel);
@@ -942,6 +1111,7 @@ export class Settings {
 	private notes(version: string, notes: string | readonly string[]) {
 		const offered = typeof notes === 'string';
 		const details = node('details', 'release-notes');
+		if (offered) this.offeredNotes.set(details, notes);
 		details.dataset.version = version;
 		details.dataset.channel = offered ? this.status.channel : this.running;
 		const label = 'What’s New · ' + version;
@@ -956,34 +1126,102 @@ export class Settings {
 			details.append(node('p', '', 'The publisher did not include release notes for this build.'));
 			return details;
 		}
-		const lines = offered ? notes.split('\n').filter(line => line.trim()) : notes;
+		const lines = offered ? notes.split('\n') : notes;
+		const entries = lines.filter(line => line.trim());
 		const filter = searchInput(
 			'Filter release notes',
 			'Filter ' + (offered ? 'offered' : 'running') + ' release notes',
 		);
 		filter.id = summary.id + '-filter';
+		filter.title = 'Enter shows the next match in context. Shift+Enter goes back.';
+		filter.setAttribute('aria-description', filter.title);
 		const count = node('span', 'muted');
 		count.setAttribute('role', 'status');
 		const content = offered ? node('p') : node('ul');
 		content.id = summary.id + '-content';
-		if (offered) content.tabIndex = 0;
-		filter.setAttribute('aria-controls', content.id);
-		const draw = () => {
+		let context = false;
+		let active = 0;
+		const marks: HTMLElement[] = [];
+		const move = (step: number) => {
+			if (!marks.length) return;
+			marks[active]?.removeAttribute('aria-current');
+			active = (active + step + marks.length) % marks.length;
+			const mark = marks[active]!;
+			mark.setAttribute('aria-current', 'true');
+			count.textContent = `${active + 1} of ${marks.length} ${marks.length === 1 ? 'match' : 'matches'}`;
+			// Scroll the notes only. Moving the page would displace the search field.
+			const rect = mark.getBoundingClientRect();
+			content.scrollTop +=
+				rect.top - content.getBoundingClientRect().top - Math.max(0, (content.clientHeight - rect.height) / 2);
+		};
+		const toggle = button(
+			'Show context',
+			() => {
+				context = !context;
+				draw();
+			},
+			'small',
+		);
+		const previous = iconButton('Previous matching note', 'back', () => move(-1));
+		const next = iconButton('Next matching note', 'right', () => move(1));
+		toggle.id = summary.id + '-context';
+		previous.id = summary.id + '-previous';
+		next.id = summary.id + '-next';
+		for (const el of [filter, toggle, previous, next]) el.setAttribute('aria-controls', content.id);
+		const draw = (backwards = false) => {
 			const terms = filter.value.trim().toLowerCase().split(/\s+/u).filter(Boolean);
 			const matches = terms.length
-				? lines.filter(line => {
+				? entries.filter(line => {
 						const text = line.toLowerCase();
 						return terms.every(term => text.includes(term));
 					})
-				: lines;
-			count.textContent = matches.length ? matches.length + ' / ' + lines.length : 'No matching notes';
+				: entries;
+			if (!terms.length) context = false;
+			toggle.hidden = !terms.length || !matches.length;
+			toggle.setAttribute('aria-pressed', String(context));
+			previous.hidden = next.hidden = !context || matches.length < 2;
+			count.textContent = matches.length ? matches.length + ' / ' + entries.length : 'No matching notes';
 			content.hidden = !matches.length;
-			if (offered) content.textContent = terms.length ? matches.join('\n') : notes;
-			else content.replaceChildren(...matches.map(line => node('li', '', line)));
+			content.classList.toggle('note-context', context);
+			if (offered || context) content.tabIndex = 0;
+			else content.removeAttribute('tabindex');
+			marks.length = 0;
+			content.replaceChildren();
 			content.scrollTop = 0;
+			if (!context || !matches.length) {
+				if (offered) content.textContent = terms.length ? matches.join('\n') : notes;
+				else content.append(...matches.map(line => node('li', '', line)));
+				return;
+			}
+			const matched = new Set(matches);
+			for (const line of lines) {
+				const text = matched.has(line) ? node('mark', '', line) : line;
+				if (typeof text !== 'string') marks.push(text);
+				if (offered) {
+					if (content.hasChildNodes()) content.append('\n');
+					content.append(text);
+				} else {
+					const item = node('li');
+					item.append(text);
+					content.append(item);
+				}
+			}
+			active = 0;
+			move(backwards ? -1 : 0);
 		};
-		filter.oninput = draw;
+		filter.oninput = () => draw();
 		filter.onkeydown = event => {
+			if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+			if (event.key === 'Enter' && !toggle.hidden) {
+				event.preventDefault();
+				if (event.repeat) return;
+				if (context) move(event.shiftKey ? -1 : 1);
+				else {
+					context = true;
+					draw(event.shiftKey);
+				}
+				return;
+			}
 			if (event.key !== 'Escape' || !plainKey(event)) return;
 			event.preventDefault();
 			if (event.repeat) return;
@@ -997,7 +1235,14 @@ export class Settings {
 		};
 		draw();
 		details.append(
-			group('tool-actions release-filter', group('setting-search', icon('search'), filter), count),
+			group(
+				'tool-actions release-filter',
+				group('setting-search', icon('search'), filter),
+				toggle,
+				previous,
+				next,
+				count,
+			),
 			content,
 		);
 		return details;
@@ -1210,8 +1455,10 @@ export class Settings {
 				this.workspace?.multiWorkspace && (status.legacy || status.workspaceFormat !== 'repo-lib-workspaces-1');
 			const vaultBlocked =
 				this.workspace?.vaultRegistry && (registryBlocked || status.vaultFormat !== 'repo-lib-vaults-1');
-			const notes = this.notes(version, status.notes ?? '');
-			if (sameVersion) {
+			// Reuse the reader only while both the offer and its text are unchanged.
+			const body = status.notes ?? '';
+			const notes = sameVersion && this.offeredNotes.get(previous) === body ? previous : this.notes(version, body);
+			if (sameVersion && notes !== previous) {
 				const before = previous.querySelector('input');
 				const after = notes.querySelector('input');
 				if (before && after) {
@@ -1310,8 +1557,10 @@ export class Settings {
 	}
 	private backup(host: HTMLElement) {
 		const encrypted = !!this.workspace?.vault;
-		const create = button('Export backup…', () => this.launch('exportWorkspace'), 'primary', 'store');
-		create.disabled = !this.workspace || !!this.workspace.locked;
+		const create = this.workspace?.locked
+			? button('Unlock library', () => this.launch('vault', {action: 'info'}), 'primary', 'hide')
+			: button('Export backup…', () => this.launch('exportWorkspace'), 'primary', 'store');
+		create.disabled = !this.workspace;
 		host.append(
 			title('Private workspace backups', 'archive'),
 			...(this.workspace ? [node('p', 'muted', 'Active workspace · ' + visiblePath(this.workspace.name))] : []),
@@ -1340,13 +1589,36 @@ export class Settings {
 				destination(
 					'backup-import',
 					control(
-						'Import workspace',
+						encrypted ? 'Recover an encrypted backup' : 'Import a plaintext backup',
 						encrypted
 							? 'Choose the matching worktree and a new encrypted library folder. Recovery leaves your checkout and other workspaces intact.'
 							: 'Verify a backup against matching Git checkouts, then activate a new library for this workspace. Existing files and other workspaces stay intact.',
 						button('Import backup…', () => this.launch('importWorkspace'), '', 'restore'),
 					),
 				),
+				...(!encrypted
+					? [
+							destination(
+								'backup-recover',
+								control(
+									'Recover an encrypted backup',
+									'Use the backup passphrase and matching checkouts to create a new encrypted library. Existing libraries stay in place.',
+									button('Recover encrypted backup…', () => this.launch('vault', {action: 'recover'}), '', 'hide'),
+								),
+							),
+						]
+					: this.workspace?.locked
+						? []
+						: [
+								destination(
+									'backup-verify',
+									control(
+										'Check the current library',
+										'Verify saved files, profiles and restore addresses for this workspace without changing them.',
+										button('Verify saved files', () => this.launch('vault', {action: 'verify'}), '', 'scan'),
+									),
+								),
+							]),
 			),
 			node(
 				'p',
@@ -1373,12 +1645,15 @@ export class Settings {
 		const refresh = button('Refresh log', () => void diagnostic('read'), 'small diagnostic-refresh', 'refresh');
 		const copy = button('Copy diagnostics', () => void diagnostic('copy'), 'small');
 		const clear = button('Clear log', () => void diagnostic('clear'), 'small');
+		const input = searchInput('Search events', 'Filter diagnostic events by date, action, outcome or reason');
+		input.id = 'diagnostic-filter';
+		input.setAttribute('aria-controls', log.id);
 		let report = '';
-		let filtered = false;
+		let attention = false;
 		const filter = button(
 			'Needs attention',
 			() => {
-				filtered = !filtered;
+				attention = !attention;
 				draw();
 			},
 			'small',
@@ -1386,18 +1661,29 @@ export class Settings {
 		filter.setAttribute('aria-controls', log.id);
 		const draw = () => {
 			const [header, ...events] = report.split('\n');
+			const terms = input.value.trim().toLowerCase().split(/\s+/u).filter(Boolean);
+			const filtered = attention || !!terms.length;
+			const matches = terms.length
+				? events.filter(line => {
+						const action = line.split('  ')[1];
+						const label = action === 'pull' || action === 'push' ? shortcutLabels[action] : '';
+						const text = (line + ' ' + label).toLowerCase();
+						return terms.every(term => text.includes(term));
+					})
+				: events;
 			// A cancelled operation can also leave files needing recovery.
-			const issues = events.filter(line => line.includes('  failed') || line.endsWith('  partial output'));
-			const shown = filtered ? issues : events;
+			const issues = matches.filter(line => line.includes('  failed') || line.endsWith('  partial output'));
+			const shown = attention ? issues : matches;
 			count.textContent = `${filtered ? shown.length + ' of ' : ''}${events.length} ${events.length === 1 ? 'event' : 'events'}`;
-			filter.setAttribute('aria-pressed', String(filtered));
+			if (filtered && !shown.length) count.textContent += ' · No matches';
+			filter.setAttribute('aria-pressed', String(attention));
 			copy.textContent = filtered ? 'Copy all diagnostics' : 'Copy diagnostics';
 			clear.textContent = filtered ? 'Clear entire log' : 'Clear log';
 			log.textContent = [header, ...shown].join('\n');
 			log.scrollTop = log.scrollHeight;
-			advice.hidden = !filtered;
+			advice.hidden = !attention && (!filtered || !issues.length);
 			advice.replaceChildren();
-			if (!filtered) return;
+			if (advice.hidden) return;
 			for (const reason of failureReasons) {
 				if (issues.some(line => line.endsWith('  ' + reason)))
 					advice.append(group('help-copy', node('strong', '', reason + ' · '), recoveryTips[reason]));
@@ -1409,12 +1695,25 @@ export class Settings {
 						'help-copy',
 						issues.length
 							? 'Check Session activity for details of recent operations.'
-							: 'No issues in the current log.',
+							: terms.length
+								? 'No issues match this search.'
+								: 'No issues in the current log.',
 					),
 				);
 		};
+		input.oninput = draw;
+		input.onkeydown = event => {
+			if (!plainKey(event) || event.key !== 'Escape') return;
+			event.preventDefault();
+			if (event.repeat) return;
+			if (input.value) input.value = '';
+			else attention = false;
+			draw();
+		};
 		const diagnostic = async (action: 'read' | 'copy' | 'clear') => {
-			for (const el of [refresh, copy, clear]) el.disabled = true;
+			const controls = [refresh, copy, clear];
+			const focused = controls.find(el => el === document.activeElement);
+			for (const el of controls) el.disabled = true;
 			try {
 				report = await api.diagnostics(action);
 				if (!log.isConnected) return;
@@ -1423,7 +1722,8 @@ export class Settings {
 			} catch (error) {
 				if (log.isConnected) this.say(errorText(error), true);
 			} finally {
-				for (const el of [refresh, copy, clear]) el.disabled = false;
+				for (const el of controls) el.disabled = false;
+				if (focused?.isConnected && document.activeElement === document.body) focused.focus({preventScroll: true});
 			}
 		};
 		host.append(
@@ -1448,7 +1748,7 @@ export class Settings {
 				'muted help-copy',
 				'The last 100 events stay on this device. Logs exclude file contents, paths, addresses, input and raw error messages. Nothing is sent automatically.',
 			),
-			group('tool-actions diagnostic-controls', filter, refresh, count),
+			group('tool-actions diagnostic-controls', group('setting-search', icon('search'), input), filter, refresh, count),
 			log,
 			advice,
 			group('tool-actions', copy, clear),

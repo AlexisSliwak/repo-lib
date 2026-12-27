@@ -212,6 +212,49 @@ it('keeps missing promised commits offline while checking and choosing an upstre
 	expect(await git(project, 'rev-parse', 'refs/remotes/origin/main')).toBe(commit);
 });
 
+it('distinguishes the exact branch remote, its first fetch URL and each matching restore address offline', async () => {
+	await using sandbox = await createSandbox();
+	const {project, library, options} = await setup(sandbox);
+	const primary = 'https://example.invalid/source.git';
+	const mirror = 'https://example.invalid/mirror.git';
+	await git(project, 'remote', 'add', 'team', mirror);
+	await git(project, 'remote', 'add', 'team/review', primary);
+	await git(project, 'config', '--add', 'remote.team/review.url', mirror);
+	await git(project, 'config', 'branch.main.remote', 'team/review');
+	await git(project, 'config', 'branch.main.merge', 'refs/heads/main');
+	await writeRemoteMarker(library, mirror);
+	const info = await repositoryInfoWorkflow(options);
+	expect(info.upstream).toBeNull();
+	expect(info.remotes).toMatchObject([
+		{name: 'team', address: mirror, selected: true, branchRemote: false, primary: true},
+		{name: 'team/review', address: primary, selected: false, branchRemote: true, primary: true},
+		{name: 'team/review', address: mirror, selected: true, branchRemote: true, primary: false},
+	]);
+	await git(project, 'checkout', '--detach', '-q');
+	const detached = await repositoryInfoWorkflow(options);
+	expect(detached.remotes.every(remote => !remote.branchRemote)).toBe(true);
+	expect(await readRemoteMarker(library)).toBe(mirror);
+});
+
+it('explains the available next step when every fetch URL is unusable', async () => {
+	await using sandbox = await createSandbox();
+	const {project, library, options} = await setup(sandbox);
+	const local = await repositoryInfoWorkflow(options);
+	expect(local.status).toContain('Local only');
+	expect(local.upstreamHint).toContain('Add a remote');
+	await git(project, 'remote', 'add', 'origin', 'https://user:fixture@example.invalid/old.git?ticket=private');
+	const blocked = await repositoryInfoWorkflow(options);
+	expect(blocked.status).toMatch(/update.*Git.*add a remote/i);
+	expect(blocked.upstreamHint).toContain('usable fetch URL');
+	expect(blocked.ready).toBe(false);
+	expect(JSON.stringify(blocked)).not.toMatch(/fixture|ticket/);
+	await git(project, 'remote', 'add', 'other', 'https://example.invalid/current.git');
+	const available = await repositoryInfoWorkflow(options);
+	expect(available.status).toMatch(/upstream.*unchanged/i);
+	expect(available.upstreamHint).toMatch(/choose a restore source/i);
+	expect(await readRemoteMarker(library)).toBeUndefined();
+});
+
 it('shows each fetch URL, hides credentials and prevents saving them to a new marker', async () => {
 	await using sandbox = await createSandbox();
 	const {project, library, options} = await setup(sandbox);

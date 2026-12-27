@@ -135,6 +135,26 @@ export async function updateFixture(mode, scratch) {
 			await screen('consent');
 			// Built-in notes, searching and keyboard navigation require no decision or GitHub request.
 			await click('Workspace details');
+			await search('find project overrides');
+			await until("!!document.querySelector('#review-project-matches .setting-match')");
+			const project = await run(`(() => {
+				const input=document.getElementById('review-project-filter');
+				const scope=document.getElementById('review-scope');
+				const list=document.getElementById('review-project-matches');
+				const press=key=>input.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+				press('PageDown');
+				const paged=list.contains(document.activeElement) && list.innerText.includes('dashboard');
+				const fits=list.scrollWidth<=list.clientWidth;
+				input.focus();
+				input.value='TOOLS\\\\ATLAS';
+				input.dispatchEvent(new Event('input'));
+				const before=scope.value;
+				press('Enter');
+				return {paged,fits,before,after:document.getElementById('review-scope').value};
+			})()`);
+			assert.deepEqual(project, {paged: true, fits: true, before: '', after: 'tools/atlas'});
+			assert.equal(await run("document.querySelector('#update-consent').hidden"), false);
+			assert.deepEqual(requests, []);
 			await search('running release notes');
 			assert.equal(await run('document.activeElement.id'), 'running-notes');
 			assert.equal(await run("document.querySelector('#running-notes').parentElement.open"), true);
@@ -203,11 +223,52 @@ export async function updateFixture(mode, scratch) {
 			await click('Check now');
 			await until("window.repoLib.updateStatus().then(s=>s.phase==='checking')");
 			await verifyNotes();
+			// A publisher can edit the text without changing the version.
+			releaseInfo.body += '\n- Updated backup instructions.';
 			finishCheck();
 			await until("document.querySelector('#release-check').innerText.includes('multiple workspaces')");
 			await verifyNotes();
 			assert.equal(requests.length, 2);
 			await screen('release-filter');
+			// Context navigation shows the original text with plain, non-executable matches.
+			const move = backwards =>
+				run(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{
+					key:'Enter', shiftKey:${backwards}, bubbles:true, cancelable:true
+				}))`);
+			const position = () =>
+				run(`[...document.querySelectorAll('#offered-notes-content mark')]
+				.findIndex(mark=>mark.getAttribute('aria-current')==='true')`);
+			await move(false);
+			assert.equal(await position(), 0);
+			assert.match(await run("document.querySelector('#offered-notes-content').innerText"), /backup flow/u);
+			assert.match(
+				await run("document.querySelector('#offered-notes-content').innerText"),
+				/Updated backup instructions/u,
+			);
+			assert.equal(await run("!!document.querySelector('#offered-notes-content img')"), false);
+			await move(true);
+			assert.equal(await position(), 18);
+			await click('Next matching note');
+			assert.equal(await position(), 0);
+			await click('Previous matching note');
+			assert.equal(await position(), 18);
+			assert.equal(await run('document.activeElement.id'), 'offered-notes-filter');
+			const noteScroll = await run("document.querySelector('#offered-notes-content').scrollTop");
+			assert.ok(noteScroll > 0);
+			await click('Check now');
+			await until("window.repoLib.updateStatus().then(s=>s.phase==='checking')");
+			assert.equal(await position(), 18);
+			finishCheck();
+			await until("document.querySelector('#release-check').innerText.includes('multiple workspaces')");
+			assert.equal(await position(), 18);
+			assert.equal(await run('document.activeElement.id'), 'offered-notes-filter');
+			assert.equal(await run("document.querySelector('#offered-notes-content').scrollTop"), noteScroll);
+			assert.equal(await run("document.querySelector('#running-notes-filter').value"), '');
+			assert.equal(requests.length, 3);
+			await screen('release-context');
+			await click('Show context');
+			await run("document.querySelector('#offered-notes-content').scrollTop=" + scroll);
+			await verifyNotes();
 			// A replacement release gets its own disclosure, query and keyboard focus.
 			Object.assign(releaseInfo, release(false, '99.1.2'));
 			await click('Check now');
@@ -217,8 +278,9 @@ export async function updateFixture(mode, scratch) {
 			await until("document.querySelector('#offered-notes')?.textContent.includes('99.1.2')");
 			assert.equal(await run("document.querySelector('#offered-notes-filter').value"), '');
 			assert.equal(await run("document.querySelector('#offered-notes').parentElement.open"), false);
+			assert.equal(await run("document.querySelectorAll('#offered-notes-content mark').length"), 0);
 			assert.equal(await run('document.activeElement.id'), 'release-check');
-			assert.equal(requests.length, 3);
+			assert.equal(requests.length, 4);
 			await writeFile(file, config);
 			console.log('Confirmed no traffic before consent, dismissal and live workspace compatibility.');
 			app.quit();

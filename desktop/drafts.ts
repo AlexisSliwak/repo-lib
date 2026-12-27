@@ -65,6 +65,7 @@ export class FormDrafts {
 	private working: Snapshot | undefined;
 	private field: {id: number; label: string} | undefined;
 	private readonly visited = new Set<string>();
+	private reviewed = false;
 	private timer: ReturnType<typeof setTimeout> | undefined;
 	private pending = Promise.resolve();
 	private revision = 0;
@@ -103,7 +104,9 @@ export class FormDrafts {
 	}
 	begin(command: unknown, workspace: Workspace | null, project: unknown, request: unknown, recover = false) {
 		this.interrupted = false;
+		this.reviewed = false;
 		this.visited.clear();
+		this.working = undefined;
 		const draft = workspace?.locked ? undefined : form(command, project, request);
 		if (recover) {
 			if (!draft || JSON.stringify(draft) !== JSON.stringify(this.summary(workspace))) throw new Error(changed);
@@ -128,6 +131,11 @@ export class FormDrafts {
 			this.working = undefined;
 			return;
 		}
+		// Only the part before the first review is repeatable. Later questions
+		// may already follow changes to Git, the library or the workspace.
+		if (this.working && this.working === this.saved && this.visited.size && !this.reviewed && prompt.kind !== 'review')
+			prompt.canEdit = true;
+		if (prompt.kind === 'confirm' || prompt.kind === 'review') this.reviewed = true;
 		if (!this.working || prompt.kind !== 'text') return;
 		this.field = {id: prompt.id, label: prompt.message};
 		this.visited.add(prompt.message);
@@ -141,9 +149,9 @@ export class FormDrafts {
 		const existing = draft.fields.find(field => field.label === label);
 		if (existing) existing.value = value;
 		else {
-			// Retrying setup can switch between a worktree and a backup. Keep the
-			// common name but drop paths belonging to the abandoned setup mode.
-			if (draft.command === 'workspace') draft.fields = draft.fields.filter(field => this.visited.has(field.label));
+			// A different setup mode or upstream remote can change which fields apply.
+			if (draft.command === 'workspace' || draft.command === 'init' || draft.command === 'setUpstream')
+				draft.fields = draft.fields.filter(field => this.visited.has(field.label));
 			if (draft.fields.length >= (draft.command === 'workspace' ? 4 : 3)) return;
 			draft.fields.push({label, value});
 		}

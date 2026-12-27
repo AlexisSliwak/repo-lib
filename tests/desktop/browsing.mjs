@@ -214,6 +214,12 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	assert.equal(await run("document.querySelectorAll('.project-result.blocked').length"), 9);
 	assert.equal(await run("document.querySelectorAll('.project-result.empty-result').length"), 1);
 	assert.equal(await run("document.querySelectorAll('.project-result.same').length"), 0);
+	await chooseFilter('empty-result');
+	assert.deepEqual(await run("Array.from(document.querySelectorAll('.project'), el => el.dataset.project)"), ['alpha']);
+	await chooseFilter('blocked');
+	assert.equal(await run("document.querySelectorAll('.project').length"), 9);
+	assert.equal(await run("document.querySelectorAll('.project-result.blocked').length"), 9);
+	await chooseFilter('all');
 	assert.equal(await run("document.querySelector('.check-status').innerText.includes('3 of 12 checked')"), true);
 	assert.equal(await run("document.querySelector('main').innerText.includes('worktree-local')"), false);
 	await selectReplacement(true);
@@ -282,6 +288,33 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	await selectReplacement(false);
 	await reload();
 	await ready();
+	for (let i = 1; i <= 5; i++)
+		execFileSync('git', ['config', '--add', 'remote.alias.url', 'https://example.invalid/atlas-' + i], {cwd: local});
+	await click('Repository settings');
+	await until('!!document.querySelector(".remote-filter input")');
+	await setInput('.remote-filter input', 'atlas-3');
+	await click('Session activity', '.nav-item');
+	await selectReplacement(true);
+	await reload();
+	await click('Go back');
+	await until('!!document.querySelector(".remote-filter input")');
+	assert.equal(
+		await run("document.querySelector('.remote-filter input').value"),
+		'',
+		'Repository history must not restore searches from a replaced profile',
+	);
+	await setInput('.remote-filter input', 'atlas-4');
+	await click('Go back');
+	await ready();
+	await selectReplacement(false);
+	await reload();
+	await ready();
+	await click('Go forward');
+	await until('!!document.querySelector(".remote-filter input")');
+	assert.equal(await run("document.querySelector('.remote-filter input').value"), '');
+	await click('Project files');
+	await ready();
+	execFileSync('git', ['config', '--remove-section', 'remote.alias'], {cwd: local});
 	await click('Project library', '.nav-item');
 	// The old count is a shortcut to a fresh check. A project that now matches must not open an empty filter.
 	const zephyr = path.join(scratch, 'projects', 'zephyr');
@@ -329,16 +362,50 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	await setInput('main input[type=search]', 'yaml');
 	await click('Repository settings');
 	await until("document.querySelector('main').innerText.includes('Local only')");
-	await click('Project files');
+	await key('k', true);
+	await setInput('.switcher input', 'Project files');
+	await click('Project files', '.quick-option .option-title');
+	await until('!!document.querySelector(".file-row")');
+	assert.deepEqual(await rows(), ['find-this.yaml']);
+	// Forward reopens a view, never the previous snapshot or approval.
+	const travel = key =>
+		run(
+			`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:${JSON.stringify(key)}, altKey:true, bubbles:true, cancelable:true}))`,
+		);
+	assert.equal(await run("document.querySelector('#go-forward')?.hidden"), false);
+	await run("document.querySelector('main input[type=search]').focus()");
+	await travel('ArrowRight');
+	assert.deepEqual(await rows(), ['find-this.yaml'], 'Editing a search must not navigate');
+	await click('Go forward');
+	await until("document.querySelector('main').innerText.includes('Local only')");
+	await click('Go back');
 	await until('!!document.querySelector(".file-row")');
 	assert.deepEqual(await rows(), ['find-this.yaml']);
 	await click('Workspace details', '.nav-item');
+	assert.ok(await run("document.querySelector('#go-forward').hidden"), 'A new visit replaces forward history');
 	await until('!!document.querySelector("#appearance")');
+	await click('Backups', '.settings-tabs button');
 	await run(
 		"document.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowLeft', altKey:true, bubbles:true,cancelable:true}))",
 	);
 	await until('!!document.querySelector(".file-row")');
 	assert.deepEqual(await rows(), ['find-this.yaml']);
+	await travel('ArrowRight');
+	await until("document.querySelector('.settings-tab[aria-pressed=true]')?.textContent==='Backups'");
+	await click('Go back');
+	await until('!!document.querySelector(".file-row")');
+	await click('Go back');
+	await until("!!document.querySelector('.project')");
+	assert.equal(await run('document.querySelector("main input[type=search]").value'), 'find-this');
+	await writeFile(path.join(zephyr, 'find-this.yaml'), 'changed after leaving the project\n');
+	await click('Go forward');
+	await until("!!document.querySelector('.file-condition.different')");
+	assert.deepEqual(await rows(), ['find-this.yaml']);
+	assert.equal(await run("!!document.querySelector('dialog[open]')"), false);
+	assert.equal(await run("document.body.innerText.includes('changed after leaving')"), false);
+	await writeFile(path.join(zephyr, 'find-this.yaml'), 'matching file\n');
+	await reload();
+	await until("!!document.querySelector('.file-condition.same')");
 	await setInput('main input[type=search]', 'find-this');
 	await key('k', true);
 	await until('!!document.querySelector(".switcher[open]")');
@@ -376,6 +443,42 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	assert.deepEqual(await rows(), ['.env', 'readme.local']);
 	await setInput('.scope-filter', 'profile', 'change');
 	assert.deepEqual(await rows(), ['.env']);
+	await click('Refresh stored', '.sync-tools button');
+	await until("!!document.querySelector('.review-panel')");
+	assert.equal(await run("document.querySelector('.selection-count').textContent"), '3 of 3 selected');
+	assert.match(await run("document.querySelector('.browser-notice').innerText"), /1 of 3 changes/);
+	assert.match(
+		await run("document.querySelector('.browser-notice button').getAttribute('aria-description')"),
+		/uncheck everything else.*Tracked removals are excluded/,
+	);
+	await click('Limit to matches', 'dialog button');
+	assert.equal(await run("document.querySelector('.review-kind').value"), 'browser');
+	assert.deepEqual(await run("Array.from(document.querySelectorAll('.review-paths input'), box=>box.value)"), ['.env']);
+	assert.equal(await run("document.querySelector('.selection-count').textContent"), '1 of 3 selected');
+	await setInput('.review-kind', '', 'change');
+	assert.equal(await run("document.querySelectorAll('.review-paths input').length"), 3);
+	assert.deepEqual(await run("Array.from(document.querySelectorAll('.review-paths input:checked'), box=>box.value)"), [
+		'.env',
+	]);
+	await click('Cancel', 'dialog button');
+	await click('Done', 'dialog button');
+	await ready();
+	assert.equal(await run("document.querySelector('.scope-filter').value"), 'profile');
+	assert.equal(await readFile(path.join(shared, 'tracked.txt'), 'utf8'), 'superseded fixture\n');
+	assert.equal(await readFile(path.join(profilePath(scratch), '.env'), 'utf8'), 'profile-original\n');
+	await click('Refresh stored', '.sync-tools button');
+	await click('Limit to matches', 'dialog button');
+	await click('Apply 1 change', 'dialog button');
+	await click('Done', 'dialog button');
+	await until("!document.querySelector('dialog[open]') && !!document.querySelector('.scope-filter')");
+	assert.equal(await readFile(path.join(profilePath(scratch), '.env'), 'utf8'), 'worktree-local\n');
+	assert.equal(await readFile(path.join(shared, '.env'), 'utf8'), 'shared-default\n');
+	assert.equal(await readFile(path.join(shared, 'readme.local'), 'utf8'), 'test-only-content\n');
+	assert.equal(await readFile(path.join(shared, 'tracked.txt'), 'utf8'), 'superseded fixture\n');
+	// Reset the fixture for the independent single-file comparison below.
+	await writeFile(path.join(profilePath(scratch), '.env'), 'profile-original\n');
+	await reload();
+	await ready();
 	await setInput('.scope-filter', 'shared', 'change');
 	assert.deepEqual(await rows(), ['readme.local']);
 	await setInput('main input[type=search]', '.env');

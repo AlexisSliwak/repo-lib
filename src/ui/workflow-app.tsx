@@ -107,29 +107,112 @@ function usePromptInput(cancel: () => void, handle: (input: string, key: Key) =>
 	return {ready, warning};
 }
 
+interface Line {
+	value: string;
+	cursor: number;
+}
+
 const graphemes = new Intl.Segmenter();
-function previousCharacter(value: string, cursor: number) {
-	return graphemes.segment(value).containing(cursor - 1)?.index ?? 0;
+
+function replaceRange(value: string, start: number, end: number, text = ''): Line {
+	value = value.slice(0, start) + text + value.slice(end);
+	let cursor = start + text.length;
+	// Joining the two sides can create a single grapheme across the old boundary.
+	const joined = graphemes.segment(value).containing(cursor);
+	if (joined && joined.index < cursor) cursor = joined.index + joined.segment.length;
+	return {value, cursor};
+}
+
+function insert({value, cursor}: Line, text: string) {
+	return replaceRange(value, cursor, cursor, text);
+}
+
+function moveCursor({value, cursor}: Line, backward: boolean, byWord: boolean) {
+	const characters = graphemes.segment(value);
+	let inWord = false;
+	// Skip leading separators, then one word. Keep punctuation in names like .env.local.
+	while (true) {
+		const character = characters.containing(backward ? cursor - 1 : cursor);
+		if (!character) return cursor;
+		if (/^[\s/\\]/u.test(character.segment)) {
+			if (inWord) return cursor;
+		} else inWord = true;
+		cursor = backward ? character.index : character.index + character.segment.length;
+		if (!byWord) return cursor;
+	}
+}
+
+function editLine(line: Line, input: string, key: Key): Line {
+	const {value, cursor} = line;
+	if (key.ctrl && input === 'u') return {value: '', cursor: 0};
+	if (key.ctrl && input === 'k') return {value: value.slice(0, cursor), cursor};
+	if (key.home || (key.ctrl && input === 'a')) return {value, cursor: 0};
+	if (key.end || (key.ctrl && input === 'e')) return {value, cursor: value.length};
+	const eraseWord = key.ctrl && input === 'w';
+	const backward = key.leftArrow || key.backspace || eraseWord;
+	if (backward || key.rightArrow || key.delete) {
+		const next = moveCursor(line, backward, key.ctrl);
+		if (key.backspace || key.delete || eraseWord)
+			return replaceRange(value, Math.min(next, cursor), Math.max(next, cursor));
+		return {value, cursor: next};
+	}
+	return input && !key.ctrl ? insert(line, input) : line;
+}
+
+function lineText({value, cursor}: Line, endCursor = ' ') {
+	const character = graphemes.segment(value).containing(cursor)?.segment ?? '';
+	return (
+		<>
+			{terminalText(value.slice(0, cursor))}
+			<Text inverse>{terminalText(character) || endCursor}</Text>
+			{terminalText(value.slice(cursor + character.length))}
+		</>
+	);
+}
+
+function searchKey(text: string) {
+	// Preserve displayed control escapes, but allow Windows folders followed
+	// by ordinary filenames such as u1234.json.
+	return terminalText(text)
+		.normalize()
+		.toLowerCase()
+		.replace(/\\(?:u(?:[\da-f]{4}|\{[\da-f]{1,6}\}))?/gu, match => {
+			if (match.length === 1) return '/';
+			const code = Number.parseInt(match[2] === '{' ? match.slice(3, -1) : match.slice(2), 16);
+			if (code <= 0x10ffff) {
+				const value = String.fromCodePoint(code);
+				if (terminalText(value) !== value) return match;
+			}
+			return '/' + match.slice(1);
+		});
 }
 
 function SelectInput({message, options, submit, cancel}: Question<string> & {options: readonly SelectOption[]}) {
 	const {rows} = useWindowSize();
 	// Leave room for the question, the focused option's description and shortcuts.
 	const page = Math.max(1, Math.min(7, rows - 9));
-	const {state, latest, update} = usePromptState({query: '', matches: options, index: 0});
+	const {state, latest, update} = usePromptState({query: {value: '', cursor: 0}, matches: options, index: 0});
 	// Only index displayed labels, lazily and for this prompt's lifetime.
 	const searchLabels = useRef<string[]>([]);
-	const filter = (query: string) => {
-		const needle = terminalText(query).normalize().toLowerCase();
-		const matches = needle
+	const filter = (query: Line) => {
+		const previous = latest.current;
+		if (query.value === previous.query.value) {
+			if (query.cursor !== previous.query.cursor) update({...previous, query});
+			return;
+		}
+		const terms = searchKey(query.value)
+			.split(/\s+/u)
+			.map(term => term.replace(/^(?:\.\/)+/u, ''))
+			.filter(Boolean);
+		const matches = terms.length
 			? options.filter((option, index) => {
-					const label = (searchLabels.current[index] ??= terminalText(option.label).normalize().toLowerCase());
-					return label.includes(needle);
+					const label = (searchLabels.current[index] ??= searchKey(option.label));
+					return terms.every(term => label.includes(term));
 				})
 			: options;
-		update({query, matches, index: 0});
+		const focused = previous.matches[previous.index];
+		update({query, matches, index: focused ? Math.max(0, matches.indexOf(focused)) : 0});
 	};
-	const append = (text: string) => filter(latest.current.query + text);
 	const {ready, warning} = usePromptInput(
 		cancel,
 		(input, key) => {
@@ -138,9 +221,8 @@ function SelectInput({message, options, submit, cancel}: Question<string> & {opt
 				const position = Math.max(0, Math.min(next, matches.length - 1));
 				if (position !== index) update({query, matches, index: position});
 			};
-			if (key.ctrl) {
-				if (input === 'u' && query) filter('');
-			} else if (key.return) {
+			if (key.ctrl) filter(editLine(query, input, key));
+			else if (key.return) {
 				const selected = matches[index];
 				if (selected) submit(selected.value);
 			} else if (key.upArrow) move(index - 1);
@@ -149,28 +231,29 @@ function SelectInput({message, options, submit, cancel}: Question<string> & {opt
 			else if (key.pageDown) move(index + page);
 			else if (key.home) move(0);
 			else if (key.end) move(matches.length - 1);
-			else if (key.backspace && query) filter(query.slice(0, previousCharacter(query, query.length)));
-			else if (input) append(input);
+			else filter(editLine(query, input, key));
 		},
-		append,
+		text => filter(insert(latest.current.query, text)),
 	);
 	if (!ready) return null;
 	const {index, matches, query} = state;
 	const start = Math.max(0, Math.min(index - Math.floor(page / 2), matches.length - page));
 	const selected = matches[index];
 	const hint = selected
-		? '↑ ↓ move · ' + (query ? 'Ctrl+U clear' : 'Type to filter') + ' · Enter to choose'
-		: query
-			? 'Backspace to edit · Ctrl+U to clear'
+		? '↑ ↓ move · ' +
+			(query.value ? '← → edit · Ctrl+U clear' : 'Type to filter (words in any order)') +
+			' · Enter to choose'
+		: query.value
+			? '← → move · Backspace to edit · Ctrl+W delete word · Ctrl+U clear'
 			: 'No options available';
 	return question(
 		message,
 		hint,
 		<>
 			<Text>
-				{query && 'Filter “' + terminalText(query) + '” · '}
+				{query.value && <>Filter “{lineText(query, '')}” · </>}
 				{selected ? index + 1 + ' of ' + matches.length : 'No matches'}
-				{query && ' (' + options.length + ' total)'}
+				{query.value && ' (' + options.length + ' total)'}
 			</Text>
 			{matches.slice(start, start + page).map((option, offset) => {
 				const focused = start + offset === index;
@@ -207,52 +290,33 @@ function TextInput({
 	detail: string;
 }) {
 	const {state, latest, update} = usePromptState({value: initial, cursor: initial.length});
-	const edit = (value: string, cursor: number) => {
-		// Joining the two sides can create a single grapheme across the old boundary.
-		const joined = graphemes.segment(value).containing(cursor);
-		if (joined && joined.index < cursor) cursor = joined.index + joined.segment.length;
-		update({value, cursor});
-	};
-	const insert = (text: string) => {
-		const {value, cursor} = latest.current;
-		edit(value.slice(0, cursor) + text + value.slice(cursor), cursor + text.length);
-	};
 	const {ready, warning} = usePromptInput(
 		cancel,
 		(input, key) => {
-			const {value, cursor} = latest.current;
-			if (key.ctrl && input === 'u') update({value: '', cursor: 0});
-			else if (key.home || (key.ctrl && input === 'a')) update({value, cursor: 0});
-			else if (key.end || (key.ctrl && input === 'e')) update({value, cursor: value.length});
-			else if (key.ctrl) return;
-			else if (key.return) submit(value);
-			else if (key.leftArrow || key.backspace) {
-				const previous = previousCharacter(value, cursor);
-				if (key.backspace) edit(value.slice(0, previous) + value.slice(cursor), previous);
-				else update({value, cursor: previous});
-			} else if (key.rightArrow || key.delete) {
-				const next = cursor + (graphemes.segment(value).containing(cursor)?.segment.length ?? 0);
-				if (key.delete) edit(value.slice(0, cursor) + value.slice(next), cursor);
-				else update({value, cursor: next});
-			} else if (input) insert(input);
+			if (key.return && !key.ctrl) submit(latest.current.value);
+			else update(editLine(latest.current, input, key));
 		},
-		insert,
+		text => update(insert(latest.current, text)),
 	);
 	if (!ready) return null;
 	const {value, cursor} = state;
-	const character = graphemes.segment(value).containing(cursor)?.segment ?? '';
+	const hint = value
+		? '← → edit · Ctrl+Left/Right by word' +
+			(/[/\\]/u.test(value) ? ' or folder' : '') +
+			' · Home/End jump' +
+			(cursor < value.length ? ' · Ctrl+K clear rest' : '') +
+			'\nCtrl+W delete word · Ctrl+U clear · Enter to submit'
+		: 'Type or paste one line · Enter to submit';
 	return question(
 		message,
-		'← → edit · Home/End jump · Ctrl+U clear · Enter to submit',
+		hint,
 		<>
 			{detail && <Text>{terminalText(detail)}</Text>}
 			<Text>
 				<Text aria-hidden color="cyan">
 					{'> '}
 				</Text>
-				{terminalText(value.slice(0, cursor))}
-				<Text inverse>{terminalText(character) || ' '}</Text>
-				{terminalText(value.slice(cursor + character.length))}
+				{lineText(state)}
 				{!value && example && <Text dimColor>{'Example · ' + terminalText(example)}</Text>}
 			</Text>
 		</>,

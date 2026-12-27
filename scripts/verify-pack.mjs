@@ -213,6 +213,9 @@ try {
 	const active = cli('list');
 	if (!active.includes('• .env') || !active.includes('• staging-only') || active.includes('PACKAGED_PROFILE'))
 		throw new Error('Packaged CLI did not list the expected shared and private file names.');
+	const selected = cli('list', '--path', 'staging-only', '--path', '.env');
+	if (!/^repo-lib\r?\n• \.env\r?\n• staging-only$/u.test(selected))
+		throw new Error('Packaged CLI did not list the selected paths in project order.');
 	const vaultHelp = cli('vault', '--help');
 	if (
 		![
@@ -233,7 +236,9 @@ try {
 		throw new Error('Packaged CLI is missing vault help.');
 	const help = cli('status', '--help');
 	if (
-		!['status [--full] [--json]', '--changed', '--linked', '--check'].every(flag => help.includes(flag)) ||
+		!['status [--full] [--json | --summary]', '--path <path>', '--changed', '--linked', '--check'].every(flag =>
+			help.includes(flag),
+		) ||
 		cli('help', 'status') !== help
 	)
 		throw new Error('Packaged CLI status help is missing or inconsistent.');
@@ -264,6 +269,18 @@ try {
 		JSON.parse(cli('status', '--linked', '--check', '--json')).files.length !== 0
 	)
 		throw new Error('Packaged CLI returned an inconsistent filtered status or exit code.');
+	const summary = run(
+		pnpmCommand(),
+		['exec', 'repo-lib', 'status', '--summary', '--path', 'staging-only', '--check'],
+		projectRoot,
+		{...smokeEnv, REPO_LIB_CONFIG: configPath},
+		3,
+	);
+	if (
+		!summary.stdout.includes('Library only (1)') ||
+		/Git tracked|staging-only|\.env|tracked\.txt|PACKAGED_/u.test(summary.stdout)
+	)
+		throw new Error('Packaged CLI summary showed filenames or counted files outside the selection.');
 	if (!cli('workspace', 'list').includes('Default (active)')) throw new Error('Missing original workspace.');
 	const second = {
 		schemaVersion: 1,

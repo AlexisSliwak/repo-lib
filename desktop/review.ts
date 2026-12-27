@@ -1,7 +1,8 @@
-import type {SyncReview} from '../src/core/workflows.js';
+import type {StoredFile, SyncReview} from '../src/core/workflows.js';
+import type {ProfileView} from '../src/core/profiles.js';
 import type {Preview} from './contracts.js';
 import {searchKey, searchTerms} from './catalog.js';
-import {changeStarts, diffText, splitRows, type DiffLine, type TextDiff} from './diff.js';
+import {changeStarts, diffText, findDiffMatches, splitRows, type DiffLine, type TextDiff} from './diff.js';
 import {
 	button,
 	group,
@@ -26,6 +27,37 @@ export interface ReviewTarget {
 	linked?: boolean;
 	action: 'create' | 'replace' | 'linked';
 }
+
+interface BrowserFilter {
+	files: readonly string[];
+	rows: StoredFile[];
+	profile: ProfileView;
+}
+
+function copyOwner(plan: SyncReview, file: string) {
+	return plan.copyProfiles && Object.hasOwn(plan.copyProfiles, file) ? plan.copyProfiles[file] : undefined;
+}
+
+// Match only the same copies and operation. A tracked cleanup can involve
+// inactive profiles, including copies that weren't visible in the browser.
+function browserCopies(plan: SyncReview, linked: ReadonlySet<string>, {files, rows, profile}: BrowserFilter) {
+	const matches = new Set<string>();
+	if (plan.direction === 'linked' || plan.profileChange || !files.length) return matches;
+	const shown = new Set(files);
+	const overrides = new Set(profile.overrides);
+	const active = profile.profiles.find(item => item.active)?.id;
+	const create = new Set(plan.create);
+	const replace = new Set(plan.replace);
+	for (const {file, condition, linked: wasLinked} of rows) {
+		if (!shown.has(file) || linked.has(file) !== !!wasLinked) continue;
+		const owner = copyOwner(plan, file);
+		if (overrides.has(file) ? !active || active !== owner : owner !== undefined) continue;
+		if (condition === 'different' && replace.has(file)) matches.add(file);
+		if (condition === 'missing' && plan.direction === 'restore' && create.has(file)) matches.add(file);
+	}
+	return matches;
+}
+
 const statuses = {
 	create: 'Added',
 	replace: 'Modified',
@@ -33,24 +65,53 @@ const statuses = {
 	publish: 'Update library',
 	remember: 'Remember match',
 };
-function lineCell(line: DiffLine | undefined, side: 'old' | 'new' | 'both', showEndings: boolean) {
+interface DisplayLine {
+	text: string;
+	endOfText: number;
+	ending: string;
+	copies: HTMLElement[];
+}
+
+function displayLine(line: DiffLine, showEndings: boolean): DisplayLine {
+	const end = line.text.match(/(?:\r\n|\r|\n)$/u)?.[0] ?? '';
+	const text = line.text.slice(0, line.text.length - end.length).replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, escapeControl);
+	let endOfText = text.length;
+	while (line.kind !== 'context' && (text[endOfText - 1] === ' ' || text[endOfText - 1] === '\t')) endOfText--;
+	const ending = !end ? 'No final newline' : !showEndings ? '' : end === '\r\n' ? 'CRLF' : end === '\n' ? 'LF' : 'CR';
+	return {text, endOfText, ending, copies: []};
+}
+
+function writeLine(line: DisplayLine, offset = 0, length = 0) {
+	const {text, endOfText, ending} = line;
+	const append = (parent: HTMLElement, start: number, end: number) => {
+		if (start < endOfText) parent.append(text.slice(start, Math.min(end, endOfText)));
+		if (end > Math.max(endOfText, start)) {
+			const space = node('span', 'trailing-space', text.slice(Math.max(start, endOfText), end));
+			space.title = 'Trailing whitespace';
+			parent.append(space);
+		}
+	};
+	for (const code of line.copies) {
+		code.replaceChildren();
+		if (length) {
+			append(code, 0, offset);
+			const current = node('mark');
+			append(current, offset, offset + length);
+			code.append(current);
+		}
+		append(code, offset + length, text.length);
+		if (ending) code.append(node('span', 'line-ending', ending));
+	}
+}
+
+function lineCell(line: DiffLine | undefined, side: 'old' | 'new' | 'both', lines: Map<DiffLine, DisplayLine>) {
 	const cell = group('diff-line ' + (line?.kind ?? 'blank'));
 	if (!line) return cell;
 	if (side !== 'new') cell.append(node('span', 'line-no', String(line.oldNumber ?? '')));
 	if (side !== 'old') cell.append(node('span', 'line-no', String(line.newNumber ?? '')));
 	const mark = line.kind === 'add' ? '+' : line.kind === 'remove' ? '−' : ' ';
-	const end = line.text.match(/(?:\r\n|\r|\n)$/u)?.[0] ?? '';
-	const raw = line.text.slice(0, line.text.length - end.length);
-	let endOfText = raw.length;
-	while (line.kind !== 'context' && (raw[endOfText - 1] === ' ' || raw[endOfText - 1] === '\t')) endOfText--;
-	const code = node('code', '', raw.slice(0, endOfText).replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, escapeControl));
-	if (endOfText < raw.length) {
-		const whitespace = node('span', 'trailing-space', raw.slice(endOfText));
-		whitespace.title = 'Trailing whitespace';
-		code.append(whitespace);
-	}
-	if (!end) code.append(node('span', 'line-ending', 'No final newline'));
-	else if (showEndings) code.append(node('span', 'line-ending', end === '\r\n' ? 'CRLF' : end === '\n' ? 'LF' : 'CR'));
+	const code = node('code');
+	lines.get(line)!.copies.push(code);
 	cell.append(node('span', 'line-mark', mark), code);
 	return cell;
 }
@@ -61,7 +122,10 @@ function renderLines(diff: TextDiff, layout: Layout) {
 		body.classList.add('wide-line-numbers');
 	const changes = document.createDocumentFragment();
 	const stops: HTMLElement[] = [];
+	const lines = new Map<DiffLine, DisplayLine>();
 	for (const hunk of diff.hunks) {
+		// The search order is independent of the layout. Split context appears twice, but counts once.
+		for (const line of hunk.lines) lines.set(line, displayLine(line, diff.showEndings));
 		// Keep the header and leading context in view for the first edit in each hunk.
 		const heading = node('div', 'diff-hunk', hunk.header);
 		changes.append(heading);
@@ -69,24 +133,21 @@ function renderLines(diff: TextDiff, layout: Layout) {
 		const later = new Set(changeStarts(hunk.lines).slice(1));
 		if (layout === 'Split') {
 			for (const row of splitRows(hunk.lines)) {
-				const pair = group(
-					'diff-pair',
-					lineCell(row.left, 'old', diff.showEndings),
-					lineCell(row.right, 'new', diff.showEndings),
-				);
+				const pair = group('diff-pair', lineCell(row.left, 'old', lines), lineCell(row.right, 'new', lines));
 				if ((row.left && later.has(row.left)) || (row.right && later.has(row.right))) stops.push(pair);
 				changes.append(pair);
 			}
 		} else {
 			for (const line of hunk.lines) {
-				const cell = lineCell(line, 'both', diff.showEndings);
+				const cell = lineCell(line, 'both', lines);
 				if (later.has(line)) stops.push(cell);
 				changes.append(cell);
 			}
 		}
 	}
+	for (const line of lines.values()) writeLine(line);
 	body.append(changes);
-	return {body, stops};
+	return {body, stops, lines: [...lines.values()]};
 }
 
 function jumpControls(unit: 'file' | 'change', step: (by: number) => void) {
@@ -105,7 +166,92 @@ function jumpControls(unit: 'file' | 'change', step: (by: number) => void) {
 	return {navigation, position};
 }
 
+function diffSearch(body: HTMLElement) {
+	const input = searchInput('Find in displayed lines', 'Find in displayed lines', 'text-input');
+	input.maxLength = 1024;
+	input.title = 'Search the displayed lines only. Enter goes forward, Shift+Enter goes back and Escape closes Find.';
+	input.setAttribute('aria-description', input.title);
+	const position = node('span', 'diff-match-count');
+	position.setAttribute('role', 'status');
+	const previous = iconButton('Previous match', 'back', () => jump(-1));
+	const next = iconButton('Next match', 'right', () => jump(1));
+	previous.title += ' (Shift+Enter)';
+	next.title += ' (Enter)';
+	const close = iconButton('Close Find', 'close', dismiss);
+	const bar = group('diff-search', input, position, previous, next, close);
+	const open = iconButton('Find in displayed lines', 'search', () => {
+		bar.hidden = false;
+		open.setAttribute('aria-expanded', 'true');
+		input.focus();
+		input.select();
+	});
+	open.dataset.dialogFind = '';
+	let lines: DisplayLine[] = [];
+	let matches = findDiffMatches([], '');
+	let current = 0;
+	let marked: DisplayLine | undefined;
+	function jump(by: number) {
+		const {count} = matches;
+		current = count ? (current + by + count) % count : 0;
+		const hit = matches.at(current);
+		const line = hit && lines[hit.line];
+		if (marked && marked !== line) writeLine(marked);
+		marked = line;
+		previous.disabled = next.disabled = count < 2;
+		position.textContent = count ? `${current + 1} / ${count}` : input.value ? 'No matches' : '';
+		position.setAttribute('aria-label', count ? `Match ${current + 1} of ${count}` : position.textContent);
+		if (!hit || !marked) return;
+		writeLine(marked, hit.offset, input.value.length);
+		const bounds = marked.copies[0]!.querySelector('mark')!.getBoundingClientRect();
+		const view = body.getBoundingClientRect();
+		if (bounds.top < view.top || bounds.bottom > view.bottom)
+			body.scrollTop += bounds.top - view.top - Math.max(0, (view.height - bounds.height) / 2);
+	}
+	function reset() {
+		bar.hidden = true;
+		open.setAttribute('aria-expanded', 'false');
+		input.value = '';
+		matches = findDiffMatches([], '');
+		jump(0);
+	}
+	function dismiss() {
+		reset();
+		open.focus();
+	}
+	input.oninput = () => {
+		matches = findDiffMatches(
+			lines.map(line => line.text),
+			input.value,
+		);
+		current = 0;
+		jump(0);
+	};
+	bar.onkeydown = event => {
+		if (event.isComposing || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+		if (event.key === 'Escape') {
+			event.preventDefault();
+			dismiss();
+		} else if (event.key === 'Enter' && event.target === input) {
+			event.preventDefault();
+			jump(event.shiftKey ? -1 : 1);
+		}
+	};
+	reset();
+	return {
+		open,
+		bar,
+		replace(rendered?: DisplayLine[]) {
+			// Forget private text and the query whenever we load or hide a file.
+			marked = undefined;
+			lines = rendered ?? [];
+			if (rendered) jump(0);
+			else reset();
+		},
+	};
+}
+
 function diffViewer(scope: HTMLElement, body: HTMLElement, layout: Layout) {
+	const find = diffSearch(body);
 	const layouts = group('diff-layout');
 	layouts.setAttribute('role', 'group');
 	layouts.setAttribute('aria-label', 'Diff layout');
@@ -139,7 +285,7 @@ function diffViewer(scope: HTMLElement, body: HTMLElement, layout: Layout) {
 		}
 		if (index !== current) highlight(index);
 	});
-	const tools = group('diff-tools', navigation, layouts);
+	const tools = group('diff-tools', find.open, navigation, layouts);
 	tools.hidden = true;
 	scope.addEventListener('keydown', event => {
 		if (
@@ -168,6 +314,7 @@ function diffViewer(scope: HTMLElement, body: HTMLElement, layout: Layout) {
 		stops = rendered.stops;
 		navigation.hidden = stops.length < 2;
 		if (!navigation.hidden) jump(current);
+		find.replace(rendered.lines);
 	};
 	for (const mode of ['Unified', 'Split'] as const)
 		layouts.append(
@@ -179,7 +326,9 @@ function diffViewer(scope: HTMLElement, body: HTMLElement, layout: Layout) {
 		);
 	return {
 		tools,
+		search: find.bar,
 		show(value: TextDiff | null) {
+			find.replace();
 			diff = value;
 			current = 0;
 			position.textContent = '';
@@ -194,6 +343,7 @@ export function reviewPanel(
 	onSelection: (count: number) => void,
 	preferences: ReviewPreferences,
 	focus?: ReviewTarget,
+	browser?: BrowserFilter,
 ) {
 	const storing = plan.direction === 'store';
 	const fixed = Boolean(plan.profileChange);
@@ -256,8 +406,8 @@ export function reviewPanel(
 		focus.action !== 'linked' &&
 		plan[focus.action].includes(focus.file) &&
 		linked.has(focus.file) === !!focus.linked &&
-		(plan.copyProfiles && Object.hasOwn(plan.copyProfiles, focus.file) ? plan.copyProfiles[focus.file] : undefined) ===
-			focus.profileId;
+		copyOwner(plan, focus.file) === focus.profileId;
+	const matchesFromBrowser = browser && !focused && !fixed ? browserCopies(plan, linked, browser) : undefined;
 	const included = new Set<string>(
 		fixed
 			? all
@@ -289,12 +439,14 @@ export function reviewPanel(
 			const counter = node('span', 'group-count');
 			const selectedCount = paths.reduce((sum, path) => sum + Number(included.has(path)), 0);
 			let normalized: string[] | undefined;
-			const filterPaths = (terms: string[], selectedOnly: boolean) => {
+			const filterPaths = (terms: string[], selectedOnly: boolean, subset?: Set<string>) => {
 				const keys = terms.length && (normalized ??= paths.map(file => searchKey(labelFor(file))));
-				if (!keys && !selectedOnly) return paths;
+				if (!keys && !selectedOnly && !subset) return paths;
 				return paths.filter(
 					(file, index) =>
-						(!selectedOnly || included.has(file)) && (!keys || terms.every(term => keys[index]!.includes(term))),
+						(!subset || subset.has(file)) &&
+						(!selectedOnly || included.has(file)) &&
+						(!keys || terms.every(term => keys[index]!.includes(term))),
 				);
 			};
 			return {
@@ -364,6 +516,7 @@ export function reviewPanel(
 	const panel = group('review-panel', roots, group('diff-workspace', nav, detail));
 	const viewer = diffViewer(panel, body, preferences.layout);
 	header.append(viewer.tools, hide);
+	sides.before(viewer.search);
 	if (plan.profileChange)
 		panel.prepend(group('profile-review', icon('layers'), node('strong', '', plan.profileChange.explanation)));
 	if (plan.notice) panel.prepend(node('p', 'profile-review', plan.notice));
@@ -467,33 +620,65 @@ export function reviewPanel(
 	let selectedOnly = false;
 	let anchor: HTMLInputElement | undefined;
 	const filter = searchInput('Filter files…', 'Filter changed files', 'text-input diff-filter');
+	filter.dataset.dialogFind = '';
+	const kind = node('select', 'review-kind');
+	kind.setAttribute('aria-label', 'Filter by change type');
+	kind.title = fixed ? 'All changes apply together, even when filtered.' : 'Filtering does not change the selection.';
+	const option = (value: string, label: string, count: number) => {
+		const item = node('option', '', `${label} (${count})`);
+		item.value = value;
+		kind.append(item);
+	};
+	option('', 'All changes', count);
+	if (atRisk.size && atRisk.size < count) option('warnings', 'Linked warnings', atRisk.size);
+	if (linked.size > atRisk.size && linked.size < count) option('linked', 'Linked files', linked.size);
+	if (sections.length > 1)
+		for (const {title, paths, action} of sections)
+			option(title, action === 'publish' ? 'Update library' : title.split(' · ')[0]!, paths.length);
+	kind.onchange = () => renderFiles();
+	const focusFilter = () => (filter.isConnected ? filter : kind).focus();
 	const hidden = node('span', 'hidden-selection');
 	hidden.setAttribute('role', 'status');
-	const toggle = button(
-		'Show selected',
-		() => {
-			selectedOnly = !selectedOnly;
-			filter.value = '';
-			toggle.setAttribute('aria-pressed', String(selectedOnly));
-			toggle.textContent = selectedOnly ? 'Show all' : 'Show selected';
-			renderFiles();
-		},
-		'small link',
-	);
-	const narrow = button(
-		'Deselect others',
-		() => {
-			// Only remove checkmarks outside the filter. A match on another page still belongs to the result.
-			anchor = undefined;
-			const keep = sections.flatMap(section => section.matches).filter(file => included.has(file));
-			included.clear();
-			for (const file of keep) included.add(file);
-			for (const section of sections) section.selectedCount = section.matchingChecked;
-			updateSelection();
-			filter.focus();
-		},
-		'small link',
-	);
+	const show = (selected: boolean, category = '') => {
+		selectedOnly = selected;
+		filter.value = '';
+		kind.value = category;
+		toggle.setAttribute('aria-pressed', String(selectedOnly));
+		toggle.textContent = selectedOnly ? 'Show all' : 'Show selected';
+		renderFiles();
+	};
+	const toggle = button('Show selected', () => show(!selectedOnly), 'small link');
+	const keepMatches = () => {
+		// Only remove checkmarks outside the filter. A match on another page still belongs to the result.
+		anchor = undefined;
+		const keep = sections.flatMap(section => section.matches).filter(file => included.has(file));
+		included.clear();
+		for (const file of keep) included.add(file);
+		for (const section of sections) section.selectedCount = section.matchingChecked;
+		updateSelection();
+		focusFilter();
+	};
+	const narrow = button('Deselect others', keepMatches, 'small link');
+	if (matchesFromBrowser && matchesFromBrowser.size < count) {
+		const n = matchesFromBrowser.size;
+		const notice = node('p', 'focus-notice browser-notice');
+		if (n) {
+			option('browser', 'Browser matches', n);
+			const limit = button(
+				'Limit to matches',
+				() => {
+					show(false, 'browser');
+					keepMatches();
+					notice.remove();
+				},
+				'small',
+			);
+			limit.title = 'Show matching copies and uncheck everything else. Tracked removals are excluded.';
+			limit.setAttribute('aria-description', limit.title);
+			notice.append(`Your filters match ${n} of ${count} changes.`, limit);
+		} else notice.textContent = 'No file copies match the filtered list. This review includes the whole project.';
+		panel.prepend(notice);
+	}
 	const selectionTools = group('selection-tools', hidden, narrow, toggle);
 	const visibleCount = () => {
 		if (fixed) return;
@@ -665,7 +850,7 @@ export function reviewPanel(
 				break;
 			case 'ArrowUp':
 			case 'ArrowDown':
-				if (event.key === 'ArrowUp' && index === 0 && filter.isConnected) filter.focus();
+				if (event.key === 'ArrowUp' && index === 0 && (filter.isConnected || kind.isConnected)) focusFilter();
 				else moveTo(index + (event.key === 'ArrowUp' ? -1 : 1), column);
 				break;
 			case 'PageUp':
@@ -711,7 +896,7 @@ export function reviewPanel(
 			event.key !== 'F8' ||
 			!selected ||
 			total < 2 ||
-			event.target === filter ||
+			(event.target instanceof HTMLInputElement && event.target.type === 'search') ||
 			event.defaultPrevented ||
 			event.isComposing ||
 			event.altKey ||
@@ -724,7 +909,15 @@ export function reviewPanel(
 	});
 	const renderFiles = (reset = true) => {
 		const terms = searchTerms(filter.value);
-		const filtering = terms.length > 0 || selectedOnly;
+		const filtering = terms.length > 0 || selectedOnly || !!kind.value;
+		const subset =
+			kind.value === 'warnings'
+				? atRisk
+				: kind.value === 'linked'
+					? linked
+					: kind.value === 'browser'
+						? matchesFromBrowser
+						: undefined;
 		anchor = undefined;
 		total = 0;
 		list.replaceChildren();
@@ -739,7 +932,8 @@ export function reviewPanel(
 		if (atRisk.size) bulkLabel.title = manualHint;
 		for (const section of sections) {
 			const {paths, title: heading, check, counter, rows, pager} = section;
-			const filtered = section.filterPaths(terms, selectedOnly);
+			const filtered =
+				kind.value && !subset && kind.value !== heading ? [] : section.filterPaths(terms, selectedOnly, subset);
 			section.start = total;
 			total += filtered.length;
 			section.matches = filtered;
@@ -780,18 +974,22 @@ export function reviewPanel(
 				selectedOnly && !included.size ? 'Nothing selected. Choose Show all to include files.' : 'No matching files.';
 			list.append(node('p', 'diff-empty', message));
 		}
+		if (total && sections.every(section => section.matches.length === section.manualCount))
+			bulkText.textContent = 'Select individually';
 		checkPreview();
 		updateFilePosition();
 		updateSelection();
 	};
+	if (kind.options.length > 1) nav.append(kind);
 	if (count > 8) {
 		filter.title = 'Match words from a path or profile in any order. Press Down or Up for the first or last match.';
 		filter.oninput = () => renderFiles();
 		filter.onkeydown = event => {
 			if (event.isComposing || event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return;
-			if (event.key === 'Escape' && filter.value) {
+			if (event.key === 'Escape' && (filter.value || kind.value)) {
 				event.preventDefault();
-				filter.value = '';
+				if (filter.value) filter.value = '';
+				else kind.value = '';
 				renderFiles();
 			} else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
 				event.preventDefault();
@@ -850,7 +1048,7 @@ export function openComparison(
 	const footer = group('dialog-actions', hint);
 	const done = button('Close', dismiss);
 	footer.append(done);
-	dialog.append(heading, group('compare-body', title, sides, body), footer);
+	dialog.append(heading, group('compare-body', title, viewer.search, sides, body), footer);
 	document.body.append(dialog);
 	dialog.showModal();
 	done.focus();

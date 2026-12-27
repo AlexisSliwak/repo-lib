@@ -59,6 +59,7 @@ export function choiceField(
 	if (options.length >= 8) {
 		const filter = searchInput('Filter choices', 'Filter choices', 'text-input');
 		filter.id = 'question-filter';
+		filter.dataset.dialogFind = '';
 		filter.setAttribute('aria-controls', select.id);
 		field.append(filter);
 		const summary = status(field, 'choice-status', 'muted');

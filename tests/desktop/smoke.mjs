@@ -231,7 +231,23 @@ async function smoke() {
 	const preview = await run("document.querySelector('.prompt-title').textContent");
 	assert.ok(preview.includes(library) && preview.includes(worktree));
 	assert.equal(await run('document.activeElement.textContent'), 'No');
+	await click('Edit entries', 'dialog button');
+	await until("document.querySelector('#question-value')?.tagName === 'SELECT'");
+	assert.equal(await run("document.querySelector('#question-value').value"), 'create');
+	await run(
+		"{const mode=document.querySelector('#question-value');mode.value='existing';mode.dispatchEvent(new Event('change'));}",
+	);
+	await click('Continue', 'dialog button');
+	for (const value of [library, worktree]) {
+		await until(`document.querySelector('#question-value')?.value===${JSON.stringify(value)}`);
+		await click('Continue', 'dialog button');
+	}
+	await until("document.querySelector('.prompt-title')?.innerText.includes('Create your local library')");
+	assert.equal(await run("document.querySelector('.prompt-title').textContent"), preview);
+	assert.equal(await run('document.activeElement.textContent'), 'No');
 	await click('Create library', 'dialog button');
+	await until("document.querySelector('dialog[open]').innerText.includes('Yes, continue')");
+	assert.equal(await run("document.querySelector('dialog[open]').innerText.includes('Edit entries')"), false);
 	await click('Yes, continue', 'dialog button');
 	await click('Done', 'dialog button');
 	await until("document.querySelector('.project h3')?.textContent==='field-notes'");
@@ -532,15 +548,39 @@ async function smoke() {
 	await click('Add remote', 'dialog button');
 	await click('Done', 'dialog button');
 	await until("!!document.querySelector('.remote-filter input')");
+	const shownRemotes = () => run("Array.from(document.querySelectorAll('.fetch-url strong'), e=>e.textContent)");
+	const filterRemotes = value =>
+		run(`{
+		const filter = document.querySelector('.remote-filter select');
+		filter.value = ${JSON.stringify(value)};
+		filter.dispatchEvent(new Event('change'));
+	}`);
+	await filterRemotes('branch');
+	assert.deepEqual(await shownRemotes(), ['origin']);
+	assert.equal(await run("document.querySelector('.branch-remote').textContent"), 'Branch remote');
+	await click('Clear filters', '.remote-filter button');
 	await run(`{
 		const search = document.querySelector('.remote-filter input');
 		search.value='TEAM-5 .git';
 		search.dispatchEvent(new Event('input'));
 	}`);
-	assert.deepEqual(
-		await run("Array.from(document.querySelectorAll('.fetch-url:not([hidden]) strong'), e=>e.textContent)"),
-		['team-5'],
+	assert.deepEqual(await shownRemotes(), ['team-5']);
+	await run(
+		"document.querySelector('.remote-filter input').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown'}))",
 	);
+	assert.equal(await run("document.activeElement.querySelector('strong')?.textContent"), 'team-5');
+	await run("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))");
+	assert.equal(await run("document.activeElement.matches('.remote-filter input')"), true);
+	await click('Check again');
+	await until("document.querySelector('.remote-filter input')?.value==='TEAM-5 .git'");
+	assert.deepEqual(await shownRemotes(), ['team-5']);
+	await filterRemotes('source');
+	assert.deepEqual(await shownRemotes(), []);
+	assert.match(await run("document.querySelector('.remote-filter').textContent"), /No matching/);
+	await run(
+		"document.querySelector('.remote-filter input').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))",
+	);
+	assert.deepEqual(await shownRemotes(), ['origin']);
 	await run(
 		"document.querySelector('.remote-filter input').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))",
 	);
@@ -596,6 +636,13 @@ async function smoke() {
 	await click('Use this source', 'dialog button');
 	await click('Done', 'dialog button');
 	await until("document.querySelector('main').innerText.includes('does not match')");
+	assert.match(await run("document.querySelector('main').innerText"), /Branch fetch URL/);
+	assert.equal(await run("document.querySelector('main').innerText.includes('Check and restore')"), false);
+	await filterRemotes('branch');
+	assert.deepEqual(await shownRemotes(), ['origin']);
+	await filterRemotes('source');
+	assert.deepEqual(await shownRemotes(), ['backup']);
+	await click('Clear filters', '.remote-filter button');
 	await click('Set upstream');
 	await input('main');
 	await click('Set upstream', 'dialog button');
@@ -622,6 +669,13 @@ async function smoke() {
 	);
 
 	await writeFile(path.join(fixture, 'team.md'), 'tracked change');
+	await click('Repository settings');
+	await until("document.querySelector('main').innerText.includes('Check and restore')");
+	assert.doesNotMatch(await run("document.querySelector('main').innerText"), /Branch fetch URL/);
+	assert.equal(
+		await run("document.querySelector('.branch-remote').closest('.fetch-url').querySelector('strong').textContent"),
+		'backup',
+	);
 	fixtureGit(fixture, 'add', 'team.md');
 	fixtureGit(
 		fixture,
@@ -635,7 +689,8 @@ async function smoke() {
 	);
 	fixtureGit(fixture, 'push', '-q', backup, 'main');
 	const remoteProject = path.join(worktree, 'remote-project');
-	await click('Restore');
+	// The remote advanced after the local settings check. A fresh live check must still require approval.
+	await click('Check and restore…');
 	await until("document.querySelector('.prompt-title')?.innerText.includes('1 incoming commit')");
 	assert.equal(await run("document.querySelector('.prompt-title').innerText.includes('team.md')"), true);
 	await click('No', 'dialog button');

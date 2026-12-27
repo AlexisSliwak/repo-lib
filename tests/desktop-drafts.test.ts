@@ -69,6 +69,7 @@ it('never drafts a passphrase or recovers the setup form across a secret prompt'
 		const prompt: Prompt = {kind: 'secret', id: 2, message: 'Passphrase'};
 		drafts.prompt(prompt);
 		expect(prompt).not.toHaveProperty('draft');
+		expect(prompt).not.toHaveProperty('canEdit');
 		drafts.edit(1, 'late input');
 		drafts.edit(2, 'fixture secret');
 		drafts.answered(2, 'fixture secret');
@@ -142,6 +143,41 @@ it('binds an encrypted workspace rename to both the active and targeted root pai
 	const prompt = field(2, 'New workspace name');
 	next.prompt(prompt);
 	expect(prompt).toHaveProperty('draft', 'Private label');
+});
+
+it('limits repeated edits to the current setup mode before a first confirmation or passphrase', async () => {
+	await using box = await createSandbox();
+	const keys = keyring();
+	const drafts = new FormDrafts(new DesktopStore(box.root, box), keys);
+	drafts.begin('init', null, undefined, undefined);
+	drafts.prompt(field(1, 'Library directory'));
+	drafts.answered(1, 'previous-library');
+	drafts.prompt(field(2, 'Worktree directory'));
+	drafts.answered(2, 'previous-worktree');
+	const confirm: Prompt = {kind: 'confirm', id: 3, message: 'Create?'};
+	drafts.prompt(confirm);
+	expect(confirm.canEdit).toBe(true);
+	drafts.begin('init', null, undefined, undefined, true);
+	const labels = ['Encrypted backup folder', 'Encrypted library folder', 'Worktree directory'];
+	for (const [id, label] of labels.entries()) {
+		const prompt = field(4 + id, label);
+		drafts.prompt(prompt);
+		expect(prompt).not.toHaveProperty('draft');
+		expect(!!prompt.canEdit).toBe(id > 0);
+		drafts.answered(prompt.id, 'current-' + id);
+	}
+	await drafts.flush();
+	const retry = await reopen(box, keys);
+	retry.begin('init', null, undefined, undefined, true);
+	for (const [id, label] of labels.entries()) {
+		const prompt = field(7 + id, label);
+		retry.prompt(prompt);
+		expect(prompt).toHaveProperty('draft', 'current-' + id);
+	}
+	const secret: Prompt = {kind: 'secret', id: 10, message: 'Enter passphrase'};
+	retry.prompt(secret);
+	expect(secret).not.toHaveProperty('canEdit');
+	expect(retry.summary(null)).toBeUndefined();
 });
 
 it('retains the chosen setup fields when changing modes on retry, without saving a choice or approval', async () => {
@@ -225,6 +261,28 @@ it('does not transfer text to a reused profile name, another project or another 
 	expect(restored.summary(active)).toEqual({command: 'addRemote', project: profile.project});
 	expect(restored.summary(workspaceWithKeys({...config, profiles: [{...replacement, active: true}]}))).toBeUndefined();
 	expect(JSON.stringify(current)).not.toContain(profile.id);
+});
+
+it('keeps the latest branch draft when repeatedly choosing another upstream remote', async () => {
+	await using box = await createSandbox();
+	const keys = keyring();
+	const drafts = new FormDrafts(new DesktopStore(box.root, box), keys);
+	for (const [index, remote] of ['A', 'B', 'C', 'D'].entries()) {
+		drafts.begin('setUpstream', workspace, profile.project, undefined, index > 0);
+		const branch = field(index + 1, 'Remote branch on ' + remote);
+		drafts.prompt(branch);
+		expect(branch).not.toHaveProperty('draft');
+		drafts.answered(branch.id, 'feature-' + remote);
+	}
+	await drafts.flush();
+	const restored = await reopen(box, keys);
+	restored.begin('setUpstream', workspace, profile.project, undefined, true);
+	const last = field(5, 'Remote branch on D');
+	restored.prompt(last);
+	expect(last).toHaveProperty('draft', 'feature-D');
+	const abandoned = field(6, 'Remote branch on C');
+	restored.prompt(abandoned);
+	expect(abandoned).not.toHaveProperty('draft');
 });
 
 it('keeps failed discards retryable and refuses to restart with stale text still on disk', async () => {

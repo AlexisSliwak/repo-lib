@@ -95,13 +95,81 @@ export function size(bytes: number | null) {
 	return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
+// Paging can focus a live Switch or Unarchive button. Holding Enter on any
+// page control must never activate the new target.
+function preventHeldEnter(target: HTMLElement) {
+	const held = new AbortController();
+	const release = () => held.abort();
+	const options = {signal: held.signal, capture: true};
+	target.addEventListener('blur', release, options);
+	target.addEventListener(
+		'keyup',
+		event => {
+			if (event.key === 'Enter') release();
+		},
+		options,
+	);
+	target.addEventListener(
+		'keydown',
+		event => {
+			if (event.key !== 'Enter') return;
+			if (!event.repeat) return release();
+			event.preventDefault();
+			event.stopImmediatePropagation();
+		},
+		options,
+	);
+}
+
 export function paginate(pager: HTMLElement, page: number, pages: number, move: (step: number) => void) {
 	if (pages <= 1) return pager.replaceChildren();
-	const prev = button('Previous', () => move(-1), 'small');
-	const next = button('Next', () => move(1), 'small');
+	const changePage = (step: number) => {
+		const previous = document.activeElement;
+		move(step);
+		const target = document.activeElement;
+		if (target instanceof HTMLElement && target !== previous && target !== document.body) preventHeldEnter(target);
+	};
+	const prev = button('Previous', () => changePage(-1), 'small');
+	const next = button('Next', () => changePage(1), 'small');
 	prev.disabled = !page;
 	next.disabled = page + 1 >= pages;
 	pager.replaceChildren(prev, node('span', '', `${page + 1} / ${pages}`), next);
+	if (pages < 3) return;
+	const field = node('input', 'page-number');
+	field.type = 'number';
+	field.inputMode = 'numeric';
+	field.autocomplete = 'off';
+	field.min = '1';
+	field.max = String(pages);
+	field.required = true;
+	field.value = String(page + 1);
+	field.setAttribute('aria-label', 'Jump to page');
+	field.title = 'Enter a page from 1 to ' + pages + '. Escape restores the current page number.';
+	field.setAttribute('aria-description', field.title);
+	field.onfocus = () => field.select();
+	const jump = () => {
+		if (!field.reportValidity() || !Number.isInteger(field.valueAsNumber)) return;
+		const step = field.valueAsNumber - 1 - page;
+		if (step) changePage(step);
+		else field.focus();
+	};
+	const go = button('Go', jump, 'small');
+	go.setAttribute('aria-label', 'Go to page');
+	const controls = group('page-jump', field, go);
+	controls.onkeydown = event => {
+		if (event.key !== 'Enter' && event.key !== 'Escape') return;
+		event.preventDefault();
+		event.stopPropagation();
+		if (event.isComposing || event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+		if (event.key === 'Escape') {
+			field.value = String(page + 1);
+			field.focus();
+			field.select();
+			return;
+		}
+		jump();
+	};
+	pager.append(controls);
 }
 
 export function iconButton(label: string, glyph: Icon, action: () => void, extra = '') {

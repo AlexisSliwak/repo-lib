@@ -674,13 +674,10 @@ async function repositorySettings(options: WorkflowOptions, signal?: AbortSignal
 const secondaryUrl =
 	'Git tracks the first fetch URL of a named remote. Add a separate remote name for this URL to set its upstream.';
 
-function upstreamRemotes(remotes: readonly GitRemote[], marker: string | undefined) {
-	const seen = new Set<string>();
-	return remotes.filter(remote => {
-		if (seen.has(remote.name)) return false;
-		seen.add(remote.name);
-		return remote.url === marker;
-	});
+function firstFetchUrls(remotes: readonly GitRemote[]) {
+	const first = new Map<string, GitRemote>();
+	for (const remote of remotes) if (!first.has(remote.name)) first.set(remote.name, remote);
+	return first;
 }
 
 export interface RepositoryInfo {
@@ -689,7 +686,14 @@ export interface RepositoryInfo {
 	distance?: {ahead: number; behind: number};
 	upstreamHint?: string;
 	source: string | null;
-	remotes: {name: string; address: string; selected: boolean; selectable: boolean}[];
+	remotes: {
+		name: string;
+		address: string;
+		selected: boolean;
+		selectable: boolean;
+		branchRemote: boolean;
+		primary: boolean;
+	}[];
 	status: string;
 	ready: boolean;
 }
@@ -707,15 +711,30 @@ export async function repositoryInfoWorkflow(
 	options: WorkflowOptions,
 	signal?: AbortSignal,
 	ui?: WorkflowUi,
-): Promise<RepositoryInfo> {
+): Promise<RepositoryInfo & {profileId: string | undefined}> {
 	return withVault(ui ?? (signal ? {signal} : {}), options, async () => {
-		const {context, marker, remotes, tracking, shallow} = await repositorySettings(options, signal);
-		let status = remotes.length
-			? 'Choose a restore source.'
-			: 'Local only. Restore copies private files without updating tracked source.';
+		const {config, context, marker, remotes, tracking, shallow} = await repositorySettings(options, signal);
+		const primary = firstFetchUrls(remotes);
+		// Remote names can contain slashes. The upstream's display name is ambiguous.
+		const branchRemote = tracking.remoteConfig.at(-1);
+		const urls = remotes.map(remote => ({
+			name: remote.name,
+			address: displayRemoteAddress(remote.url),
+			selected: remote.url === marker,
+			selectable: selectableAddress(remote.url),
+			branchRemote: branchRemote !== '.' && remote.name === branchRemote,
+			primary: primary.get(remote.name) === remote,
+		}));
+		const usable = urls.some(remote => remote.selectable);
+		const repair = 'Update a URL in Git or add a remote before choosing a restore source.';
+		let status = !urls.length
+			? 'Local only. Restore copies private files without updating tracked source.'
+			: usable
+				? 'Choosing a restore source saves its URL for this project. Your Git remotes and branch upstream stay unchanged.'
+				: 'No usable fetch URL. ' + repair;
 		let ready = false;
-		if (marker && !remotes.some(remote => remote.url === marker))
-			status = 'Saved source is missing from Git. Choose a configured restore source.';
+		if (marker && !urls.some(remote => remote.selected))
+			status = 'Saved source is missing from Git. ' + (usable ? 'Choose a configured restore source.' : repair);
 		else if (marker) {
 			try {
 				await checkPullSource(
@@ -737,24 +756,22 @@ export async function repositoryInfoWorkflow(
 			tracking.branch && tracking.upstream ? await localBranchDistance(context, signal, shallow) : undefined;
 		let upstreamHint: string | undefined;
 		if (!tracking.branch) upstreamHint = 'Check out a local Git branch first.';
-		else if (!remotes.some(remote => remote.url === marker && selectableAddress(remote.url)))
-			upstreamHint = 'Choose a restore source first.';
-		else if (!upstreamRemotes(remotes, marker).length) upstreamHint = secondaryUrl;
+		else if (!urls.length) upstreamHint = 'Add a remote before setting the upstream.';
+		else if (!usable) upstreamHint = 'Setting an upstream requires a usable fetch URL.';
+		else if (!urls.some(remote => remote.selected && remote.selectable))
+			upstreamHint = 'Choose a restore source before setting the upstream.';
+		else if (![...primary.values()].some(remote => remote.url === marker)) upstreamHint = secondaryUrl;
 		// A successful comparison already resolved both commits locally.
 		else if (!distance && !(await hasLocalCommit(context, signal)))
 			upstreamHint = 'A local commit is required. Check your checkout before setting its upstream.';
 		return {
+			profileId: projectProfiles(config, context.relativePath).find(item => item.active)?.id,
 			...(distance && {distance}),
 			...(upstreamHint && {upstreamHint}),
 			branch: tracking.branch ?? null,
 			upstream: tracking.upstream ?? null,
 			source: marker ? displayRemoteAddress(marker) : null,
-			remotes: remotes.map(remote => ({
-				name: remote.name,
-				address: displayRemoteAddress(remote.url),
-				selected: remote.url === marker,
-				selectable: selectableAddress(remote.url),
-			})),
+			remotes: urls,
 			status,
 			ready,
 		};
@@ -838,7 +855,10 @@ export async function configureRemoteWorkflow(
 			ui.success(`Added Git remote "${name}".`);
 			return;
 		}
-		const optionsForAction = action === 'chooseRemote' ? initial.remotes : upstreamRemotes(initial.remotes, marker);
+		const optionsForAction =
+			action === 'chooseRemote'
+				? initial.remotes
+				: [...firstFetchUrls(initial.remotes).values()].filter(remote => remote.url === marker);
 		if (!optionsForAction.length) {
 			if (action === 'setUpstream' && initial.remotes.some(remote => remote.url === marker))
 				throw new RepoLibError(secondaryUrl);
@@ -1305,11 +1325,13 @@ function scopedReader(read: ReadReviewFile, persistent?: {ui: WorkflowUi; option
 
 function reviewFileReader(
 	active: ActiveProject,
-	changes: readonly PlannedCopy[],
+	changes: readonly PlannedCopy[] | Map<string, PlannedCopy>,
 	plan: Pick<SyncReview, 'direction' | 'publish'>,
 	cleanup?: PendingCleanup,
 ): ReadReviewFile {
-	const copies = new Map(changes.map(copy => [copy.relativePath, copy]));
+	// A completed inspection already owns an index of its previewable snapshots.
+	const copies: ReadonlyMap<string, PlannedCopy> =
+		changes instanceof Map ? changes : new Map(changes.map(copy => [copy.relativePath, copy]));
 	const publishing = new Set(plan.publish);
 	return async (relative, signal) => {
 		const copy = copies.get(relative);
@@ -1878,7 +1900,7 @@ async function syncLinkedFiles(ui: WorkflowUi, options: WorkflowOptions, file: s
 	const localWrites: string[] = [];
 	await using lock = await lockWorkspace(options);
 	await verifyProfileScope(active, names, ui.signal);
-	const fresh = await linkedInventory(active.config, context, ui.signal);
+	const fresh = await reportInventory(active.config, context, ui.signal, 'linked');
 	await mapConcurrent(
 		approved,
 		METADATA_CONCURRENCY,
@@ -3114,30 +3136,50 @@ export async function pullWorkflow(ui: WorkflowUi, options: WorkflowOptions = {}
 	});
 }
 
-export async function listWorkflow(ui: WorkflowUi, options: WorkflowOptions = {}): Promise<string[]> {
-	return (await projectFilesWorkflow(ui, options)).files;
+// Filter the validated inventory, never walk a path supplied by a report filter.
+// Checking ancestor names keeps order and avoids a scan per requested path.
+function selectSavedPaths(files: string[], paths?: readonly string[]) {
+	if (!paths || paths.includes('.')) return files;
+	const selected = new Set(paths);
+	return files.filter(file => {
+		if (selected.has(file)) return true;
+		for (let i = file.indexOf('/'); i !== -1; i = file.indexOf('/', i + 1)) {
+			if (selected.has(file.slice(0, i))) return true;
+		}
+		return false;
+	});
+}
+
+export async function listWorkflow(
+	ui: WorkflowUi,
+	options: WorkflowOptions = {},
+	paths?: readonly string[],
+): Promise<string[]> {
+	return (await projectFilesWorkflow(ui, options, paths)).files;
 }
 
 export async function projectFilesWorkflow(
 	ui: WorkflowUi,
 	options: WorkflowOptions = {},
+	paths?: readonly string[],
 ): Promise<{files: string[]; profile: ProfileView}> {
 	return withVault(ui, options, async () => {
 		ui.signal?.throwIfAborted();
-		const {active, state: payload} = await profileProject(options, ui.signal);
+		const {active, state: payload} = await profileProject(options, ui.signal, paths ? 'saved' : undefined);
 		const {context} = active;
 		const inspect = payloadInspector();
+		const files = selectSavedPaths(payload.files, paths);
 		const types = await mapConcurrent(
-			payload.files,
+			files,
 			METADATA_CONCURRENCY,
 			file => inspect(context.worktreePath, file),
 			ui.signal,
 		);
 		await assertLibraryProjectPath(await currentProjectConfig(active), context.libraryPath);
 		ui.signal?.throwIfAborted();
-		const visible = payload.files.filter((_, i) => types[i] !== 'nested-project');
+		const visible = files.filter((_, i) => types[i] !== 'nested-project');
 		if (visible.length === 0) {
-			ui.info('No payload files are stored for this project.');
+			ui.info(paths ? 'No saved files match the selected paths.' : 'No payload files are stored for this project.');
 		} else {
 			for (const file of visible) {
 				ui.info(file);
@@ -3157,10 +3199,21 @@ export interface StoredFile {
 	localBytes?: number;
 }
 
+interface InspectionFilters {
+	linked?: boolean;
+	paths?: readonly string[];
+	summary?: boolean;
+}
+
 // Only compare the active view. Never register a checkout, discover additions,
 // read Git-tracked contents, fetch a remote or propose a mutation while browsing.
-export function inspectProjectWorkflow(ui: WorkflowUi, options: WorkflowOptions, full = false, linkedOnly = false) {
-	return withVault(ui, options, () => inspectProject(ui, options, full, undefined, linkedOnly));
+export function inspectProjectWorkflow(
+	ui: WorkflowUi,
+	options: WorkflowOptions,
+	full = false,
+	filters: InspectionFilters = {},
+) {
+	return withVault(ui, options, () => inspectProject(ui, options, full, undefined, filters));
 }
 
 async function inspectProject(
@@ -3168,16 +3221,23 @@ async function inspectProject(
 	options: WorkflowOptions,
 	full: boolean,
 	scan?: RepoLibConfig,
-	linkedOnly = false,
+	filters: InspectionFilters = {},
 ) {
-	// Select links before allocating the comparison budget or opening any private checkout files.
-	const {rows, active, changes, state} = await inspectSavedFiles(ui, options, full, scan, linkedOnly ? '' : undefined);
+	// Apply both filters before allocating the comparison budget or opening any checkout files.
+	const {rows, active, changes, state} = await inspectSavedFiles(
+		ui,
+		options,
+		full,
+		scan,
+		filters.linked ? '' : undefined,
+		filters,
+	);
 	const allowed = new Set(rows.map(row => row.file));
 	return {
 		rows,
 		profile: visibleProfile(state, allowed),
 		// Retain the captured states in the main process. Contents are available only on explicit request.
-		read: scopedReader(reviewFileReader(active, [...changes.values()], {direction: 'restore'}), {ui, options}),
+		read: scopedReader(reviewFileReader(active, changes, {direction: 'restore'}), {ui, options}),
 	};
 }
 
@@ -3187,9 +3247,11 @@ async function inspectSavedFiles(
 	full: boolean,
 	scan?: RepoLibConfig,
 	linkedFile?: string,
+	{paths, summary}: InspectionFilters = {},
 ) {
 	const tracked = new Set<string>();
-	const {active, state} = await profileProject(options, ui.signal, tracked, scan, linkedFile !== undefined);
+	const report = linkedFile !== undefined ? 'linked' : paths || summary ? 'saved' : undefined;
+	const {active, state} = await profileProject(options, ui.signal, report, tracked, scan);
 	const {context} = active;
 	const isTracked = await checkoutTrackedPathMatcher(context.worktreePath, tracked);
 	const checkLayer = sharePending<LibraryLayer, void>();
@@ -3205,10 +3267,9 @@ async function inspectSavedFiles(
 		session &&
 		!fileLayer(state, file).profile &&
 		session.tree.linked(path.join(context.libraryPath, fromPortablePath(file)));
+	const files = selectSavedPaths(state.files, paths);
 	const candidates =
-		linkedFile === undefined
-			? state.files
-			: state.files.filter(file => (!linkedFile || file === linkedFile) && linked(file));
+		linkedFile === undefined ? files : files.filter(file => (!linkedFile || file === linkedFile) && linked(file));
 	if (linkedFile && !candidates.length)
 		throw new RepoLibError(
 			'Choose a linked base file in this project. Private files and profile overrides stay separate.',
@@ -3311,14 +3372,20 @@ function visibleProfile(state: Inventory, allowed: ReadonlySet<string>): Profile
 	};
 }
 
-// A blocked private override must stop a linked-only scan without disclosing its name.
-async function linkedInventory(config: RepoLibConfig, context: ProjectContext, signal?: AbortSignal) {
+// Inventory validates every override before filtering. Its errors can name files outside the report.
+async function reportInventory(
+	config: RepoLibConfig,
+	context: ProjectContext,
+	signal: AbortSignal | undefined,
+	kind: 'linked' | 'saved',
+) {
 	try {
 		return await inventory(config, context, signal);
-	} catch {
+	} catch (error) {
 		signal?.throwIfAborted();
+		if (error instanceof CancelledError) throw error;
 		throw new RepoLibError(
-			'Cannot safely check linked files. Check the active profile storage and project boundaries.',
+			`Cannot safely check ${kind} files. Check the active profile storage and project boundaries.`,
 		);
 	}
 }
@@ -3327,9 +3394,9 @@ async function linkedInventory(config: RepoLibConfig, context: ProjectContext, s
 async function profileProject(
 	options: WorkflowOptions,
 	signal?: AbortSignal,
+	report?: 'linked' | 'saved',
 	tracked?: Set<string>,
 	scan?: RepoLibConfig,
-	linkedOnly = false,
 ) {
 	const config = scan ?? (await loadConfig(options));
 	if (!scan) await assertConfiguredRootsExist(config);
@@ -3344,7 +3411,9 @@ async function profileProject(
 		context.nestedProjects,
 		tracked,
 	);
-	const state = await (linkedOnly ? linkedInventory : inventory)(config, context, signal);
+	const state = report
+		? await reportInventory(config, context, signal, report)
+		: await inventory(config, context, signal);
 	return {active: {config, context, options, checkOwner, inventory: state}, state};
 }
 

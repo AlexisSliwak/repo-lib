@@ -1,7 +1,7 @@
 import type {ProfileRequest} from '../src/core/requests.js';
 import type {ProfileView} from '../src/core/profiles.js';
 import {button, group, icon, node} from './elements.js';
-import {managerRows, managerSearch} from './switcher.js';
+import {managerRows, managerSearch, preferName} from './switcher.js';
 import {searchKey, searchTerms} from './catalog.js';
 
 export function profileBar(
@@ -74,7 +74,7 @@ export function profileBar(
 				: 'Use separate versions of .env and keep other files shared.';
 	const caption = encrypted
 		? current
-			? state.overrides.length + ' overrides · ' + (total - state.overrides.length) + ' base files'
+			? fileCount(state.overrides.length, 'override') + ' · ' + fileCount(total - state.overrides.length, 'base file')
 			: 'Base files for all profiles'
 		: current
 			? state.overrides.length + ' private · ' + (total - state.overrides.length) + ' shared'
@@ -97,6 +97,12 @@ export function profileBar(
 			title.append(node('span', item.active ? 'scope personal' : 'scope', item.active ? 'Active' : 'Archived'));
 		for (const action of tools.querySelectorAll('button'))
 			action.setAttribute('aria-label', action.textContent + ' ' + target);
+		if (item.active) {
+			const shared = button('Switch to Shared', () => run({action: 'switch', target: 'Shared'}), 'small');
+			shared.title = fileCount(state.shared.length, 'saved file') + ' in the shared base for this project.';
+			shared.setAttribute('aria-description', shared.title);
+			tools.append(shared);
+		}
 		return group('profile-entry', title, tools);
 	}
 	function renderManager() {
@@ -111,7 +117,7 @@ export function profileBar(
 		const large = sorted.length > limit;
 		const keys = large
 			? sorted.map(item =>
-					searchKey(item.name + ' ' + (item.archived ? 'archived' : item.active ? 'active' : 'available')),
+					searchKey(item.name + ' ' + (item.archived ? 'archived' : item.active ? 'active available' : 'available')),
 				)
 			: [];
 		const {input, filter} = managerSearch(
@@ -133,7 +139,12 @@ export function profileBar(
 			);
 			count.textContent =
 				items.length === 0 ? 'No matching profiles' : items.length + ' of ' + sorted.length + ' profiles';
-			const {list, pager, navigate} = managerRows(items, limit, row, large ? input : undefined);
+			const {list, pager, navigate} = managerRows(
+				preferName(items, input.value),
+				limit,
+				row,
+				large ? input : undefined,
+			);
 			list.className = 'profile-list';
 			rows.replaceChildren(list, pager);
 			input.onkeydown = event => {
@@ -159,4 +170,8 @@ export function profileBar(
 		update();
 	}
 	return bar;
+}
+
+function fileCount(count: number, label: string) {
+	return count + ' ' + label + (count === 1 ? '' : 's');
 }
