@@ -56,7 +56,7 @@ function gitEnvironment(location: GitLocation): NodeJS.ProcessEnv {
 	const env = {...process.env};
 	for (const key of Object.keys(env)) {
 		const normalized = process.platform === 'win32' ? key.toUpperCase() : key;
-		if (LOCAL_GIT_ENVIRONMENT.has(normalized)) delete env[key];
+		if (LOCAL_GIT_ENVIRONMENT.has(normalized) || key.toUpperCase() === 'REPO_LIB_KEY_FILE') delete env[key];
 	}
 	if (typeof location !== 'string') {
 		// Git resolves .git files for linked worktrees and separate Git directories.

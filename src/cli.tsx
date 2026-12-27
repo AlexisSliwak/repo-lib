@@ -41,6 +41,8 @@ async function main(args: readonly string[]): Promise<number> {
 		switch (command.name) {
 			case 'init':
 				return core.initWorkflow(ui);
+			case 'vault':
+				return core.vaultWorkflow(ui, command.request);
 			case 'workspace':
 				return core.workspaceWorkflow(ui, command.request);
 			case 'export':
@@ -70,6 +72,7 @@ async function main(args: readonly string[]): Promise<number> {
 	if (
 		command.name === 'list' ||
 		command.name === 'status' ||
+		(command.name === 'vault' && command.request.action === 'info') ||
 		(command.name === 'profile' && command.request.action === 'list') ||
 		(command.name === 'workspace' && command.request.action !== 'add' && command.request.action !== 'rename') ||
 		!interactive

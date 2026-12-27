@@ -47,6 +47,39 @@ export const conditions: Record<FileCondition, {label: string; glyph: Icon; desc
 	},
 };
 
+const linkedChanges: Record<NonNullable<StoredFile['linkChange']>, typeof conditions.different> = {
+	local: {
+		label: 'Local edit',
+		glyph: 'store',
+		description: 'Only this worktree changed since the last match. Review updating the linked library.',
+	},
+	incoming: {
+		label: 'Incoming',
+		glyph: 'restore',
+		description: 'The linked library changed since the last match. Review updating this worktree.',
+	},
+	conflict: {
+		label: 'Both changed',
+		glyph: 'alert',
+		description:
+			'Both copies changed since the last match. Compare them, then choose a version or keep both unchanged.',
+	},
+	unknown: {
+		label: 'Choose a side',
+		glyph: 'alert',
+		description: 'These copies differ and have no known match. Compare them before choosing which version to use.',
+	},
+	match: {
+		label: 'Match found',
+		glyph: 'checkCircle',
+		description: 'Both files match. Sync to remember this for future comparisons without rewriting either file.',
+	},
+};
+
+function needsChoice(row: StoredFile) {
+	return row.linkChange === 'conflict' || row.linkChange === 'unknown';
+}
+
 export function projectIcon(id: string) {
 	let hash = 0;
 	for (const c of id) hash = (hash * 31 + c.charCodeAt(0)) >>> 0;
@@ -427,8 +460,9 @@ export function fileBrowser(
 	hint: string,
 	save: () => void,
 	actions: {
-		compare: (file: string, scope: string) => void;
+		compare: (file: string, scope: string, linked: boolean) => void;
 		change: (action: 'customize' | 'share' | 'reset', file: string) => void;
+		link?: (action: 'share' | 'detach' | 'sync', file: string) => void;
 		full: () => void;
 		clearFilters: () => void;
 	},
@@ -442,6 +476,10 @@ export function fileBrowser(
 	const filters: FilterOption[] = [['all', 'All files', rows.length]];
 	const attention = rows.length - (counts.get('same') ?? 0);
 	if (attention) filters.push(['attention', 'Needs review', attention]);
+	const links = rows.filter(row => row.linked).length;
+	const conflicts = rows.filter(needsChoice).length;
+	if (links) filters.push(['linked', 'Linked', links]);
+	if (conflicts) filters.push(['conflicts', 'Needs a choice', conflicts]);
 	for (const condition of Object.keys(conditions) as FileCondition[]) {
 		const n = counts.get(condition);
 		if (n) filters.push([condition, conditions[condition].label, n]);
@@ -457,21 +495,40 @@ export function fileBrowser(
 		save,
 		sortFiles: (a, b) => compareFiles(map.get(a)!, map.get(b)!, state.sort),
 		filter: file => {
-			const {condition} = map.get(file)!;
+			const row = map.get(file)!;
 			const matches =
-				state.filter === 'all' || (state.filter === 'attention' ? condition !== 'same' : condition === state.filter);
+				state.filter === 'all' ||
+				(state.filter === 'attention'
+					? row.condition !== 'same'
+					: state.filter === 'linked'
+						? row.linked === true
+						: state.filter === 'conflicts'
+							? needsChoice(row)
+							: row.condition === state.filter);
 			return matches && (state.scope === 'all' || overrides.has(file) === (state.scope === 'profile'));
 		},
 		render: file => {
 			const info = map.get(file)!;
-			const original = overrides.has(file) ? profile.current : 'Shared';
+			const override = overrides.has(file);
+			const original = override ? profile.current : actions.link ? (info.linked ? 'Linked' : 'Private') : 'Shared';
 			const label = visiblePath(file);
 			const {condition, localBytes, storedBytes} = info;
-			const details = conditions[condition];
-			const status = group('file-condition ' + condition, icon(details.glyph), node('span', '', details.label));
+			const details =
+				info.linkChange && condition !== 'missing' ? linkedChanges[info.linkChange] : conditions[condition];
+			const status = group(
+				'file-condition ' + (needsChoice(info) ? 'conflict' : condition),
+				icon(details.glyph),
+				node('span', '', details.label),
+			);
 			status.title = details.description;
-			const scope = node('span', overrides.has(file) ? 'scope personal' : 'scope', original);
-			scope.title = overrides.has(file) ? 'Only in ' + original : 'Shared unless a profile has its own version';
+			const scope = node('span', override || info.linked ? 'scope personal' : 'scope', original);
+			scope.title = override
+				? 'Only in ' + original
+				: actions.link
+					? info.linked
+						? 'Linked to worktrees that join this file'
+						: 'Only in this worktree'
+					: 'Shared unless a profile has its own version';
 			const row = group('row file-row');
 			const extra = group('file-details');
 			extra.hidden = true;
@@ -491,7 +548,7 @@ export function fileBrowser(
 			if (condition === 'different' || condition === 'missing') {
 				const compare = button(
 					condition === 'missing' ? 'View saved' : 'Compare',
-					() => actions.compare(file, original),
+					() => actions.compare(file, original, !!info.linked),
 					'small link compare-file',
 				);
 				compare.setAttribute('aria-label', compare.textContent + ' ' + label);
@@ -510,7 +567,7 @@ export function fileBrowser(
 					node('span', 'muted', 'Worktree · ' + size(localBytes ?? null) + '    /    Library · ' + size(storedBytes)),
 				);
 			extra.append(caption);
-			if (active && condition !== 'blocked' && condition !== 'tracked') {
+			if ((active || actions.link) && condition !== 'blocked' && condition !== 'tracked') {
 				const controls = group('tool-actions');
 				const add = (action: 'share' | 'customize' | 'reset', title: string, help: string) => {
 					const el = button(title, () => actions.change(action, file), 'small scope-action');
@@ -518,15 +575,19 @@ export function fileBrowser(
 					el.title = help;
 					controls.append(el);
 				};
-				if (overrides.has(file)) {
+				if (override) {
 					if (shared.has(file))
-						add('reset', 'Use shared', 'Review removing this override and using the shared version.');
+						add(
+							'reset',
+							actions.link ? 'Use base' : 'Use shared',
+							'Review removing this override and using the shared version.',
+						);
 					add(
 						'share',
-						shared.has(file) ? 'Replace shared' : 'Make shared',
+						actions.link ? 'Share across profiles' : shared.has(file) ? 'Replace shared' : 'Make shared',
 						'Review sharing the saved version with other profiles.',
 					);
-				} else
+				} else if (active)
 					add(
 						'customize',
 						'Customize',
@@ -534,6 +595,25 @@ export function fileBrowser(
 							? 'Review saving a profile copy from Shared. The worktree stays empty.'
 							: 'Review saving the worktree version for this profile.',
 					);
+				const link = actions.link;
+				if (link && !override) {
+					if (info.linked) {
+						const labelText = needsChoice(info) ? 'Resolve' : 'Sync file';
+						const sync = button(labelText, () => link('sync', file), 'small scope-action', 'sync');
+						sync.setAttribute('aria-label', labelText + ' ' + label);
+						sync.title = 'Review this linked file only. Other files and Git stay unchanged.';
+						controls.append(sync);
+					}
+					const title = info.linked ? 'Detach' : 'Share with worktrees';
+					const detail = info.linked
+						? 'Keep an independent saved copy here. Other worktrees keep their links.'
+						: 'Let other worktrees with this project join the saved file. No checkout files are changed.';
+					const action = button(title, () => link(info.linked ? 'detach' : 'share', file), 'small scope-action');
+					action.setAttribute('aria-label', title + ' ' + label);
+					action.title = detail;
+					caption.append(node('span', 'muted', detail));
+					controls.append(action);
+				}
 				extra.append(controls);
 			}
 			row.append(content, extra);
@@ -546,7 +626,7 @@ export function fileBrowser(
 		for (const [value, label] of [
 			['all', 'All scopes'],
 			['profile', profile.current],
-			['shared', 'Shared'],
+			['shared', actions.link ? 'Base files' : 'Shared'],
 		] as const) {
 			const option = node('option', '', label);
 			option.value = value;

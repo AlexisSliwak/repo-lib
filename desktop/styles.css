@@ -1178,6 +1178,11 @@ main[tabindex='-1']:focus {
 	color: var(--muted);
 	width: 13px;
 }
+.diff-file .scope {
+	flex: none;
+	font-size: 11px;
+	padding: 1px 5px;
+}
 .button.diff-file:hover:enabled {
 	background: var(--raised);
 }

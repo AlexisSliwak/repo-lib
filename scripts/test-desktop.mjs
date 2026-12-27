@@ -17,7 +17,11 @@ try {
 	await mkdir(project, {recursive: true});
 	await mkdir(path.join(scratch, 'library'));
 	const env = {
-		...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_'))),
+		...Object.fromEntries(
+			Object.entries(process.env).filter(
+				([key]) => !key.toUpperCase().startsWith('GIT_') && key.toUpperCase() !== 'REPO_LIB_KEY_FILE',
+			),
+		),
 		GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
 		GIT_CONFIG_NOSYSTEM: '1',
 		GIT_TEMPLATE_DIR: '',

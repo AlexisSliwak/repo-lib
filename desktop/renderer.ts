@@ -26,7 +26,9 @@ import {
 import {quickSwitcher, workspaceSwitcher, type Choice} from './switcher.js';
 import {projectKey, reviewFor, resumeProject, shortcutFor, type SavedSession} from './preferences.js';
 import {Settings, bindingFor} from './settings.js';
+import {isProfileRequest, isVaultRequest, type VaultRequest} from '../src/core/requests.js';
 import {
+	lockedWorkspace,
 	projectCheck,
 	type Answer,
 	type Command,
@@ -52,6 +54,8 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getEleme
 const titles: Record<Command, string> = {
 	init: 'Set up library',
 	workspace: 'Workspaces',
+	vault: 'Encrypted library',
+	lock: 'Lock library',
 	installUpdate: 'Install portable update',
 	exportWorkspace: 'Export workspace',
 	importWorkspace: 'Import workspace',
@@ -71,6 +75,18 @@ const titles: Record<Command, string> = {
 	checkProject: 'Check project',
 	profile: 'Environment profiles',
 };
+const vaultTitles: Record<VaultRequest['action'], string> = {
+	create: 'Create encrypted library',
+	encrypt: 'Encrypt library',
+	link: 'Link worktree',
+	info: 'Encrypted library details',
+	backup: 'Export encrypted backup',
+	recover: 'Recover encrypted backup',
+	share: 'Share with worktrees',
+	join: 'Join shared file',
+	sync: 'Sync linked files',
+	detach: 'Detach from worktrees',
+};
 const content = $('content');
 const modal = $<HTMLDialogElement>('operation');
 type View = 'library' | 'activity' | 'settings' | 'project' | 'remotes';
@@ -88,7 +104,12 @@ let feedback: {project: string; title: string; detail: string} | undefined;
 let repository: Outcome['repository'];
 const settings = new Settings(
 	version,
-	command => (command === 'workspace' ? openWorkspaces() : launch(command)),
+	command => {
+		if (command === 'workspace') openWorkspaces();
+		else if (workspace?.vault && (command === 'exportWorkspace' || command === 'importWorkspace'))
+			launch('vault', {action: command === 'exportWorkspace' ? 'backup' : 'recover'});
+		else launch(command);
+	},
 	() => route('settings'),
 	preferencesChanged,
 );
@@ -100,7 +121,16 @@ function saveSession() {
 		lastSession = '';
 		return;
 	}
-	if (!workspace || !settings.preferences.restoreSession || syncing || listing || workspaceError || loadError) return;
+	if (
+		!workspace ||
+		workspace.locked ||
+		!settings.preferences.restoreSession ||
+		syncing ||
+		listing ||
+		workspaceError ||
+		loadError
+	)
+		return;
 	const key = view === 'library' ? '' : projectKey(workspace, project);
 	if (key === undefined) return;
 	const session: SavedSession = {
@@ -124,6 +154,7 @@ let loadError = '';
 let workspaceError = '';
 let listing = false;
 let syncing = false;
+let revoked = false;
 let generation = 0;
 let listVersion = 0;
 let active: {command: Command; project: string; messages: Message[]; focus?: ReviewTarget} | undefined;
@@ -165,6 +196,25 @@ interface Position {
 	profileKey?: string;
 }
 const positions: Position[] = [];
+function clearPrivateViews(clearHistory: boolean) {
+	positions.length = 0;
+	browserPage = initialPage();
+	checks.clear();
+	lastScan = '';
+	feedback = undefined;
+	inspection = undefined;
+	profile = undefined;
+	repository = undefined;
+	project = '';
+	lastSession = '';
+	if (clearHistory) {
+		settings.forgetWorkspace();
+		history.length = 0;
+		$('navigation-status').hidden = true;
+		$('navigation-status').textContent = '';
+		if (!settings.backupsOpen) settings.go('general');
+	}
+}
 function rememberPosition() {
 	if (!workspace || workspaceError || loadError || (view !== 'library' && view !== 'project')) return;
 	positions.push({
@@ -213,6 +263,7 @@ function route(next: View, position?: Position) {
 }
 async function reload(resume = false) {
 	if (syncing || listing) return;
+	revoked = false;
 	const ticket = ++generation;
 	try {
 		// Revoke the visible list at the same time as the main process
@@ -234,25 +285,9 @@ async function reload(resume = false) {
 				content.removeAttribute('aria-busy');
 			});
 		if (ticket !== generation) return;
-		const switched = workspace !== null && workspace.key !== next?.key;
-		if (workspace?.key !== next?.key) {
-			positions.length = 0;
-			browserPage = initialPage();
-			checks.clear();
-			lastScan = '';
-			feedback = undefined;
-			inspection = undefined;
-			profile = undefined;
-			repository = undefined;
-			project = '';
-			lastSession = '';
-			if (switched) {
-				history.length = 0;
-				$('navigation-status').hidden = true;
-				$('navigation-status').textContent = '';
-				if (!settings.backupsOpen) settings.go('general');
-			}
-		}
+		if (revoked) return void reload();
+		const switched = workspace !== null && (workspace.key !== next?.key || workspace.locked !== next?.locked);
+		if (switched || workspace?.key !== next?.key || next?.locked) clearPrivateViews(switched || !!next?.locked);
 		if (next) {
 			const ids = new Set(next.projects);
 			for (let i = positions.length - 1; i >= 0; i--) {
@@ -273,7 +308,9 @@ async function reload(resume = false) {
 		workspaceError = '';
 		loadError = '';
 		const saved =
-			resume && settings.preferences.restoreSession ? resumeProject(workspace, settings.state.session) : undefined;
+			resume && !workspace?.locked && settings.preferences.restoreSession
+				? resumeProject(workspace, settings.state.session)
+				: undefined;
 		if (saved) {
 			view = saved.view;
 			project = saved.project;
@@ -287,19 +324,9 @@ async function reload(resume = false) {
 		} else render();
 	} catch (error) {
 		if (ticket !== generation) return;
+		if (revoked) return void reload();
 		workspace = null;
-		positions.length = 0;
-		history.length = 0;
-		$('navigation-status').hidden = true;
-		$('navigation-status').textContent = '';
-		checks.clear();
-		lastScan = '';
-		inspection = undefined;
-		profile = undefined;
-		repository = undefined;
-		feedback = undefined;
-		project = '';
-		browserPage = initialPage();
+		clearPrivateViews(true);
 		showRecovery(undefined, false);
 		workspaceError = errorText(error);
 		render();
@@ -310,7 +337,7 @@ async function openProject(
 	page: 'project' | 'remotes' = 'project',
 	{query, full, attention, position}: {query?: string; full?: boolean; attention?: boolean; position?: Position} = {},
 ) {
-	if (listing || syncing) return;
+	if (listing || syncing || workspace?.locked) return;
 	if (project !== id || page !== 'project') feedback = undefined;
 	++generation;
 	const navigating = project !== id || view !== page || query !== undefined || attention;
@@ -361,7 +388,8 @@ async function openProject(
 		}
 	} finally {
 		listing = false;
-		render();
+		if (revoked) await reload();
+		else render();
 		if (!loadError && scroll) content.scrollTop = scroll;
 		if (!modal.open) content.focus({preventScroll: true});
 	}
@@ -388,23 +416,23 @@ function setupPanel() {
 		node('p', 'muted', 'Save .env files and local settings outside Git so you can restore them after a fresh clone.'),
 		group(
 			'setup-choices',
-			choice(
-				'Set up library',
-				'Choose your projects folder and a library. You’ll add files after setup.',
-				'init',
-				'plus',
-			),
+			choice('Set up library', 'Choose an encrypted or plaintext library for your projects.', 'init', 'plus'),
 			choice(
 				'Import backup…',
-				'Open a workspace backup as a new library. Your checkouts stay untouched.',
+				'Open a plaintext workspace backup as a new library. Your checkouts stay untouched.',
 				'importWorkspace',
 				'archive',
 			),
 		),
 		group(
+			'tool-actions setup-vault',
+			button('Link encrypted library…', () => launch('vault', {action: 'link'}), 'link small', 'drive'),
+			button('Recover encrypted backup…', () => launch('vault', {action: 'recover'}), 'link small', 'restore'),
+		),
+		group(
 			'setup-warning',
 			icon('alert'),
-			'Files are stored unencrypted. Keep your library private and outside every Git checkout.',
+			'Plaintext libraries are unencrypted. Keep every library private and outside every Git checkout.',
 		),
 	);
 }
@@ -460,6 +488,71 @@ function clearFilters() {
 	content.querySelector<HTMLInputElement>('input[type="search"]')?.focus();
 }
 
+function openEncryption() {
+	if (listing || syncing || document.querySelector('dialog[open]')) return;
+	const {dialog, dismiss} = transientDialog('encryption-dialog', 'Library encryption');
+	const choices = group('dialog-body');
+	const add = (label: string, detail: string, request: VaultRequest, glyph: Icon) => {
+		const option = button(
+			'',
+			() => {
+				dismiss();
+				launch('vault', request);
+			},
+			'setup-choice',
+			glyph,
+		);
+		option.setAttribute('aria-label', label);
+		option.setAttribute('aria-description', detail);
+		option.append(group('', node('strong', '', label), node('span', '', detail)), icon('right'));
+		choices.append(option);
+	};
+	if (workspace?.vault) {
+		add(
+			workspace.locked ? 'Unlock library' : 'Library details',
+			workspace.locked
+				? 'Enter your passphrase to open this worktree’s saved files.'
+				: 'See the active worktree and its file links.',
+			{action: 'info'},
+			'hide',
+		);
+	} else if (workspace) {
+		add(
+			'Encrypt library…',
+			'Copy this library into a new encrypted folder. The original stays in plaintext.',
+			{action: 'encrypt'},
+			'store',
+		);
+	}
+	add('Create encrypted library…', 'Start with a new library and worktree.', {action: 'create'}, 'plus');
+	add(
+		'Link worktree…',
+		'Connect another worktree to an encrypted library. Files stay separate until you share them.',
+		{action: 'link'},
+		'drive',
+	);
+	add(
+		'Recover encrypted backup…',
+		'Open a verified backup in a new encrypted library.',
+		{action: 'recover'},
+		'restore',
+	);
+	choices.append(
+		node(
+			'p',
+			'muted',
+			'Anyone with the library key can decrypt the entire library. Use separate libraries for people you don’t trust with every file.',
+		),
+	);
+	dialog.append(
+		group('dialog-head', icon('hide'), node('h2', '', 'Library encryption')),
+		choices,
+		group('dialog-actions', button('Close', dismiss)),
+	);
+	document.body.append(dialog);
+	dialog.showModal();
+}
+
 function libraryView() {
 	if (workspaceError) {
 		content.append(heading('Project library', ''));
@@ -468,6 +561,21 @@ function libraryView() {
 	}
 	if (!workspace) {
 		content.append(setupPanel());
+		return;
+	}
+	if (workspace.locked) {
+		content.append(
+			heading('Project library', ''),
+			group(
+				'locked-library',
+				note(
+					'Encrypted library locked',
+					'Unlock to browse saved files for this worktree. Switching workspaces or closing Repo Lib clears the key.',
+					'hide',
+				),
+				button('Unlock library', () => launch('vault', {action: 'info'}), 'primary'),
+			),
+		);
 		return;
 	}
 	const actions = group(
@@ -564,7 +672,8 @@ function libraryView() {
 			if (id.includes('/')) name.append(node('span', 'path', visiblePath(id)));
 			const active = summary?.profile ?? profiles.get(id)!;
 			const profileName = node('span', 'library-profile', active);
-			profileName.title = active === 'Shared' ? 'Shared files' : active + ' profile';
+			profileName.title = active === 'Shared' ? 'Base files shared across profiles' : active + ' profile';
+			if (active === 'Shared' && workspace?.vault) profileName.textContent = 'Base profile';
 			const {kind, label, glyph} = projectStatus(summary);
 			const result =
 				kind === 'different'
@@ -668,6 +777,7 @@ async function checkProjects(scope: 'all' | 'remaining' | 'unavailable' = 'all')
 	});
 	try {
 		const result = await api.run('checkProject', undefined, {projects: selected});
+		if (revoked) return;
 		if (result.status === 'failed') throw new Error(result.message);
 		result.checks?.forEach((check, index) => checks.set(selected[index]!, indexCheck(check)));
 		stopped ||= result.status === 'cancelled';
@@ -712,6 +822,11 @@ function projectView() {
 			'settings',
 		),
 	);
+	if (workspace?.vault) {
+		const join = button('Join shared file…', () => launch('vault', {action: 'join', file: ''}), 'link', 'drive');
+		join.title = 'Choose a file shared by another worktree for this project. Your local files stay untouched.';
+		config.append(join);
+	}
 	const title = node('h1', '', visiblePath(projectName(project)));
 	title.title = title.textContent;
 	const name = group('project-title', projectIcon(project), title, pinButton(project, pinnedProjects().has(project)));
@@ -777,10 +892,13 @@ function projectView() {
 	const toolbar = node('aside', 'sync-tools');
 	toolbar.setAttribute('aria-label', 'Project controls');
 	toolbar.append(
-		profileBar(profile, snapshot.rows.length, request => launch('profile', request)),
+		profileBar(profile, snapshot.rows.length, request => launch('profile', request), !!workspace?.vault),
 		group(
 			'sync-actions',
 			node('h2', '', 'Sync project'),
+			...(snapshot.rows.some(row => row.linked && row.condition !== 'tracked' && row.condition !== 'blocked')
+				? [syncButton('Sync linked files', 'linked', () => launch('vault', {action: 'sync', file: ''}))]
+				: []),
 			syncButton('Refresh stored', 'push', () => launch('push')),
 			syncButton('Restore', 'pull', () => launch('pull')),
 			node('p', 'muted', 'Reviews include files hidden by filters. Restore checks Git first.'),
@@ -805,7 +923,10 @@ function projectView() {
 	files.append(
 		...fileBrowser(snapshot.rows, localProfile, browserPage, searchHint(), saveSession, {
 			change: (action, target) => launch('profile', {action, target}),
-			compare: (file, scope) =>
+			...(workspace?.vault && {
+				link: (action: 'share' | 'detach' | 'sync', file: string) => launch('vault', {action, file}),
+			}),
+			compare: (file, scope, linked) =>
 				openComparison(
 					file,
 					scope,
@@ -815,11 +936,16 @@ function projectView() {
 						launch(command, undefined, {
 							file,
 							action,
+							linked,
 							profileId: localProfile.overrides.includes(file)
 								? localProfile.profiles.find(p => p.active)?.id
 								: undefined,
 						}),
 					() => void reload(),
+					linked
+						? () =>
+								launch('vault', {action: 'sync', file}, {file, action: 'linked', linked: true, profileId: undefined})
+						: undefined,
 				),
 			clearFilters,
 			full: () => void openProject(project, 'project', {full: true}),
@@ -1046,13 +1172,24 @@ function openQuick() {
 		action('Restore files', 'restore', () => launch('pull'), 'Library → Worktree');
 		action('New profile', 'layers', () => launch('profile', {action: 'create'}));
 		action('Repository settings', 'git', () => void openProject(project, 'remotes'));
+		if (workspace?.vault) {
+			action('Join shared file', 'drive', () => launch('vault', {action: 'join', file: ''}));
+			if (inspection.rows.some(row => row.linked && row.condition !== 'tracked' && row.condition !== 'blocked'))
+				action('Sync linked files', 'sync', () => launch('vault', {action: 'sync', file: ''}), 'Worktree ↔ Library');
+		}
 	}
 	action('Project library', 'library', () => route('library'), settings.keyLabel('library'));
+	action('Library encryption', 'hide', openEncryption, 'Create, link or recover an encrypted library');
 	if (workspace) {
 		action('Switch workspace', 'drive', openWorkspaces, 'Manage worktrees and libraries');
 		action('Add workspace', 'plus', () => launch('workspace', {workspace: 'add'}));
-		action('Add project', 'plus', fromLibrary('register'));
-		action('Clone repository', 'restore', fromLibrary('clone'));
+		if (workspace.locked) action('Unlock library', 'hide', () => launch('vault', {action: 'info'}));
+		else {
+			if (workspace.vault) action('Lock library', 'hide', () => launch('lock'));
+			else action('Encrypt library', 'store', () => launch('vault', {action: 'encrypt'}));
+			action('Add project', 'plus', fromLibrary('register'));
+			action('Clone repository', 'restore', fromLibrary('clone'));
+		}
 		if (projects.length)
 			action('Check projects', 'scan', fromLibrary('checkProject'), 'Find saved files across projects');
 	}
@@ -1122,7 +1259,14 @@ function render() {
 			(previous.id ? visiblePath(previous.id) : 'Project library') +
 			(settings.state.mac ? ' · ⌘[' : ' · Alt+Left')
 		: '';
-	for (const id of ['go-back', 'home-crumb', 'quick']) $<HTMLButtonElement>(id).disabled = listing || syncing;
+	for (const id of ['go-back', 'home-crumb', 'quick', 'encryption'])
+		$<HTMLButtonElement>(id).disabled = listing || syncing;
+	const lock = $<HTMLButtonElement>('vault-lock');
+	lock.hidden = !workspace?.vault;
+	lock.disabled = syncing || listing || lock.hidden;
+	lock.textContent = workspace?.locked ? 'Unlock' : 'Lock';
+	lock.title = workspace?.locked ? 'Unlock library' : 'Lock library';
+	lock.setAttribute('aria-label', lock.title);
 	const backups = view === 'settings' && settings.backupsOpen;
 	document.querySelectorAll<HTMLButtonElement>('[data-view], #backups').forEach(el => {
 		const selected = backups ? el.id === 'backups' : el.dataset.view === view;
@@ -1204,9 +1348,16 @@ function launch(command: Command, request?: CommandRequest, focus?: ReviewTarget
 	syncing = true;
 	receipt = undefined;
 	question = undefined;
+	const vault = command === 'vault' && isVaultRequest(request) ? request : undefined;
 	active = {
 		command,
-		project: command !== 'workspace' && (view === 'project' || view === 'remotes') ? project : '',
+		project:
+			command !== 'workspace' &&
+			command !== 'lock' &&
+			(!vault || 'file' in vault) &&
+			(view === 'project' || view === 'remotes')
+				? project
+				: '',
 		messages: [],
 		...(focus && {focus}),
 	};
@@ -1222,7 +1373,10 @@ function launch(command: Command, request?: CommandRequest, focus?: ReviewTarget
 			archive: 'Archive workspace',
 			unarchive: 'Unarchive workspace',
 		}[request.workspace];
-	else if (request && 'action' in request)
+	else if (vault)
+		$('operation-title').textContent =
+			vault.action === 'info' && workspace?.locked ? 'Unlock library' : vaultTitles[vault.action];
+	else if (isProfileRequest(request))
 		$('operation-title').textContent = {
 			create: 'Create profile',
 			duplicate: 'Duplicate profile',
@@ -1242,8 +1396,13 @@ function launch(command: Command, request?: CommandRequest, focus?: ReviewTarget
 	modal.showModal();
 	void execute(command, request, recover);
 }
+function clearSecret() {
+	const input = modal.querySelector<HTMLInputElement>('input[type="password"]');
+	if (input) input.value = '';
+}
 function stopButton() {
 	return button('Cancel operation', async () => {
+		clearSecret();
 		$('operation-actions').replaceChildren(node('span', 'muted', 'Finishing active work…'));
 		$('operation-prompt').replaceChildren();
 		question = undefined;
@@ -1262,6 +1421,15 @@ async function execute(command: Command, request: CommandRequest | undefined, re
 	} catch (error) {
 		outcome = {status: 'failed', message: errorText(error)};
 	}
+	clearSecret();
+	if (revoked && outcome.reason !== 'partial output') {
+		active = undefined;
+		syncing = false;
+		closeOperation();
+		await reload();
+		if (command !== 'lock') announce('Workspace changed. Check any completed changes before continuing.');
+		return;
+	}
 	receipt = {
 		title: $('operation-title').textContent ?? titles[command],
 		project: running.project || outcome.project || '',
@@ -1274,6 +1442,20 @@ async function execute(command: Command, request: CommandRequest | undefined, re
 	active = undefined;
 	question = undefined;
 	syncing = false;
+	if (outcome.status === 'completed' && command === 'lock') {
+		view = 'library';
+		await dismiss();
+		return;
+	}
+	if (
+		outcome.status === 'completed' &&
+		command === 'vault' &&
+		isVaultRequest(request) &&
+		!('file' in request) &&
+		request.action !== 'backup' &&
+		(request.action !== 'info' || workspace?.locked)
+	)
+		view = 'library';
 	if (command === 'workspace' && request && 'workspace' in request && outcome.status === 'completed') {
 		const message = running.messages.at(-1)?.message;
 		if (request.workspace === 'switch' || request.workspace === 'add') view = 'library';
@@ -1388,10 +1570,14 @@ async function dismiss() {
 		view = 'project';
 	}
 	await reload();
+	closeOperation();
+}
+function closeOperation() {
 	modal.close();
 	// A closed operation can still contain private paths from the previous workspace.
 	for (const id of [
 		'operation-project',
+		'operation-title',
 		'operation-state',
 		'operation-messages',
 		'operation-prompt',
@@ -1400,6 +1586,7 @@ async function dismiss() {
 		$(id).replaceChildren();
 }
 function showQuestion(prompt: Prompt) {
+	clearSecret();
 	question = prompt;
 	$('operation-state').textContent = 'Waiting for your choice';
 	const field = $('operation-prompt');
@@ -1418,7 +1605,12 @@ function showQuestion(prompt: Prompt) {
 			if (await api.answer(prompt.id, value)) return;
 			throw new Error('This choice was not accepted. Review your selection and try again.');
 		} catch (error) {
-			if (!active || question) return;
+			if (!active || question || revoked) return;
+			if (prompt.kind === 'secret') {
+				showQuestion(prompt);
+				$('operation-state').textContent = 'Passphrase not accepted. Try again or cancel.';
+				return;
+			}
 			question = prompt;
 			field.replaceChildren(...promptNodes);
 			actions.replaceChildren(...actionNodes);
@@ -1430,6 +1622,8 @@ function showQuestion(prompt: Prompt) {
 		const count =
 			prompt.plan.create.length +
 			prompt.plan.replace.length +
+			(prompt.plan.publish?.length ?? 0) +
+			(prompt.plan.remember?.length ?? 0) +
 			prompt.plan.removeFromLibrary.length +
 			(prompt.plan.removeFromWorktree?.length ?? 0);
 		$('operation-state').replaceChildren(node('span', 'sr-only', 'Review file changes'));
@@ -1473,7 +1667,18 @@ function showQuestion(prompt: Prompt) {
 	const help = node('p', 'question-hint muted');
 	help.id = 'question-hint';
 	let control: HTMLInputElement | HTMLSelectElement;
-	if (prompt.kind === 'select') {
+	if (prompt.kind === 'secret') {
+		const input = node('input', 'text-input');
+		input.type = 'password';
+		input.id = 'question-secret';
+		title.htmlFor = input.id;
+		input.autocomplete = 'off';
+		input.autocapitalize = 'off';
+		input.spellcheck = false;
+		help.textContent = 'Repo Lib never saves the passphrase. Keep a private copy so you can unlock the library again.';
+		field.append(input);
+		control = input;
+	} else if (prompt.kind === 'select') {
 		const select = node('select');
 		select.id = 'question-value';
 		for (const option of prompt.options) {
@@ -1519,7 +1724,15 @@ function showQuestion(prompt: Prompt) {
 	}
 	field.append(help);
 	control.setAttribute('aria-describedby', help.id);
-	const next = button('Continue', () => void respond(control.value), 'primary');
+	const next = button(
+		'Continue',
+		() => {
+			const value = control.value;
+			if (prompt.kind === 'secret') control.value = '';
+			void respond(value);
+		},
+		'primary',
+	);
 	next.disabled = !control.value.trim();
 	control.oninput = () => {
 		if (prompt.kind === 'text' && question?.id === prompt.id) void api.edit(prompt.id, control.value);
@@ -1537,7 +1750,37 @@ function showQuestion(prompt: Prompt) {
 		control.select();
 }
 api.onProgress(event => {
-	if (!active) return;
+	if (event.kind === 'locked') {
+		// A CLI switch can arrive while a comparison, review or form is open.
+		// Hide private data now, even if the cancelled workflow is still draining.
+		revoked = true;
+		listVersion++;
+		clearSecret();
+		clearPrivateViews(true);
+		showRecovery(undefined, false);
+		if (workspace) workspace = lockedWorkspace(workspace);
+		view = 'library';
+		question = undefined;
+		receipt = undefined;
+		for (const dialog of document.querySelectorAll<HTMLDialogElement>('dialog[open]')) {
+			if (dialog === modal) continue;
+			dialog.close();
+			dialog.remove();
+		}
+		if (active) {
+			active.project = '';
+			delete active.focus;
+			active.messages.length = 0;
+			for (const id of ['operation-project', 'operation-prompt', 'operation-messages', 'operation-actions'])
+				$(id).replaceChildren();
+			$('operation-state').textContent =
+				active.command === 'lock' ? 'Locking library…' : 'Workspace changed. Stopping…';
+		} else closeOperation();
+		render();
+		if (!listing && !syncing) void reload();
+		return;
+	}
+	if (!active || revoked) return;
 	if (event.kind === 'prompt') showQuestion(event.prompt);
 	else if (event.kind === 'message') {
 		active.messages.push(event);
@@ -1546,6 +1789,7 @@ api.onProgress(event => {
 });
 modal.addEventListener('cancel', event => {
 	event.preventDefault();
+	clearSecret();
 	if (receipt) void dismiss();
 	else if (active) void api.cancel();
 });
@@ -1564,6 +1808,8 @@ $('toggle-sidebar').onclick = () => {
 	if (!sidebar.hidden) renderProjectNav();
 };
 $('quick').onclick = openQuick;
+$('encryption').onclick = openEncryption;
+$('vault-lock').onclick = () => (workspace?.locked ? launch('vault', {action: 'info'}) : launch('lock'));
 $('workspaces').onclick = openWorkspaces;
 $('go-back').onclick = () => goBack();
 $('home-crumb').onclick = () => {

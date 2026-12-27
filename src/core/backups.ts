@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {createReadStream} from 'node:fs';
+import {libraryMkdir, libraryRead} from './vault-io.js';
 import {lstat, mkdir, readFile, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
@@ -97,7 +97,7 @@ async function privateDirectory(root: string) {
 	return {dev: value.dev, ino: value.ino};
 }
 
-function registry(config: RepoLibConfig) {
+export function registry(config: RepoLibConfig) {
 	return {
 		schemaVersion: config.schemaVersion,
 		projects: config.projects,
@@ -165,7 +165,7 @@ async function matchingCheckout(config: RepoLibConfig, project: string, signal?:
 	throw new RepoLibError(advice);
 }
 
-async function snapshot(config: RepoLibConfig, signal?: AbortSignal, scan?: ScanProgress): Promise<Snapshot> {
+export async function snapshot(config: RepoLibConfig, signal?: AbortSignal, scan?: ScanProgress): Promise<Snapshot> {
 	signal?.throwIfAborted();
 	await assertConfiguredRootsExist(config);
 	const {libraryRoot} = config;
@@ -262,7 +262,7 @@ async function snapshot(config: RepoLibConfig, signal?: AbortSignal, scan?: Scan
 						await assertSafePath(libraryRoot, source, {allowMissing: false, rejectNested: true});
 						if (!sameFileState(state, await fileState(source, 'source'))) throw changed();
 						let readBytes = 0n;
-						for await (const chunk of createReadStream(source, {signal})) {
+						for await (const chunk of libraryRead(source, signal, state)) {
 							hash.update(chunk);
 							if (scan) {
 								readBytes += BigInt(chunk.length);
@@ -337,6 +337,8 @@ export async function prepareTransfer(
 	addAs?: string,
 	review?: {paths: ConfigPathOptions; scan?: ScanProgress | undefined},
 ): Promise<Transfer> {
+	if (!backup && previous && activeConfig(previous).vault)
+		throw new RepoLibError('Use vault backup for an encrypted workspace.');
 	const parentPath = path.dirname(destination);
 	const parent = await privateDirectory(parentPath);
 	if ((await getPathType(destination)) !== 'missing')
@@ -358,13 +360,20 @@ export async function prepareTransfer(
 	return {source, previous, destination, importing: !!backup, parent, ...(addAs && {addAs})};
 }
 
+// Reading can change native access times. Compare the reviewed bytes,
+// stable identities and owners, never incidental fields on fs.Stats.
+export function sameSnapshot(before: Snapshot, after: Snapshot) {
+	return (
+		before.checksum === after.checksum &&
+		before.entries.length === after.entries.length &&
+		before.entries.every(
+			(entry, i) =>
+				entry.name === after.entries[i]?.name && sameFileState(entry.state, after.entries[i]?.state ?? null),
+		)
+	);
+}
 function ensureSame(before: Transfer, after: Transfer) {
-	if (
-		!isDeepStrictEqual(before.parent, after.parent) ||
-		before.source.checksum !== after.source.checksum ||
-		before.source.entries.some((entry, i) => !sameFileState(entry.state, after.source.entries[i]?.state ?? null))
-	)
-		throw changed();
+	if (!isDeepStrictEqual(before.parent, after.parent) || !sameSnapshot(before.source, after.source)) throw changed();
 }
 
 function recoveryAdvice(error: unknown, cancelled: boolean) {
@@ -385,6 +394,55 @@ function recoveryAdvice(error: unknown, cancelled: boolean) {
 	return 'Check the private folders, Git checkouts and available space.';
 }
 
+export async function copySnapshot(
+	source: Snapshot,
+	next: RepoLibConfig,
+	signal?: AbortSignal,
+	copied?: (done: number, bytes: bigint) => void,
+) {
+	const {config, entries, sources} = source;
+	for (const relative of source.directories) {
+		signal?.throwIfAborted();
+		const directory = path.join(next.libraryRoot, relative);
+		await assertSafePath(next.libraryRoot, directory, {allowRoot: true});
+		await libraryMkdir(directory, {recursive: true, mode: 0o700});
+	}
+	for (const [project, url] of sources) {
+		signal?.throwIfAborted();
+		await writeRemoteMarker(projectPaths(next, project).libraryPath, url, {exclusive: true});
+	}
+	// The destination is new and private. Drain in-flight copies before
+	// reporting an interruption. Never publish a partial transfer.
+	let done = 0;
+	let bytes = 0n;
+	const completed = copied ? new Uint8Array(entries.length) : undefined;
+	const checks = concurrentChecks();
+	await mapConcurrent(
+		entries,
+		4,
+		async ({name, state}, index) => {
+			const local = fromPortablePath(name);
+			await copyFileAtomic(
+				path.join(config.libraryRoot, local),
+				path.join(next.libraryRoot, local),
+				next.libraryRoot,
+				{source: state, destination: null},
+				config.libraryRoot,
+				{checks, signal},
+			);
+			signal?.throwIfAborted();
+			if (!completed || !copied) return;
+			// Report a complete prefix in review order. Each callback can cancel synchronously.
+			completed[index] = 1;
+			while (completed[done]) {
+				signal?.throwIfAborted();
+				bytes += entries[done]!.state.size;
+				copied(++done, bytes);
+			}
+		},
+		signal,
+	);
+}
 export async function applyTransfer(
 	plan: Transfer,
 	options: ConfigPathOptions,
@@ -399,7 +457,9 @@ export async function applyTransfer(
 	},
 ) {
 	const {previous, destination, importing, source} = plan;
-	const {config, entries, sources} = source;
+	if (source.config.vault || (!importing && previous && activeConfig(previous).vault))
+		throw new RepoLibError('Use vault backup for an encrypted workspace.');
+	const {config} = source;
 	const configPath = getConfigPath(options);
 	const next = {...config, libraryRoot: path.join(destination, 'library')};
 	await assertSafePath(path.dirname(configPath), configPath);
@@ -449,40 +509,7 @@ export async function applyTransfer(
 		const created = await privateDirectory(destination);
 		if (!isDeepStrictEqual(plan.parent, await privateDirectory(path.dirname(destination)))) throw changed();
 		await mkdir(next.libraryRoot, {mode: 0o700});
-		for (const relative of source.directories) {
-			signal?.throwIfAborted();
-			const directory = path.join(next.libraryRoot, relative);
-			await assertSafePath(next.libraryRoot, directory, {allowRoot: true});
-			await mkdir(directory, {recursive: true, mode: 0o700});
-		}
-		for (const [project, url] of sources) {
-			signal?.throwIfAborted();
-			await writeRemoteMarker(projectPaths(next, project).libraryPath, url, {exclusive: true});
-		}
-		// The destination is new and private. Drain in-flight copies before
-		// reporting an interruption. Never publish a partial transfer.
-		let done = 0;
-		let bytes = 0n;
-		const checks = concurrentChecks();
-		await mapConcurrent(
-			entries,
-			4,
-			async ({name, state}) => {
-				const local = fromPortablePath(name);
-				await copyFileAtomic(
-					path.join(config.libraryRoot, local),
-					path.join(next.libraryRoot, local),
-					next.libraryRoot,
-					{source: state, destination: null},
-					config.libraryRoot,
-					{checks},
-				);
-				signal?.throwIfAborted();
-				bytes += state.size;
-				copied?.(++done, bytes);
-			},
-			signal,
-		);
+		await copySnapshot(source, next, signal, copied);
 		// Re-read Git ownership and both copies after all transfers. No workspace
 		// becomes active, and no backup is declared complete, until they agree.
 		const verified = await drainAll([

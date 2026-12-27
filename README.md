@@ -6,17 +6,18 @@ Keep local files such as `.env` alongside your Git projects, even after a fresh
 clone. Repo Lib stores the untracked files you select in a separate **library**
 and restores them to the matching project in your **worktree**.
 
-[Stable](https://github.com/AlexisSliwak/repo-lib/releases/latest) · [Nightlies](https://github.com/AlexisSliwak/repo-lib/releases) · [Desktop](#desktop-app) · [Workspaces](#workspaces) · [Profiles](#environment-profiles) · [Backups](#private-workspace-backups) · [CLI quick start](#quick-start) · [Development](#development) · [Builds](#continuous-integration-and-builds)
+[Stable](https://github.com/AlexisSliwak/repo-lib/releases/latest) · [Nightlies](https://github.com/AlexisSliwak/repo-lib/releases) · [Desktop](#desktop-app) · [Encryption](#encrypted-libraries) · [Workspaces](#workspaces) · [Profiles](#environment-profiles) · [Backups](#private-workspace-backups) · [CLI quick start](#quick-start) · [Development](#development) · [Builds](#continuous-integration-and-builds)
 
 > [!WARNING]
-> The library is plain, unencrypted storage and may contain passwords, API keys,
-> certificates, and other secrets. Keep the library outside **every** Git checkout,
-> restrict access to it, back it up privately, and never publish or commit it.
+> New setups offer [encrypted libraries](#encrypted-libraries) by default.
+> **Existing plaintext libraries stay unencrypted** until you explicitly create
+> an encrypted copy. Keep every library and backup private, outside Git.
+> Never publish or commit them.
 
 Repo Lib has an Electron desktop app and an interactive CLI. Both use the same
 configuration, project registry and sync workflows. Git must be available on
 the system PATH. The packaged desktop app includes its runtime. The CLI requires
-Node.js **22.12 or newer**.
+Node.js **22.13 or newer** with SQLite support.
 
 ## Desktop app
 
@@ -57,24 +58,24 @@ may warn or block installation or launch. You can also
 [build from source](#development). See [Linux sandbox guidance](#continuous-integration-and-builds)
 if the app reports a sandbox error.
 
-An existing CLI library appears on startup. On first use, choose **Import
-backup** or **Set up library**. Setup asks whether to discover existing Git
-projects and lets you browse to the library and worktree directories. Check
-both paths on the final screen before choosing **Create library**. Cancelling
-here leaves the directories and configuration untouched.
+An existing CLI workspace appears on startup. On first use, choose **Set up
+library** to create a library, **Link encrypted library…** to connect another
+worktree, or choose the recovery action for your backup format. Check both
+paths before confirming. See [Encrypted libraries](#encrypted-libraries).
 
 ### Workspaces
 
-A **workspace** pairs one worktree with one private library. For example,
+A **workspace** pairs one worktree with its own library view. For example,
 **Personal** and **Work** can each have a project called `website` with its own
 files, restore address and profiles. The desktop and [CLI](#repo-lib-workspace)
 share one active workspace per configuration file.
 
 1. Choose **Switch workspace** in the sidebar or **Workspace details →
    Preferences → Manage workspaces**. Your existing pair appears as **Default**.
-2. Choose **Add workspace** and give it a unique name. Create an empty library,
-   discover projects in an existing worktree or import a [backup](#private-workspace-backups).
-   Use separate folders for every worktree and library. None may contain another.
+2. Choose **Add workspace** and give it a unique name. Create or link an
+   [encrypted library](#encrypted-libraries), discover projects in plaintext
+   mode or restore a [backup](#private-workspace-backups). Keep worktrees and
+   libraries disjoint. Only an exact encrypted library root can be reused.
 3. Review the folders and confirm. The new workspace becomes active. To return,
    choose **Switch** beside the previous pair or find it with `Ctrl/Cmd+K`.
    Switching leaves Git and private files untouched. If you switched in another
@@ -153,7 +154,9 @@ do not limit a project-wide sync. Choose which files to apply in the review.
 Comparisons show the local version first and the saved version second.
 Press `F7` for the next change or `Shift+F7` for the previous one. Switching
 between **Unified** and **Split** keeps the current change in view.
-To act on one file, choose **Review refresh** or **Review restore**. Repo Lib
+For a linked file, choose **Review linked sync**. Check the proposed direction
+and select the file to apply it. For other files, choose **Review refresh**
+or **Review restore**. Repo Lib
 prepares a fresh plan. Only that file starts checked, and only if the same
 action and scope still apply and your selection preference allows it.
 Other changes, including cleanup, stay unchecked. Cancel to leave them all alone.
@@ -162,6 +165,7 @@ Other changes, including cleanup, stay unchecked. Cancel to leave them all alone
 | --- | --- |
 | **Add files** or **Add folder** | Save selected untracked files, including ignored files such as `.env`. |
 | **Discover new** | Suggest only untracked, non-ignored files missing from both the active profile and Shared. |
+| **Sync linked files** | [Review changes in both directions](#sync-linked-files) for the files this worktree shares. Git stays unchanged. |
 | **Refresh stored** | Copy worktree changes to the library in the scope shown for each file. |
 | **Restore** | Check Git first, then copy saved files back to the worktree. |
 
@@ -320,8 +324,11 @@ caches untouched.
 
 ### Private workspace backups
 
+For an encrypted workspace, follow [Encrypted backup and recovery](#encrypted-backup-and-recovery).
+The instructions below cover **plaintext workspaces**.
+
 > [!WARNING]
-> Backup folders contain plaintext files and restore addresses. Store them
+> Plaintext backups contain readable files and restore addresses. Store them
 > privately outside Git. A checksum can detect damage. Only import backups
 > from a source you trust.
 
@@ -367,7 +374,8 @@ the current checkout and leaves the Git branch alone.
 > Confirming the first profile upgrades only the active workspace to configuration
 > version 2. Repo Lib 0.2.0 and older clients cannot open it. To try a nightly in
 > isolation, close the desktop app and choose a separate `REPO_LIB_CONFIG`,
-> library and worktree. Profiles are plaintext and provide no access control.
+> library and worktree. Profiles use the library's storage format. Their names
+> stay in the configuration. They provide no separate access control.
 
 1. Open the project and choose **New profile**. The first profile becomes active.
    Existing copies stay **Shared**. For example, all environments can use the
@@ -446,10 +454,232 @@ Cloning requires a new top-level folder name in the configured worktree and
 an unused matching library path. If registration fails after Git finishes,
 the checkout is preserved. Inspect it and use **Add project** to register it.
 
+## Encrypted libraries
+
+Use a build that shows `repo-lib vault --help`. The published 0.3.0
+release predates these commands. To try the current source, follow
+[Development](#development) and substitute `node /absolute/path/to/dist/cli.js`
+for `repo-lib`. Update **every** client before changing an existing setup.
+The first encrypted workspace uses a newer workspace list format, even if
+it is the only entry. Earlier clients cannot open that list.
+
+### Create, encrypt or link
+
+| Starting point | Desktop | CLI |
+| --- | --- | --- |
+| A new worktree | **Set up library → Create an encrypted library** | `repo-lib vault create Personal` |
+| An existing plaintext workspace | **Encryption → Encrypt library…** | `repo-lib vault encrypt` |
+| Another worktree using this library | **Encryption → Link worktree…** | `repo-lib vault link Client` |
+| Review this worktree and available files | **Encryption → Library details** | `repo-lib vault info` |
+
+Choose a private **local** folder outside every worktree and Git checkout.
+Use its real path. Create and encrypt need a new or empty destination. Link
+uses the exact existing encrypted folder with a different worktree. Review
+the folders before confirming. Use a unique passphrase of at least 12
+characters and retain it somewhere safe. **There is no password reset.**
+
+Create and link start with an empty private view. Add or register each project
+when you need it. Encrypt checks registered projects, Git indexes, saved
+files, profile overrides and restore addresses. It copies them into the
+new library and verifies the result before switching the configuration.
+Your checkout and the **original plaintext library stay in place**. Protect
+the original and any earlier backups. Files outside the registered project
+set are excluded. Check `repo-lib status --full` in each project and make
+an encrypted backup before retiring the old copy yourself.
+
+**What the passphrase protects.** File contents, saved filenames, restore
+addresses, membership and the library directory listing are encrypted
+inside `.repo-lib-vault/library.sqlite`. Never edit or sync its internal files.
+The outer folder name, database size, update times, random identifiers and
+chunk counts remain observable. The separate configuration still records
+roots, project and profile names, selections and IDs. Worktree files, Git,
+terminal output and earlier plaintext copies keep their own protections.
+Use disk encryption and local access controls for those.
+
+### Share selected files
+
+Private means a separate saved view per worktree. **Anyone with the library
+passphrase can decrypt all members' data.** Use separate libraries and keys
+when people need different access rights. Linking two worktrees alone never
+shares a saved file, even when relative project and file names match.
+
+For example, suppose both worktrees have a Git project called `site`. With
+`Personal` active, run these commands in its `site` checkout. The first two
+save a private file and a file you intend to offer.
+
+```sh
+repo-lib add .env
+repo-lib add .vscode/settings.json
+repo-lib vault share .vscode/settings.json
+repo-lib workspace switch Client
+```
+
+Now change to the **Client** checkout of `site`. Joining adds the saved version
+to this worktree's library view. Check the changes before restoring.
+
+```sh
+repo-lib vault join .vscode/settings.json
+repo-lib status
+repo-lib vault sync .vscode/settings.json
+```
+
+In the desktop app choose **Share with worktrees** on the saved file, then
+**Join shared file…** in the other project. Use the same project-relative path
+in both checkouts. A private saved copy already at that path blocks joining.
+A linked file has one saved version. A reviewed update from any member
+changes that version for all joined worktrees. Other checkouts change only
+when you restore or sync them. Cleanup of a tracked file affects just the current
+member's copy. To keep the current version privately and stop participating,
+choose **Detach** or run `repo-lib vault detach .vscode/settings.json`.
+
+The base profile, called `Shared` in profile commands, supplies defaults
+**within one workspace**. Profile overrides always stay private. Promoting
+an override to an already linked base updates the saved file for its linked
+worktrees. Restore addresses are independent for each project and worktree.
+
+### Sync linked files
+
+Each checkout keeps **ordinary files**. Editors can replace them on save and
+work offline. The encrypted library has no plaintext target for a symlink.
+Locking the library leaves files already restored to a checkout in place.
+
+Choose **Sync linked files** in the project or run this command inside a
+registered checkout.
+
+```sh
+repo-lib vault sync
+```
+
+Review changes in both directions together. Only explicitly linked base
+files visible in the current profile participate. The desktop lets you
+uncheck individual changes. The terminal asks about the listed changes
+together. Neither path updates Git, discovers files, deletes a missing
+file from the library or writes into another checkout.
+
+| What changed since this worktree last matched the saved file | What sync proposes |
+| --- | --- |
+| Only the worktree | Update the library for all joined worktrees. |
+| Only the library | Replace this worktree’s copy. |
+| The worktree file is missing | Restore it here, including after a new join. |
+| Both copies match again | Remember the match if needed. Neither file is rewritten. |
+| Both changed differently, or the previous match is unknown | Leave both alone in project-wide sync. Review this file separately. |
+
+For a conflict, filter by **Needs a choice**, select **Compare** and
+**Review linked sync**, or expand the file and choose **Resolve**.
+In a terminal, name just that file.
+
+```sh
+repo-lib vault sync .vscode/settings.json
+```
+
+Keep both copies unchanged, use your local version for everyone who joined,
+or use the saved version here. Review the direction before confirming.
+To combine edits yourself, keep both unchanged, edit your worktree file
+and run the single-file review again. To keep separate versions, detach
+before saving your edits. Regular **Refresh stored** and **Restore** still
+choose a single direction. A linked overwrite that risks losing changes or
+has no known match starts unchecked in those desktop reviews.
+
+Repo Lib stores a fingerprint of the last confirmed match for each worktree
+inside the encrypted library. A new join never inherits another worktree's
+history. A file that already differs at join time needs an explicit choice.
+If another client saves during review, check again. Each checkout file is
+replaced separately. If a later step fails, inspect any reported restores
+and run sync again to review the remaining changes.
+
+Restoring a missing linked file requires a worktree filesystem that supports
+hard links. Repo Lib stages a complete file beside its destination, creates
+the final name only if it is still free, then removes the temporary name.
+This never links two checkouts or connects a checkout directly to the vault.
+An existing file is checked again before replacement. Avoid editing it or
+staging it with Git during the final write.
+
+### Unlock and automate
+
+The desktop asks for a passphrase when locked. **Lock** clears the cached
+key and private views. In a private terminal, the CLI prompts for each
+command that needs the library. Even `status --json` can prompt when all
+three streams use the terminal. It sends the prompt to standard error and
+keeps standard output available for JSON.
+
+For automation or redirected output, set `REPO_LIB_KEY_FILE` to the
+**absolute path of a protected file containing the same passphrase** in
+plaintext. Never put the passphrase in an argument or environment variable.
+
+Keep the file outside all worktrees, libraries, backups and Git checkouts,
+separate from the configuration. Use a private parent directory, no links,
+one UTF-8 line of up to 4,096 bytes and optionally one LF or CRLF ending.
+On POSIX the file must belong to the current user with mode `0400` or `0600`.
+On Windows use a full local path and a protected ACL without inheritance.
+Grant the current user Read or Full Control and OWNER RIGHTS only Read
+Permissions (`RC`). Only SYSTEM and Administrators may have additional Read
+or Full Control entries. If your environment cannot enforce these permissions,
+use the terminal prompt.
+
+With the file already secured, run a read-only check inside the project.
+
+```sh
+REPO_LIB_KEY_FILE="$HOME/.config/private/repo-lib.pass" repo-lib status --json
+```
+
+A missing, unsafe or incorrect file stops unlocking. Approval prompts still
+require a terminal. Unset `REPO_LIB_KEY_FILE` for interactive use, especially
+when entering different passphrases for a backup and a working library.
+The desktop keeps an unlocked key in process memory until locked, switched
+or closed. A script must keep status output private because it contains names.
+
+### Encrypted backup and recovery
+
+Run `repo-lib vault backup` or open **Backups** in the encrypted workspace.
+Choose a new or empty destination and protect its passphrase. Each backup
+includes only the active worktree's registered projects, restore addresses
+and saved files, including inactive and archived profile overrides. Linked
+files become independent private copies. Repeat for each worktree you need.
+Live worktree edits, Git source and other members' private files are excluded.
+Plaintext export is disabled for an encrypted workspace.
+
+Use `repo-lib vault recover` or **Recover encrypted backup…**. Select the
+backup, a separate new library folder and a worktree with matching Git
+checkouts. Review the scope and credentials. Recovery verifies the result
+and activates a new workspace. It leaves the old library, the backup and
+your checkouts untouched. Review `status` and `pull` separately. To change a
+passphrase, create a backup and recover with a new passphrase into separate
+folders. Existing copies remain readable with their original credentials.
+
+### Concurrent writes and interruptions
+
+Use one physical database on a local filesystem with reliable locking.
+Keep it off network mounts and cloud sync services. Threads and processes
+can review the same library at once, even with different `REPO_LIB_CONFIG`
+files. Each worktree should have a single authoritative configuration.
+Clients using one config share its active selection. For independent
+selections, use separate config files and **link** distinct worktrees.
+
+A write takes the configuration lock and then a SQLite writer reservation.
+It checks the exact encrypted snapshot from review before publishing any
+library changes. A change anywhere in the library can invalidate a review.
+If the library is busy or has changed, reload, check the current files
+and approve again. The app never reapplies a stale approval. A commit can
+succeed just before a crash, so check the saved state before retrying.
+Never remove SQLite journal files or replace a live database.
+
+If setup committed but the new workspace is missing, keep the encrypted
+folder. Repeat the same setup with the same configuration, name, original
+folders, input files and credentials for a fresh review. A mismatched or
+incomplete copy cannot be adopted. Inspect it and use a new destination.
+See [configuration recovery](#concepts) for a leftover `.sync-lock`.
+
+The [concurrency model and checks](verification/vault-protocol.md) cover
+publication and file membership among cooperating clients. Git updates,
+worktree edits and configuration writes are separate operations. A database
+rollback cannot reverse them. Check these separately after interruption.
+
 ## Concepts
 
 - The **worktree root** contains normal Git projects.
 - The **library root** mirrors project paths beneath the worktree root.
+  In an encrypted library this layout exists inside the database. Only the
+  active worktree's view appears to the application.
 - Each registered remote-backed project has a reserved `remote-repo.txt` file
   containing its selected Git fetch URL.
 - Tracked Git files are never stored in the library. This includes files staged
@@ -471,7 +701,7 @@ the checkout is preserved. Inspect it and use **Add project** to register it.
   directory, must not select another project's index or library payload.
   If the two roots disagree about case identity, correct the registered spelling
   or directory names before retrying; repo-lib does not merge different mirrors.
-- Project paths cannot contain reserved `.git`, `.repo-lib-profiles` or `remote-repo.txt` segments.
+- Project paths cannot contain reserved `.git`, `.repo-lib-profiles`, `.repo-lib-vault` or `remote-repo.txt` segments.
   These names are reserved in any letter case in both project paths and saved files.
   Project commands stop if the library is inside a checkout, contains a `.git` entry
   or a mapped library project sits at or beneath a nested Git repository.
@@ -514,7 +744,7 @@ configuration still matches the settings it loaded, and checks again after
 staging the update. Changed, removed, or unreadable configuration stops the
 command before payload synchronization; newer contents are preserved. Retry
 after other writers have stopped. A remote marker already created remains.
-The desktop and CLI share a short write lock beside the configuration during
+The desktop and CLI share a write lock beside the configuration during
 initial setup, workspace changes, registration, Git fast-forwards, sync writes, profile updates
 and backup transfers. An interrupted operation can
 leave an empty `.sync-lock` directory. Close other instances, inspect the
@@ -550,11 +780,13 @@ pnpm add --global @alexissliwak/repo-lib
 repo-lib --help
 ```
 
-During `init`, choose one of two modes:
+For a new private library, run `repo-lib init` and choose **Create an encrypted
+library**. You can also [link or recover an encrypted library](#create-encrypt-or-link).
+The two plaintext options are available for existing workflows.
 
-1. **Create an empty library** records the library and worktree roots without
+1. **Create an empty plaintext library** records the library and worktree roots without
    importing project payload.
-2. **Build from an existing worktree** discovers Git projects under the chosen
+2. **Build a plaintext library from an existing worktree** discovers Git projects under the chosen
    worktree. A project with one remote is associated automatically; if it has
    several, you select one. Only `remote-repo.txt` markers are created—tracked
    and untracked worktree files are not copied.
@@ -563,8 +795,7 @@ If a discovered repository has no remote, `init` explains that its tracked
 source will not be backed up and asks whether to register it as local-only. You
 can add a Git remote later and run `npx @alexissliwak/repo-lib push`.
 
-The library destination must be empty, and the library and worktree roots must
-not overlap.
+A new library needs a new or empty destination outside the worktree.
 Initialization validates the selected project registrations before publishing
 the library. On Windows, selected project names that differ only by case cannot
 share a registration, even when the worktree filesystem stores them separately.
@@ -595,11 +826,11 @@ projects in an existing worktree.
 npx @alexissliwak/repo-lib init
 ```
 
-Initialization shows the plaintext-storage warning before configuration is
-saved. It imports no files and refuses to replace an existing configuration.
+Setup shows the storage format and asks for approval. New libraries start
+without checkout payload. Setup refuses to replace an existing configuration.
 Use `repo-lib workspace add <name>` for another worktree and library.
 
-An existing empty library directory is retained, including its ownership and
+In plaintext mode an existing empty library directory is retained, including its ownership and
 access permissions. Registration choices are collected before creating entries;
 new directories and markers are created exclusively. If entry creation fails,
 completed entries remain and the command reports the preserved location. A failed
@@ -613,6 +844,11 @@ If configuration saving fails after the library directory is created, that
 directory and its contents are preserved. The command reports its location and
 fails; inspect the preserved files before retrying. A non-empty library still
 cannot be used as an initialization destination.
+
+### `repo-lib vault`
+
+Run `repo-lib vault --help` for all commands. See [Encrypted libraries](#encrypted-libraries)
+for setup, sharing, protected key files, backups and recovery.
 
 ### `repo-lib workspace`
 
@@ -636,7 +872,8 @@ drive. Project commands use the active worktree and reject checkouts outside it.
 
 ### `repo-lib export` and `repo-lib import`
 
-These interactive commands cover the active workspace. Run either from any
+These interactive commands cover plaintext libraries. For encrypted workspaces use
+[`vault backup` and `vault recover`](#encrypted-backup-and-recovery). Run the plaintext commands from any
 directory in a terminal. Both use the same [backup checks and confirmation](#private-workspace-backups)
 as the desktop. Provide directories at the prompts.
 
@@ -863,7 +1100,13 @@ could not be compared. Check the counts before acting on the result.
 name or `Shared`. `counts` gives a total for each condition. `files` contains
 every effective saved path in project-relative order, with `file`, `scope`
 (`shared` or `profile`) and `condition` (`same`, `different`, `missing`, `tracked`,
-`blocked` or `unchecked`). `missing` means the worktree copy is absent.
+`blocked` or `unchecked`). Scope describes profiles. An encrypted base row also
+includes `linked` to indicate cross-worktree sharing. When available, `linkChange`
+describes a local edit (`local`), a restore candidate (`incoming`), differing
+edits on both sides (`conflict`), differing files with no previous match
+(`unknown`), or an agreement to remember (`match`). A size difference can
+establish `different` without enough budget to suggest a direction. Use
+`--full` to check both copies. `missing` means the worktree copy is absent.
 `blocked` means the path was unavailable or unsafe to compare. `unchecked`
 means the size budget prevented comparison. Errors go to standard error.
 Keep the output private. It includes filenames and the profile name.
@@ -918,7 +1161,7 @@ responses load without initializing the terminal UI or project workflows.
 - Windows short-name aliases (such as `LONGFI~1.TXT`) are rejected when they
   resolve to a different full filename, including in ancestor directories.
   Use full names so tracked-file, metadata, and project boundaries stay intact.
-- Copies and metadata replacements use temporary sibling files. If replacement fails,
+- Native copies and metadata replacements use temporary sibling files. If replacement fails,
   the original file is retained; repo-lib never deletes it to retry a rename.
   If staging cleanup also fails, the error identifies the temporary path where
   private data may remain. This recovery detail is retained after cancellation;
@@ -993,9 +1236,10 @@ Other filesystem work
 stops at a safe checkpoint. Pruning
 checks cancellation between tracked entries and before starting each removal;
 an in-progress removal finishes before cancellation is reported. Completed
-Git updates, pruning, and individual copies remain in place. Commands are not
-whole-project transactions; a later I/O failure can leave earlier copies done.
-Avoid concurrent Git or filesystem changes while syncing.
+Git updates, worktree copies and plaintext writes remain in place. Encrypted
+library changes publish together per transaction. Earlier commits, such as
+project registration, survive a later failure. Avoid external Git or filesystem
+changes while syncing.
 File-state checks reduce accidental overwrites during prompts and staging, but
 cannot lock out another process in the final interval before filesystem replacement.
 They do not guarantee recovery from power loss or failing storage.
@@ -1004,8 +1248,8 @@ They do not guarantee recovery from power loss or failing storage.
 ten entries plus a count of any remaining omissions. Routine reserved metadata
 exclusions are silent.
 
-`repo-lib` is not a replacement for a secret manager, encryption, access
-controls, or a backup of remote Git repositories.
+Keep a secret manager, access controls and separate Git backups. Library
+encryption covers only the encrypted copy.
 
 ## Exit codes
 
@@ -1023,7 +1267,7 @@ credentials or private paths.
 ## Development
 
 Use Git, Node.js **22.13 or newer** and the pnpm version pinned in
-`package.json`. The CLI itself supports Node.js 22.12. Run these commands in
+`package.json`. Run these commands in
 Bash with Corepack available, or use the pinned pnpm directly.
 
 ```sh
@@ -1041,7 +1285,10 @@ checkout, run `pnpm run build` followed by `node dist/cli.js --help`.
 
 ### Checks
 
-Run `pnpm run check` from the repository root for the same checks as CI.
+Run `pnpm run check` from the repository root for the main checks. The tests
+include concurrent writers, crash recovery, private sharing and model conformance.
+For the full [protocol checks](verification/vault-protocol.md), run
+`bash verification/check.sh` with Node.js and Z3. CI runs this on Linux.
 
 | Command | What it checks |
 | --- | --- |
@@ -1168,7 +1415,9 @@ reports, private files and local configuration out of Git.
   commands, and redirected streams.
 - `src/core/workflows.ts` owns command decisions through `WorkflowUi`.
 - `src/core/config.ts` validates the workspace list and saves changes to the active pair.
-- `src/core/backups.ts` verifies and transfers private workspaces.
+- `src/core/backups.ts` verifies and transfers workspace snapshots.
+- `src/core/vault-*.ts` handles protected credentials, encryption, per-worktree
+  views, transaction boundaries and storage. See [the protocol](verification/vault-protocol.md).
 - `src/core/profiles.ts` resolves shared and profile-specific files.
   `src/core/profile-files.ts` checks snapshots and recovers interrupted switches.
 - `src/core/git.ts` owns Git subprocesses and parsing, including tracked and

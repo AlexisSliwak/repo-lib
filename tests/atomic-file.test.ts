@@ -12,6 +12,7 @@ import {createSandbox, type Sandbox} from './helpers.js';
 
 const failures = vi.hoisted(() => ({
 	rename: false,
+	noHardLinks: false,
 	initializationRename: false,
 	afterCopy: undefined as ((source: string) => Promise<void>) | undefined,
 }));
@@ -22,6 +23,10 @@ vi.mock('node:fs/promises', async importOriginal => {
 		copyFile: async (...args: Parameters<typeof actual.copyFile>) => {
 			await actual.copyFile(...args);
 			await failures.afterCopy?.(String(args[0]));
+		},
+		link: async (...args: Parameters<typeof actual.link>) => {
+			if (failures.noHardLinks) throw Object.assign(new Error('hard links unsupported'), {code: 'EPERM'});
+			return actual.link(...args);
 		},
 		rename: async (...args: Parameters<typeof actual.rename>) => {
 			if (failures.rename || (failures.initializationRename && String(args[0]).includes('.repo-lib-init-')))
@@ -39,9 +44,50 @@ describe('atomic replacement failure safety', () => {
 	});
 	afterEach(async () => {
 		failures.rename = false;
+		failures.noHardLinks = false;
 		failures.initializationRename = false;
 		failures.afterCopy = undefined;
 		await sandbox.cleanup();
+	});
+
+	it('keeps a competing creation even after the final staging check when publishing a new file', async () => {
+		const destination = path.join(sandbox.library, 'new-file');
+		await expect(
+			replaceFileAtomic(
+				destination,
+				async temporary => {
+					await writeFile(temporary, 'reviewed');
+					await writeFile(destination, 'arrived at publication', {flag: 'wx'});
+				},
+				'create',
+			),
+		).rejects.toThrow(/appeared|exist/i);
+		expect(await readFile(destination, 'utf8')).toBe('arrived at publication');
+		expect(await readdir(sandbox.library)).toEqual(['new-file']);
+	});
+
+	it('does not fall back to overwrite when a filesystem refuses exclusive publication', async () => {
+		failures.noHardLinks = true;
+		const destination = path.join(sandbox.library, 'new-file');
+		await expect(replaceFileAtomic(destination, temp => writeFile(temp, 'sensitive'), 'create')).rejects.toThrow(
+			/hard link support/i,
+		);
+		expect(await readdir(sandbox.library)).toEqual([]);
+	});
+
+	it('publishes the complete staged file with only its final name', async () => {
+		const destination = path.join(sandbox.library, 'new-file');
+		await replaceFileAtomic(
+			destination,
+			async temporary => {
+				await writeFile(temporary, 'complete');
+				await expect(stat(destination)).rejects.toMatchObject({code: 'ENOENT'});
+			},
+			'create',
+		);
+		expect(await readFile(destination, 'utf8')).toBe('complete');
+		expect((await stat(destination)).nlink).toBe(1);
+		expect(await readdir(sandbox.library)).toEqual(['new-file']);
 	});
 
 	it.each(['source', 'destination'])('preserves the destination if the %s changes during staging', async side => {

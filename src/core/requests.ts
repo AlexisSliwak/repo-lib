@@ -1,3 +1,24 @@
+export type VaultRequest =
+	| {action: 'create' | 'encrypt' | 'link' | 'info' | 'backup' | 'recover'; name?: string}
+	| {action: 'share' | 'join' | 'detach' | 'sync'; file: string};
+
+export function isVaultRequest(value: unknown): value is VaultRequest {
+	if (!value || typeof value !== 'object' || !('action' in value) || typeof value.action !== 'string') return false;
+	const {action} = value;
+	if (['share', 'join', 'detach', 'sync'].includes(action))
+		return (
+			'file' in value &&
+			typeof value.file === 'string' &&
+			(value.file.length > 0 || action === 'join' || action === 'sync') &&
+			Object.keys(value).every(key => key === 'action' || key === 'file')
+		);
+	if (!['create', 'encrypt', 'link', 'info', 'backup', 'recover'].includes(action)) return false;
+	return (
+		(!('name' in value) || (['create', 'link', 'recover'].includes(action) && typeof value.name === 'string')) &&
+		Object.keys(value).every(key => key === 'action' || key === 'name')
+	);
+}
+
 export type WorkspaceRequest =
 	| {action: 'list'}
 	| {action: 'add'; name?: string}

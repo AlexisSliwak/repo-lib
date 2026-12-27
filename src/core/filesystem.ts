@@ -1,10 +1,25 @@
-import {chmod, copyFile, lstat, mkdir, open, type FileHandle, readdir, realpath, rmdir, rm} from 'node:fs/promises';
+import {chmod, copyFile, lstat, open, type FileHandle, readdir} from 'node:fs/promises';
 import path from 'node:path';
-import {constants, type BigIntStats, type Dirent} from 'node:fs';
+import {constants, type Dirent} from 'node:fs';
 import {setImmediate as yieldToEventLoop} from 'node:timers/promises';
 import {replaceFileAtomic} from './atomic-file.js';
 import {drainAll, mapConcurrent, sharePending} from './concurrency.js';
 import {RepoLibError} from './errors.js';
+import {vaultFiles} from './vault-context.js';
+import {
+	isVaultRoot,
+	libraryEntries,
+	libraryMkdir,
+	libraryRead,
+	libraryRealpath,
+	libraryRemove,
+	libraryRmdir,
+	libraryStat,
+	readBlock,
+	readFlags,
+	sameFileState,
+	type FileState,
+} from './vault-io.js';
 import {
 	containsPath,
 	createNestedProjectMatcher,
@@ -36,7 +51,7 @@ export interface CleanupResult {
 	skipped: SkippedPath[];
 }
 
-export type FileState = Pick<BigIntStats, 'dev' | 'ino' | 'mode' | 'size' | 'mtimeNs' | 'ctimeNs'>;
+export {sameFileState, type FileState};
 
 export interface CopyFileState {
 	readonly source: FileState;
@@ -44,9 +59,10 @@ export interface CopyFileState {
 }
 
 // A regular file's first inspection is also its comparison snapshot.
-async function payloadEntry(target: string, allowBlocked = false) {
+async function payloadEntry(target: string, allowBlocked = false, physical = false) {
 	try {
-		const value = await lstat(target, {bigint: true});
+		const value = physical ? await lstat(target, {bigint: true}) : await libraryStat(target);
+		if (!value) return 'missing' as const;
 		if (value.isSymbolicLink()) return 'link' as const;
 		if (value.isFile()) return value;
 		if (value.isDirectory()) return 'directory' as const;
@@ -77,21 +93,21 @@ export async function captureCopyState(source: string, destination: string): Pro
 	return {source: sourceState, destination: destinationState};
 }
 
-export function sameFileState(previous: FileState | null, current: FileState | null): boolean {
-	return previous === null || current === null
-		? previous === current
-		: (['dev', 'ino', 'mode', 'size', 'mtimeNs', 'ctimeNs'] as const).every(key => previous[key] === current[key]);
-}
-
 export const maxReviewBytes = 256 * 1024;
-
-const readFlags =
-	process.platform === 'win32' ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
 /** Read only the regular file captured in the plan, even if the path was replaced. */
 export async function readCapturedBytes(target: string, expected: FileState, signal?: AbortSignal) {
 	signal?.throwIfAborted();
 	if (expected.size > BigInt(maxReviewBytes)) throw new RepoLibError('File exceeds the preview limit.');
+	if (vaultFiles(target)) {
+		const buffer = Buffer.alloc(Number(expected.size));
+		let offset = 0;
+		for await (const chunk of libraryRead(target, signal, expected)) {
+			buffer.set(chunk, offset);
+			offset += chunk.length;
+		}
+		return buffer;
+	}
 	const handle = await open(target, readFlags);
 	try {
 		const check = async () => {
@@ -142,26 +158,26 @@ export async function getPathType(target: string) {
 	return entryType(await payloadEntry(target, true));
 }
 
+// A logical project at "." must never hide Git metadata beside the vault database.
+async function gitEntry(directory: string, name: string) {
+	return entryType(await payloadEntry(path.join(directory, name), true, isVaultRoot(directory)));
+}
+
 /** Bare repositories and separate Git administration directories have no .git entry. */
 export async function isGitAdministrativeDirectory(directory: string): Promise<boolean> {
-	const head = await getPathType(path.join(directory, 'HEAD'));
+	const head = await gitEntry(directory, 'HEAD');
 	if (head !== 'file' && head !== 'link') return false;
-	const objects = await getPathType(path.join(directory, 'objects'));
+	const objects = await gitEntry(directory, 'objects');
 	if (objects === 'directory' || objects === 'link') {
-		const refs = await getPathType(path.join(directory, 'refs'));
+		const refs = await gitEntry(directory, 'refs');
 		if (refs === 'directory' || refs === 'link') return true;
 	}
 	// Linked-worktree administration uses the common repository's objects and refs.
-	return (
-		(await getPathType(path.join(directory, 'commondir'))) === 'file' &&
-		(await getPathType(path.join(directory, 'gitdir'))) === 'file'
-	);
+	return (await gitEntry(directory, 'commondir')) === 'file' && (await gitEntry(directory, 'gitdir')) === 'file';
 }
 
 export async function hasGitProjectBoundary(directory: string): Promise<boolean> {
-	return (
-		(await getPathType(path.join(directory, '.git'))) !== 'missing' || (await isGitAdministrativeDirectory(directory))
-	);
+	return (await gitEntry(directory, '.git')) !== 'missing' || (await isGitAdministrativeDirectory(directory));
 }
 
 export async function assertOutsideGitAdministration(root: string, library = false): Promise<void> {
@@ -172,7 +188,7 @@ async function checkLocation(root: string, directory: string, policy: NonNullabl
 	if (
 		policy !== 'outside-metadata' &&
 		(directory !== root || policy === 'library') &&
-		(await getPathType(path.join(directory, '.git'))) !== 'missing'
+		(await gitEntry(directory, '.git')) !== 'missing'
 	) {
 		if (directory === root)
 			throw new RepoLibError(
@@ -229,12 +245,12 @@ function spellingIsInside(root: string, target: string, allowRoot: boolean): boo
 	return containsPath(nativePathSpelling(root), nativePathSpelling(target), allowRoot);
 }
 
-async function canonicalMissingPath(target: string): Promise<string> {
+export async function canonicalMissingPath(target: string): Promise<string> {
 	let cursor = target;
 	const missing: string[] = [];
 	for (;;) {
 		try {
-			return path.join(await realpath(cursor), ...missing.reverse());
+			return path.join(await libraryRealpath(cursor), ...missing.reverse());
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
 			const parent = path.dirname(cursor);
@@ -259,6 +275,7 @@ export async function assertSameNativePathIdentity(first: string, second: string
 interface CopyChecks {
 	checks?: ReturnType<typeof concurrentChecks> | undefined;
 	libraryRoot?: string;
+	signal?: AbortSignal | undefined;
 }
 
 interface SafePathOptions extends CopyChecks {
@@ -309,7 +326,9 @@ async function inspectSafePath(
 	// that rejects links. Never look up a descendant to decide whether to skip it.
 	// Copies remain confined to their project, but every directory below
 	// the library root (including the project itself) must stay outside Git.
-	const {libraryRoot} = options;
+	// Backup copies can have two independent vaults. Guard the physical
+	// directory of each even when the caller supplies only a project root.
+	const libraryRoot = vaultFiles(resolvedRoot)?.root ?? options.libraryRoot;
 	const library = libraryRoot && isPathInside(libraryRoot, resolvedRoot) ? libraryRoot : undefined;
 	const location = library ? 'library' : options.location;
 	const base = library ?? resolvedRoot;
@@ -377,7 +396,7 @@ async function inspectSafePath(
 }
 
 async function fullName(target: string) {
-	const canonical = await realpath(target);
+	const canonical = await libraryRealpath(target);
 	if (path.relative(canonical.toLowerCase(), target.toLowerCase()) !== '') {
 		throw new RepoLibError(`Path alias changes its filesystem identity: "${target}". Use the full filename instead.`);
 	}
@@ -468,7 +487,7 @@ async function walkWithinBoundaries(
 		signal?.throwIfAborted();
 		let entries;
 		try {
-			entries = await readdir(directory, {withFileTypes: true, encoding: 'buffer'});
+			entries = await libraryEntries(directory);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
 				return;
@@ -500,7 +519,9 @@ async function walkWithinBoundaries(
 			limit,
 			async ({absolute, relativePath}) => {
 				await guard(directory);
-				if (recordLeaf(await lstat(absolute), relativePath)) return;
+				const entry = await libraryStat(absolute);
+				if (!entry) throw new RepoLibError('Library directory changed during traversal.');
+				if (recordLeaf(entry, relativePath)) return;
 				if (
 					(await hasGitProjectBoundary(absolute)) ||
 					(mirrorRoot &&
@@ -624,21 +645,30 @@ export async function copyFileAtomic(
 	destinationRoot: string,
 	expectedState?: CopyFileState,
 	sourceRoot: string = path.dirname(source),
-	options: CopyChecks = {},
+	options: CopyChecks & {
+		/** Linked copies verify Git ownership and the reviewed bytes at publication. */
+		linked?: {
+			beforePublish: () => Promise<void>;
+			onChunk: (bytes: Buffer) => void;
+		};
+	} = {},
 ): Promise<void> {
+	const {signal} = options;
+	signal?.throwIfAborted();
 	const checkBoundaries = () =>
 		drainAll([
 			checkedPath(destinationRoot, destination, {rejectNested: true, ...options}),
 			checkedPath(sourceRoot, source, {allowMissing: false, rejectNested: true, ...options}),
 		]);
 	const [to, from] = await checkBoundaries();
+	signal?.throwIfAborted();
 	if (typeof from.entry === 'string') throw new RepoLibError(`Only regular files can be copied: "${source}".`);
 	if (typeof to.entry === 'string' && to.entry !== 'missing')
 		throw new RepoLibError(`Cannot replace non-file destination "${destination}".`);
 	const expected = expectedState ?? {source: from.entry, destination: to.entry === 'missing' ? null : to.entry};
 	if (to.missingParent && !expected.destination) {
 		const parent = path.dirname(destination);
-		await mkdir(parent, {recursive: true, mode: 0o700});
+		await libraryMkdir(parent, {recursive: true, mode: 0o700});
 		await assertSafePath(destinationRoot, parent, {
 			allowRoot: true,
 			allowMissing: false,
@@ -648,17 +678,101 @@ export async function copyFileAtomic(
 	}
 	// Either walk (or creating missing directories) can outlast the other.
 	await assertCopyState(source, destination, expected);
-	await replaceFileAtomic(destination, async temporary => {
-		await copyFile(source, temporary, constants.COPYFILE_EXCL);
-		if (process.platform !== 'win32') {
-			// New private copies are owner-only. Replacement cannot widen the previous file's access.
-			const allowed = expected.destination ? Number(expected.destination.mode) & 0o777 : 0o700;
-			await chmod(temporary, Number(expected.source.mode) & allowed);
-		}
-		// Staging can take time. Never publish a copy if either side changed meanwhile.
+	signal?.throwIfAborted();
+	const recheck = async () => {
+		await options.linked?.beforePublish();
 		await checkBoundaries();
 		await assertCopyState(source, destination, expected);
-	});
+		signal?.throwIfAborted();
+	};
+	async function* chunks() {
+		for await (const bytes of libraryRead(source, signal, expected.source)) {
+			options.linked?.onChunk(bytes);
+			yield bytes;
+		}
+	}
+	const store = vaultFiles(destination);
+	if (store) {
+		async function* verifiedSource() {
+			yield* chunks();
+			await recheck();
+		}
+		await store.write(destination, verifiedSource(), !expected.destination);
+		return;
+	}
+	// Replacement cannot widen the previous file's access.
+	const allowed = expected.destination ? Number(expected.destination.mode) & 0o777 : 0o700;
+	const mode = Number(expected.source.mode) & allowed;
+	await replaceFileAtomic(
+		destination,
+		async temporary => {
+			if (vaultFiles(source)) {
+				// Only the intended worktree gets a plaintext sibling. An incomplete
+				// read, authentication failure or cancellation must leave the old copy.
+				const handle = await open(temporary, 'wx', mode);
+				const changed = () => new RepoLibError('The temporary restore file changed. Review the restore again.');
+				let staged: FileState;
+				try {
+					await handle.writeFile(chunks(), {signal});
+					await handle.sync();
+					const current = await handle.stat({bigint: true});
+					if (!current.isFile() || current.size !== expected.source.size || current.nlink !== 1n) throw changed();
+					staged = current;
+				} finally {
+					await handle.close();
+				}
+				// Windows can finalize timestamps on close. Bind the closed file
+				// to the open handle before checking its complete snapshot again.
+				const closed = process.platform === 'win32' ? await fileState(temporary, 'source') : staged;
+				if (!closed || closed.dev !== staged.dev || closed.ino !== staged.ino || closed.size !== staged.size)
+					throw changed();
+				await recheck();
+				if (!sameFileState(closed, await fileState(temporary, 'source'))) throw changed();
+				signal?.throwIfAborted();
+				return;
+			}
+			await copyFile(source, temporary, constants.COPYFILE_EXCL);
+			if (process.platform !== 'win32') await chmod(temporary, mode);
+			// Staging can take time. Never publish a copy if either side changed meanwhile.
+			await recheck();
+		},
+		options.linked && !expected.destination ? 'create' : 'replace',
+	);
+}
+
+/** The vault and native reader can yield differently sized chunks. Drain both
+ * through authenticated EOF, including when their first bytes differ. */
+async function compareVaultFiles(first: string, second: string, signal?: AbortSignal, expected?: CopyFileState) {
+	const [source, destination] = await drainAll([fileState(first, 'source'), fileState(second, 'destination')]);
+	if (expected && (!sameFileState(expected.source, source) || !sameFileState(expected.destination, destination)))
+		throw new RepoLibError('File changed while comparing the two copies.');
+	if (!source || !destination || source.size !== destination.size) return false;
+	const other = libraryRead(second, signal, destination);
+	let remaining: Buffer | undefined;
+	let equal = true;
+	try {
+		for await (const chunk of libraryRead(first, signal, source)) {
+			let offset = 0;
+			while (offset < chunk.length) {
+				if (!remaining?.length) {
+					const next = await other.next();
+					if (next.done) throw new RepoLibError('File changed while comparing the two copies.');
+					remaining = next.value;
+				}
+				const length = Math.min(chunk.length - offset, remaining.length);
+				if (!chunk.subarray(offset, offset + length).equals(remaining.subarray(0, length))) equal = false;
+				remaining = remaining.subarray(length);
+				offset += length;
+			}
+		}
+		if (remaining?.length || !(await other.next()).done)
+			throw new RepoLibError('File changed while comparing the two copies.');
+		await assertCopyState(first, second, {source, destination});
+		signal?.throwIfAborted();
+		return equal;
+	} finally {
+		await other.return(undefined);
+	}
 }
 
 export async function filesEqual(
@@ -668,6 +782,7 @@ export async function filesEqual(
 	expected?: CopyFileState,
 ): Promise<boolean> {
 	signal?.throwIfAborted();
+	if (vaultFiles(first) || vaultFiles(second)) return compareVaultFiles(first, second, signal, expected);
 	const handles: FileHandle[] = [];
 	const acquire = async (file: string) => {
 		const handle = await open(file, expected ? readFlags : 'r');
@@ -730,29 +845,12 @@ export async function filesEqual(
 	}
 }
 
-async function readBlock(
-	handle: FileHandle,
-	buffer: Buffer,
-	signal?: AbortSignal,
-	length = buffer.length,
-): Promise<number> {
-	let offset = 0;
-	while (offset < length) {
-		signal?.throwIfAborted();
-		const {bytesRead} = await handle.read(buffer, offset, length - offset, null);
-		signal?.throwIfAborted();
-		if (bytesRead === 0) break;
-		offset += bytesRead;
-	}
-	return offset;
-}
-
 async function removeEmptyParents(directory: string, stopAt: string): Promise<void> {
 	let cursor = path.resolve(directory);
 	const stop = path.resolve(stopAt);
 	while (cursor !== stop && isPathInside(stop, cursor, {allowEqual: false})) {
 		try {
-			await rmdir(cursor);
+			await libraryRmdir(cursor);
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code === 'ENOTEMPTY' || code === 'EEXIST' || code === 'ENOENT') {
@@ -779,6 +877,12 @@ export async function caseInsensitiveCheckout(root: string) {
 	return marker.dev === alternate.dev && marker.ino === alternate.ino;
 }
 
+async function directoryNames(directory: string) {
+	return vaultFiles(directory)
+		? (await libraryEntries(directory)).map(entry => entry.name)
+		: readdir(directory, {encoding: 'buffer'});
+}
+
 async function visitTrackedLibraryPaths(
 	libraryProjectRoot: string,
 	trackedPaths: ReadonlySet<string>,
@@ -799,9 +903,7 @@ async function visitTrackedLibraryPaths(
 	let topLevelEntries: Set<string>;
 	try {
 		topLevelEntries = new Set(
-			(await readdir(libraryProjectRoot, {encoding: 'buffer'})).map(entry =>
-				payloadPathIdentity(decodePathBytes(entry)),
-			),
+			(await directoryNames(libraryProjectRoot)).map(entry => payloadPathIdentity(decodePathBytes(entry))),
 		);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -858,9 +960,7 @@ async function visitTrackedLibraryPaths(
 				if (await crossesNestedGitWorktree(libraryProjectRoot, child)) return true;
 				signal?.throwIfAborted();
 				try {
-					cached = new Set(
-						(await readdir(child, {encoding: 'buffer'})).map(entry => payloadPathIdentity(decodePathBytes(entry))),
-					);
+					cached = new Set((await directoryNames(child)).map(entry => payloadPathIdentity(decodePathBytes(entry))));
 				} catch (error) {
 					if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
 					cached = new Set();
@@ -1011,7 +1111,7 @@ export async function removeTrackedLibraryPaths(
 				}
 				signal?.throwIfAborted();
 			}
-			await rm(target, {force: true});
+			await libraryRemove(target, true);
 			removed.push(relative);
 			await removeEmptyParents(path.dirname(target), libraryProjectRoot);
 		},

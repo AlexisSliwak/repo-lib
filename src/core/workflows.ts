@@ -1,6 +1,28 @@
-import {randomUUID} from 'node:crypto';
+import {activeVault, assertMounted, inVault, staleReview} from './vault-context.js';
+import {
+	profileRegistration,
+	setupFingerprint,
+	withVault,
+	VaultSession,
+	prepareVault,
+	credentialExclusions,
+} from './vault-session.js';
+import {libraryMkdir, libraryRead} from './vault-io.js';
+import {createHash, randomUUID} from 'node:crypto';
+import {compareLinked, fileDigest, type LinkChange} from './linked-files.js';
 import {isDeepStrictEqual} from 'node:util';
-import {prepareTransfer, applyTransfer, transferText, type Transfer} from './backups.js';
+import {isVaultRequest, type VaultRequest} from './requests.js';
+import {vaultId} from './vault-keyring.js';
+import {
+	prepareTransfer,
+	snapshot,
+	sameSnapshot,
+	registry as backupRegistry,
+	copySnapshot,
+	applyTransfer,
+	transferText,
+	type Transfer,
+} from './backups.js';
 import {
 	applyProfileSwitch,
 	inspectProfileFile,
@@ -31,6 +53,8 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {
 	type ConfigPathOptions,
+	type VaultBinding,
+	type WorkspaceRegistry,
 	type ConfigFile,
 	type WorkspaceSummary,
 	getConfigPath,
@@ -51,14 +75,14 @@ import {
 	assertConfigOutsideRoots,
 	canonicalizePath,
 	createConfig,
-	loadConfig,
+	loadConfig as readConfig,
 	loadConfigFile,
-	lockWorkspace,
+	lockWorkspace as lockConfig,
 	saveConfig,
 	saveWorkspaceRegistry,
 	validateConfig,
 } from './config.js';
-import {CancelledError, RepoLibError} from './errors.js';
+import {CancelledError, RepoLibError, RecoveryRequiredError} from './errors.js';
 import {connectionAddress, displayRemoteAddress} from './remote-url.js';
 import {drainAll, mapConcurrent, sharePending} from './concurrency.js';
 import {
@@ -91,6 +115,10 @@ import {
 	isPathInside,
 	isReservedPayloadPath,
 	PROFILE_DIRECTORY,
+	VAULT_DIRECTORY,
+	rootsOverlap,
+	isWellFormedUnicode,
+	hasWindowsStreamPath,
 	payloadPathIdentity,
 	sortPayloadPaths,
 } from './path-policy.js';
@@ -126,6 +154,41 @@ import {
 	type ProjectContext,
 } from './projects.js';
 
+async function loadConfig(options: ConfigPathOptions) {
+	const config = await readConfig(options);
+	assertMounted(config);
+	return config;
+}
+
+// All writers use the same order. The local configuration lock covers selection
+// and Git. SQLite orders library access even across unrelated configurations.
+async function lockWorkspace(options: ConfigPathOptions) {
+	const local = await lockConfig(options);
+	const session = activeVault();
+	try {
+		await session?.begin();
+		return {
+			async commit() {
+				await session?.commit();
+			},
+			async [Symbol.asyncDispose]() {
+				try {
+					session?.rollback();
+				} finally {
+					await local[Symbol.asyncDispose]();
+				}
+			},
+		};
+	} catch (error) {
+		try {
+			session?.rollback();
+		} finally {
+			await local[Symbol.asyncDispose]();
+		}
+		throw error;
+	}
+}
+
 export interface SelectOption {
 	label: string;
 	value: string;
@@ -143,6 +206,8 @@ const addressField = {
 };
 
 export interface WorkflowUi {
+	readonly vaultKeys?: import('./vault-keyring.js').VaultKeyring;
+	secret?(message: string): Promise<string>;
 	readonly signal?: AbortSignal;
 	text(message: string, placeholder?: string, field?: TextField): Promise<string>;
 	select(message: string, options: readonly SelectOption[]): Promise<string>;
@@ -158,7 +223,12 @@ export interface WorkflowUi {
 }
 
 export interface SyncReview {
-	direction: 'store' | 'restore';
+	linkedFiles?: string[];
+	atRisk?: string[];
+	/** In a linked review, create and replace go to this checkout. */
+	publish?: string[];
+	remember?: string[];
+	direction: 'store' | 'restore' | 'linked';
 	sourceRoot: string;
 	destinationRoot: string;
 	create: string[];
@@ -178,7 +248,14 @@ export interface SyncReview {
 }
 
 export function isReviewSelection(plan: SyncReview, value: unknown): value is string[] {
-	const paths = [...plan.create, ...plan.replace, ...plan.removeFromLibrary, ...(plan.removeFromWorktree ?? [])];
+	const paths = [
+		...plan.create,
+		...plan.replace,
+		...(plan.publish ?? []),
+		...(plan.remember ?? []),
+		...plan.removeFromLibrary,
+		...(plan.removeFromWorktree ?? []),
+	];
 	if (
 		!Array.isArray(value) ||
 		!value.length ||
@@ -203,6 +280,7 @@ export interface WorkflowOptions extends ConfigPathOptions {
 	cwd?: string;
 	/** Desktop selections name an exact checkout. CLI callers may start in any subdirectory. */
 	selectedProject?: {
+		vault?: import('./config.js').VaultBinding;
 		root: string;
 		libraryRoot: string;
 		worktreeRoot: string;
@@ -216,6 +294,7 @@ function checkSelectedProject(options: WorkflowOptions, config: RepoLibConfig, g
 	if (
 		selected &&
 		(selected.root !== gitRoot ||
+			!isDeepStrictEqual(selected.vault, config.vault) ||
 			selected.libraryRoot !== config.libraryRoot ||
 			selected.worktreeRoot !== config.worktreeRoot)
 	) {
@@ -244,6 +323,8 @@ interface ActiveProject<Context = ProjectContext> {
 }
 
 interface PlannedCopy {
+	/** Kept in the operation, never sent to a renderer or status report. */
+	comparison?: Awaited<ReturnType<typeof compareLinked>>;
 	relativePath: string;
 	layer: LibraryLayer;
 	state: CopyFileState;
@@ -449,7 +530,7 @@ async function activeProject(
 
 	await assertLibraryProjectPath(config, paths.libraryPath);
 	ui.signal?.throwIfAborted();
-	await mkdir(paths.libraryPath, {recursive: true, mode: 0o700});
+	if (!config.vault) await libraryMkdir(paths.libraryPath, {recursive: true, mode: 0o700});
 	const [remotes, markerUrl] = await drainAll([
 		getRemotes({gitRoot}, ui.signal),
 		readRemoteMarker(paths.libraryPath),
@@ -476,6 +557,10 @@ async function activeProject(
 			throw new RepoLibError('Configuration changed during remote selection. Reload before registering.');
 		await verifyRegistration(gitRoot, remotes, checkOwner, ui.signal);
 		await assertLibraryProjectPath(config, paths.libraryPath);
+		if (config.vault) {
+			if (registering) activeVault()!.tree.checkProjectOwnership([...config.projects, relativePath]);
+			await libraryMkdir(paths.libraryPath, {recursive: true});
+		}
 		if (chosen) {
 			try {
 				await writeRemoteMarker(paths.libraryPath, chosen.url, {exclusive: true});
@@ -495,6 +580,7 @@ async function activeProject(
 			throw new RepoLibError('Remote association changed during registration. Reload before registering.');
 		}
 		ui.signal?.throwIfAborted();
+		await _lock.commit();
 		if (registering)
 			config = await saveConfig({...config, projects: [...config.projects, relativePath]}, options, config);
 	} else await assertLibraryProjectPath(config, paths.libraryPath);
@@ -513,10 +599,12 @@ async function activeProject(
 
 /** Explicit desktop registration shares the first-use registration path with sync commands. */
 export async function registerWorkflow(ui: WorkflowUi, options: WorkflowOptions): Promise<string> {
-	const project = await activeProject(ui, options);
-	if (!project.remoteUrl) ui.warn('Local-only project. Its tracked source is not backed up by repo-lib.');
-	ui.success(`Registered ${project.context.relativePath}.`);
-	return project.context.relativePath;
+	return withVault(ui, options, async () => {
+		const project = await activeProject(ui, options);
+		if (!project.remoteUrl) ui.warn('Local-only project. Its tracked source is not backed up by repo-lib.');
+		ui.success(`Registered ${project.context.relativePath}.`);
+		return project.context.relativePath;
+	});
 }
 
 /** Read configuration independently of sync registration so a stale association is repairable. */
@@ -558,37 +646,50 @@ function selectableAddress(url: string) {
 	}
 }
 
-export async function repositoryInfoWorkflow(options: WorkflowOptions, signal?: AbortSignal): Promise<RepositoryInfo> {
-	const {context, marker, remotes, tracking} = await repositorySettings(options, signal);
-	let status = remotes.length
-		? 'Choose a restore source.'
-		: 'Local only. Restore copies private files without updating tracked source.';
-	let ready = false;
-	if (marker && !remotes.some(remote => remote.url === marker))
-		status = 'Saved source is missing from Git. Choose a configured restore source.';
-	else if (marker) {
-		try {
-			await checkPullSource(context, marker, await hasCleanTrackedWorktree(context, signal), tracking, signal, remotes);
-			status = 'Local checks passed. Restore will check the remote for a fast-forward.';
-			ready = true;
-		} catch (error) {
-			if (!(error instanceof PullPreflightError)) throw error;
-			status = error.message;
+export async function repositoryInfoWorkflow(
+	options: WorkflowOptions,
+	signal?: AbortSignal,
+	ui?: WorkflowUi,
+): Promise<RepositoryInfo> {
+	return withVault(ui ?? (signal ? {signal} : {}), options, async () => {
+		const {context, marker, remotes, tracking} = await repositorySettings(options, signal);
+		let status = remotes.length
+			? 'Choose a restore source.'
+			: 'Local only. Restore copies private files without updating tracked source.';
+		let ready = false;
+		if (marker && !remotes.some(remote => remote.url === marker))
+			status = 'Saved source is missing from Git. Choose a configured restore source.';
+		else if (marker) {
+			try {
+				await checkPullSource(
+					context,
+					marker,
+					await hasCleanTrackedWorktree(context, signal),
+					tracking,
+					signal,
+					remotes,
+				);
+				status = 'Local checks passed. Restore will check the remote for a fast-forward.';
+				ready = true;
+			} catch (error) {
+				if (!(error instanceof PullPreflightError)) throw error;
+				status = error.message;
+			}
 		}
-	}
-	return {
-		branch: tracking.branch ?? null,
-		upstream: tracking.upstream ?? null,
-		source: marker ? displayRemoteAddress(marker) : null,
-		remotes: remotes.map(remote => ({
-			name: remote.name,
-			address: displayRemoteAddress(remote.url),
-			selected: remote.url === marker,
-			selectable: selectableAddress(remote.url),
-		})),
-		status,
-		ready,
-	};
+		return {
+			branch: tracking.branch ?? null,
+			upstream: tracking.upstream ?? null,
+			source: marker ? displayRemoteAddress(marker) : null,
+			remotes: remotes.map(remote => ({
+				name: remote.name,
+				address: displayRemoteAddress(remote.url),
+				selected: remote.url === marker,
+				selectable: selectableAddress(remote.url),
+			})),
+			status,
+			ready,
+		};
+	});
 }
 
 async function checkedAddress(
@@ -618,268 +719,283 @@ export async function configureRemoteWorkflow(
 	options: WorkflowOptions,
 	source?: RestoreSource,
 ) {
-	if (source && action !== 'chooseRemote') throw new RepoLibError('Choose a restore source separately.');
-	const initial = await repositorySettings(options, ui.signal);
-	const {context, config, marker} = initial;
-	const current = async () => {
-		const fresh = await repositorySettings(options, ui.signal);
-		if (
-			fresh.config.libraryRoot !== config.libraryRoot ||
-			fresh.config.worktreeRoot !== config.worktreeRoot ||
-			fresh.context.gitRoot !== context.gitRoot ||
-			fresh.directory.dev !== initial.directory.dev ||
-			fresh.directory.ino !== initial.directory.ino ||
-			fresh.gitDirectory.dev !== initial.gitDirectory.dev ||
-			fresh.gitDirectory.ino !== initial.gitDirectory.ino ||
-			fresh.marker !== marker
-		)
-			throw new RepoLibError('Project or restore source changed. Reopen repository settings.');
-		ui.signal?.throwIfAborted();
-		return fresh;
-	};
-	if (action === 'addRemote') {
-		const name = await ui.text('Remote name', 'origin', {initial: initial.remotes.length ? '' : 'origin'});
-		if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u.test(name) || name.endsWith('.lock') || name.includes('..')) {
-			throw new RepoLibError('Use a Git remote name made of letters, digits, dots, underscores or dashes.');
-		}
-		if (initial.remotes.some(remote => remote.name === name))
-			throw new RepoLibError('That remote name already exists.');
-		const input = await ui.text('Repository URL or absolute local path', 'https://host/team/project.git', addressField);
-		const {address, effective} = await checkedAddress(context, input, options, ui.signal);
-		await confirmOrCancel(
-			ui,
-			`Add "${name}" pointing to "${displayRemoteAddress(effective)}" in "${context.worktreePath}"? This saves the remote in Git configuration shared by linked worktrees.`,
-			'Add remote',
-		);
-		await using _lock = await lockWorkspace(options);
-		const fresh = await current();
-		if (
-			fresh.remotes.some(remote => remote.name === name) ||
-			(await checkedAddress(context, address, options, ui.signal)).effective !== effective
-		) {
-			throw new RepoLibError('Remote settings changed. Review the address again.');
-		}
-		await runGit(context, ['remote', 'add', '--', name, address], {signal: ui.signal});
-		ui.success(`Added Git remote "${name}".`);
-		return;
-	}
-	const optionsForAction =
-		action === 'chooseRemote' ? initial.remotes : initial.remotes.filter(remote => remote.url === marker);
-	if (!optionsForAction.length) throw new RepoLibError('Add a Git remote and choose its restore source first.');
-	const chosen = source
-		? optionsForAction.find(remote => remote.name === source.remote && remote.url === source.address)
-		: await selectRemote(ui, optionsForAction, 'Choose a Git remote and fetch URL');
-	if (!chosen) throw new RepoLibError('The chosen remote changed. Review the settings again.');
-	assertMarkerAddress(chosen.url);
-	const checkRemote = async () => {
-		const fresh = await current();
-		if (!fresh.remotes.some(remote => remote.name === chosen.name && remote.url === chosen.url))
-			throw new RepoLibError('The chosen remote changed. Review the settings again.');
-		return fresh;
-	};
-	if (action === 'chooseRemote') {
-		if (chosen.url === marker) {
-			ui.info('This URL is already the restore source.');
+	return withVault(ui, options, async () => {
+		if (source && action !== 'chooseRemote') throw new RepoLibError('Choose a restore source separately.');
+		const initial = await repositorySettings(options, ui.signal);
+		const {context, config, marker} = initial;
+		const current = async () => {
+			const fresh = await repositorySettings(options, ui.signal);
+			if (
+				fresh.config.libraryRoot !== config.libraryRoot ||
+				fresh.config.worktreeRoot !== config.worktreeRoot ||
+				fresh.context.gitRoot !== context.gitRoot ||
+				fresh.directory.dev !== initial.directory.dev ||
+				fresh.directory.ino !== initial.directory.ino ||
+				fresh.gitDirectory.dev !== initial.gitDirectory.dev ||
+				fresh.gitDirectory.ino !== initial.gitDirectory.ino ||
+				fresh.marker !== marker
+			)
+				throw new RepoLibError('Project or restore source changed. Reopen repository settings.');
+			ui.signal?.throwIfAborted();
+			return fresh;
+		};
+		if (action === 'addRemote') {
+			const name = await ui.text('Remote name', 'origin', {initial: initial.remotes.length ? '' : 'origin'});
+			if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u.test(name) || name.endsWith('.lock') || name.includes('..')) {
+				throw new RepoLibError('Use a Git remote name made of letters, digits, dots, underscores or dashes.');
+			}
+			if (initial.remotes.some(remote => remote.name === name))
+				throw new RepoLibError('That remote name already exists.');
+			const input = await ui.text(
+				'Repository URL or absolute local path',
+				'https://host/team/project.git',
+				addressField,
+			);
+			const {address, effective} = await checkedAddress(context, input, options, ui.signal);
+			await confirmOrCancel(
+				ui,
+				`Add "${name}" pointing to "${displayRemoteAddress(effective)}" in "${context.worktreePath}"? This saves the remote in Git configuration shared by linked worktrees.`,
+				'Add remote',
+			);
+			await using _lock = await lockWorkspace(options);
+			const fresh = await current();
+			if (
+				fresh.remotes.some(remote => remote.name === name) ||
+				(await checkedAddress(context, address, options, ui.signal)).effective !== effective
+			) {
+				throw new RepoLibError('Remote settings changed. Review the address again.');
+			}
+			await runGit(context, ['remote', 'add', '--', name, address], {signal: ui.signal});
+			ui.success(`Added Git remote "${name}".`);
 			return;
 		}
-		const approved = await checkedAddress(context, chosen.url, options, ui.signal);
-		if (approved.effective !== chosen.url)
-			throw new RepoLibError('Git would reinterpret this source. Use an unambiguous fetch URL.');
+		const optionsForAction =
+			action === 'chooseRemote' ? initial.remotes : initial.remotes.filter(remote => remote.url === marker);
+		if (!optionsForAction.length) throw new RepoLibError('Add a Git remote and choose its restore source first.');
+		const chosen = source
+			? optionsForAction.find(remote => remote.name === source.remote && remote.url === source.address)
+			: await selectRemote(ui, optionsForAction, 'Choose a Git remote and fetch URL');
+		if (!chosen) throw new RepoLibError('The chosen remote changed. Review the settings again.');
+		assertMarkerAddress(chosen.url);
+		const checkRemote = async () => {
+			const fresh = await current();
+			if (!fresh.remotes.some(remote => remote.name === chosen.name && remote.url === chosen.url))
+				throw new RepoLibError('The chosen remote changed. Review the settings again.');
+			return fresh;
+		};
+		if (action === 'chooseRemote') {
+			if (chosen.url === marker) {
+				ui.info('This URL is already the restore source.');
+				return;
+			}
+			const approved = await checkedAddress(context, chosen.url, options, ui.signal);
+			if (approved.effective !== chosen.url)
+				throw new RepoLibError('Git would reinterpret this source. Use an unambiguous fetch URL.');
+			await confirmOrCancel(
+				ui,
+				`Use "${chosen.name}" (${displayRemoteAddress(chosen.url)}) as the restore source for "${context.relativePath}"? The Git branch and upstream stay as configured.`,
+				'Use this source',
+			);
+			await using _lock = await lockWorkspace(options);
+			await checkRemote();
+			if ((await checkedAddress(context, chosen.url, options, ui.signal)).effective !== chosen.url)
+				throw new RepoLibError('The fetch address changed. Review the source again.');
+			await writeRemoteMarker(
+				context.libraryPath,
+				chosen.url,
+				marker === undefined
+					? {exclusive: true}
+					: {
+							beforeReplace: async () => {
+								await checkRemote();
+							},
+						},
+			);
+			await _lock.commit();
+			ui.success(`Saved the restore source for "${context.relativePath}".`);
+			return;
+		}
+		const branch = initial.tracking.branch;
+		if (!branch) throw new RepoLibError('Check out a local branch before setting an upstream.');
+		if (
+			(
+				await runGit(context, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], {
+					allowExitCodes: [0, 1],
+					signal: ui.signal,
+				})
+			).exitCode
+		)
+			throw new RepoLibError('The local branch needs a commit before it can track an upstream.');
+		const target = await ui.text(`Remote branch on ${chosen.name}`, branch, {initial: branch});
+		const verifyTracking = async () => {
+			const fresh = await checkRemote();
+			if (fresh.remotes.find(remote => remote.name === chosen.name)?.url !== chosen.url) {
+				throw new RepoLibError(
+					'Git tracks the first fetch URL of a named remote. Add a separate remote name for this URL to set its upstream.',
+				);
+			}
+			if (
+				fresh.tracking.branch !== branch ||
+				!isDeepStrictEqual(fresh.tracking.remoteConfig, initial.tracking.remoteConfig) ||
+				!isDeepStrictEqual(fresh.tracking.mergeConfig, initial.tracking.mergeConfig)
+			)
+				throw new RepoLibError('Branch or upstream changed. Review the settings again.');
+			const checked = await checkedAddress(context, chosen.url, options, ui.signal);
+			if (checked.effective !== checked.address)
+				throw new RepoLibError('Git would reinterpret this source. Use an unambiguous fetch URL.');
+		};
 		await confirmOrCancel(
 			ui,
-			`Use "${chosen.name}" (${displayRemoteAddress(chosen.url)}) as the restore source for "${context.relativePath}"? The Git branch and upstream stay as configured.`,
-			'Use this source',
+			`Fetch "${target}" from "${displayRemoteAddress(chosen.url)}" and set "${branch}" to track "${chosen.name}/${target}"? This also changes the default upstream used by Git outside Repo Lib.`,
+			'Set upstream',
+		);
+		await verifyTracking();
+		const ref = await ui.busy('Fetching the selected branch', () =>
+			fetchTrackingBranch(context, chosen, target, ui.signal),
 		);
 		await using _lock = await lockWorkspace(options);
-		await checkRemote();
-		if ((await checkedAddress(context, chosen.url, options, ui.signal)).effective !== chosen.url)
-			throw new RepoLibError('The fetch address changed. Review the source again.');
-		await writeRemoteMarker(
-			context.libraryPath,
-			chosen.url,
-			marker === undefined
-				? {exclusive: true}
-				: {
-						beforeReplace: async () => {
-							await checkRemote();
-						},
-					},
-		);
-		ui.success(`Saved the restore source for "${context.relativePath}".`);
-		return;
-	}
-	const branch = initial.tracking.branch;
-	if (!branch) throw new RepoLibError('Check out a local branch before setting an upstream.');
-	if (
-		(
-			await runGit(context, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], {
-				allowExitCodes: [0, 1],
-				signal: ui.signal,
-			})
-		).exitCode
-	)
-		throw new RepoLibError('The local branch needs a commit before it can track an upstream.');
-	const target = await ui.text(`Remote branch on ${chosen.name}`, branch, {initial: branch});
-	const verifyTracking = async () => {
-		const fresh = await checkRemote();
-		if (fresh.remotes.find(remote => remote.name === chosen.name)?.url !== chosen.url) {
-			throw new RepoLibError(
-				'Git tracks the first fetch URL of a named remote. Add a separate remote name for this URL to set its upstream.',
-			);
-		}
-		if (
-			fresh.tracking.branch !== branch ||
-			!isDeepStrictEqual(fresh.tracking.remoteConfig, initial.tracking.remoteConfig) ||
-			!isDeepStrictEqual(fresh.tracking.mergeConfig, initial.tracking.mergeConfig)
-		)
-			throw new RepoLibError('Branch or upstream changed. Review the settings again.');
-		const checked = await checkedAddress(context, chosen.url, options, ui.signal);
-		if (checked.effective !== checked.address)
-			throw new RepoLibError('Git would reinterpret this source. Use an unambiguous fetch URL.');
-	};
-	await confirmOrCancel(
-		ui,
-		`Fetch "${target}" from "${displayRemoteAddress(chosen.url)}" and set "${branch}" to track "${chosen.name}/${target}"? This also changes the default upstream used by Git outside Repo Lib.`,
-		'Set upstream',
-	);
-	await verifyTracking();
-	const ref = await ui.busy('Fetching the selected branch', () =>
-		fetchTrackingBranch(context, chosen, target, ui.signal),
-	);
-	await using _lock = await lockWorkspace(options);
-	await verifyTracking();
-	await runGit(context, ['branch', '--set-upstream-to=' + ref, '--', branch], {signal: ui.signal});
-	ui.success(`"${branch}" now tracks "${chosen.name}/${target}".`);
+		await verifyTracking();
+		await runGit(context, ['branch', '--set-upstream-to=' + ref, '--', branch], {signal: ui.signal});
+		ui.success(`"${branch}" now tracks "${chosen.name}/${target}".`);
+	});
 }
 
 /** Clone into a newly reserved directory. Registration never imports private payload. */
 export async function cloneRepositoryWorkflow(
 	ui: WorkflowUi,
-	expected: Pick<RepoLibConfig, 'worktreeRoot' | 'libraryRoot'>,
+	expected: Pick<RepoLibConfig, 'worktreeRoot' | 'libraryRoot' | 'vault'>,
 	options: WorkflowOptions = {},
 ): Promise<string> {
-	const workspace = async () => {
-		const config = await loadConfig(options);
-		if (config.worktreeRoot !== expected.worktreeRoot || config.libraryRoot !== expected.libraryRoot)
-			throw new RepoLibError('The workspace changed. Reload before cloning.');
-		await assertConfiguredRootsExist(config);
-		return config;
-	};
-	const config = await workspace();
-	const input = await ui.text('Repository URL or absolute local path', 'https://host/team/project.git', addressField);
-	const {address, effective} = await checkedAddress(config.worktreeRoot, input, options, ui.signal);
-	const suggestion =
-		address
-			.replace(/[/\\]+$/u, '')
-			.split(/[/\\:]/u)
-			.at(-1)
-			?.replace(/\.git$/iu, '') ?? '';
-	const name = await ui.text('New folder in the worktree', 'Project folder', {
-		initial: suggestion,
-		detail: 'Choose a new folder name. The clone and its library entry will share this name.',
-	});
-	if (
-		!name ||
-		name === '.' ||
-		name === '..' ||
-		name !== name.trim() ||
-		/[<>:"/\\|?*\p{Cc}\p{Cf}]/u.test(name) ||
-		/[. ]$/u.test(name) ||
-		/^(con|conin\$|conout\$|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/iu.test(name) ||
-		['.git', 'remote-repo.txt'].includes(name.toLowerCase())
-	) {
-		throw new RepoLibError('Choose a new, portable folder name directly inside the worktree.');
-	}
-	const paths = projectPaths(config, name);
-	const checkDestination = async () => {
-		const fresh = await workspace();
-		if (isRegisteredProject(fresh, name) || getNestedProjects(fresh, name).length)
-			throw new RepoLibError('That folder already belongs to a registered project.');
-		await assertSafePath(config.worktreeRoot, paths.worktreePath);
-		await assertLibraryProjectPath(config, paths.libraryPath);
-		if ((await getPathType(paths.libraryPath)) !== 'missing')
-			throw new RepoLibError('A library folder with this name already exists. Choose another folder.');
-		return fresh;
-	};
-	await checkDestination();
-	if ((await getPathType(paths.worktreePath)) !== 'missing')
-		throw new RepoLibError('The checkout destination already exists. Use Add project for an existing checkout.');
-	await confirmOrCancel(
-		ui,
-		`Clone tracked source from "${displayRemoteAddress(effective)}" into "${paths.worktreePath}" and create its library entry at "${paths.libraryPath}"? Submodules stay uninitialized.`,
-		'Clone repository',
-	);
-	await checkDestination();
-	if ((await checkedAddress(config.worktreeRoot, address, options, ui.signal)).effective !== effective)
-		throw new RepoLibError('The fetch address changed. Review the clone again.');
-	let parentGit: string | undefined;
-	try {
-		parentGit = await findGitRoot(config.worktreeRoot, ui.signal);
-	} catch (error) {
-		if (!(error instanceof GitRepositoryNotFoundError)) throw error;
-	}
-	if (parentGit) {
-		const relative = path.relative(parentGit, paths.worktreePath).split(path.sep).join('/');
-		const indexed = await runGit(
-			{gitRoot: parentGit},
-			['--literal-pathspecs', 'ls-files', '--cached', '-z', '--', relative],
-			{signal: ui.signal},
-		);
-		if (indexed.stdout.length) throw new RepoLibError('The enclosing Git index already owns this destination.');
-	}
-	ui.signal?.throwIfAborted();
-	await mkdir(paths.worktreePath, {mode: 0o700});
-	const directory = await readDirectoryIdentity(paths.worktreePath, 'Clone destination');
-	const verifyCheckout = async () => {
-		await assertSafePath(config.worktreeRoot, paths.worktreePath, {allowMissing: false});
-		await assertInitDirectoryIdentity(paths.worktreePath, directory, 'Clone destination');
-	};
-	try {
-		await verifyCheckout();
-		const transport = await checkedAddress(paths.worktreePath, effective, options, ui.signal);
-		if (transport.effective !== effective) throw new RepoLibError('The fetch address changed. Review the clone again.');
-		await ui.busy('Cloning tracked source', () =>
-			runGit(
-				paths.worktreePath,
-				['clone', '--no-local', '--no-recurse-submodules', '--origin', 'origin', '--', effective, '.'],
-				{signal: ui.signal},
-			),
-		);
-		await verifyCheckout();
-		const origins = (await getRemotes({gitRoot: paths.worktreePath}, ui.signal)).filter(
-			remote => remote.name === 'origin',
-		);
-		const origin = origins[0]?.url;
+	return withVault(ui, options, async () => {
+		const workspace = async () => {
+			const config = await loadConfig(options);
+			if (
+				config.worktreeRoot !== expected.worktreeRoot ||
+				config.libraryRoot !== expected.libraryRoot ||
+				!isDeepStrictEqual(config.vault, expected.vault)
+			)
+				throw new RepoLibError('The workspace changed. Reload before cloning.');
+			await assertConfiguredRootsExist(config);
+			return config;
+		};
+		const config = await workspace();
+		const input = await ui.text('Repository URL or absolute local path', 'https://host/team/project.git', addressField);
+		const {address, effective} = await checkedAddress(config.worktreeRoot, input, options, ui.signal);
+		const suggestion =
+			address
+				.replace(/[/\\]+$/u, '')
+				.split(/[/\\:]/u)
+				.at(-1)
+				?.replace(/\.git$/iu, '') ?? '';
+		const name = await ui.text('New folder in the worktree', 'Project folder', {
+			initial: suggestion,
+			detail: 'Choose a new folder name. The clone and its library entry will share this name.',
+		});
 		if (
-			origins.length !== 1 ||
-			!origin ||
-			(origin !== effective &&
-				!(path.isAbsolute(origin) && path.isAbsolute(effective) && path.relative(effective, origin) === ''))
+			!name ||
+			name === '.' ||
+			name === '..' ||
+			name !== name.trim() ||
+			/[<>:"/\\|?*\p{Cc}\p{Cf}]/u.test(name) ||
+			/[. ]$/u.test(name) ||
+			/^(con|conin\$|conout\$|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/iu.test(name) ||
+			isReservedPayloadPath(name)
 		) {
-			throw new RepoLibError(
-				'The cloned origin differs from the approved address. Inspect the checkout before registering it.',
-			);
+			throw new RepoLibError('Choose a new, portable folder name directly inside the worktree.');
 		}
-		await using _lock = await lockWorkspace(options);
-		const fresh = await checkDestination();
+		const paths = projectPaths(config, name);
+		const checkDestination = async () => {
+			const fresh = await workspace();
+			if (isRegisteredProject(fresh, name) || getNestedProjects(fresh, name).length)
+				throw new RepoLibError('That folder already belongs to a registered project.');
+			await assertSafePath(config.worktreeRoot, paths.worktreePath);
+			await assertLibraryProjectPath(config, paths.libraryPath);
+			if ((await getPathType(paths.libraryPath)) !== 'missing')
+				throw new RepoLibError('A library folder with this name already exists. Choose another folder.');
+			return fresh;
+		};
+		await checkDestination();
+		if ((await getPathType(paths.worktreePath)) !== 'missing')
+			throw new RepoLibError('The checkout destination already exists. Use Add project for an existing checkout.');
+		await confirmOrCancel(
+			ui,
+			`Clone tracked source from "${displayRemoteAddress(effective)}" into "${paths.worktreePath}" and create its library entry at "${paths.libraryPath}"? Submodules stay uninitialized.`,
+			'Clone repository',
+		);
+		await checkDestination();
+		if ((await checkedAddress(config.worktreeRoot, address, options, ui.signal)).effective !== effective)
+			throw new RepoLibError('The fetch address changed. Review the clone again.');
+		let parentGit: string | undefined;
+		try {
+			parentGit = await findGitRoot(config.worktreeRoot, ui.signal);
+		} catch (error) {
+			if (!(error instanceof GitRepositoryNotFoundError)) throw error;
+		}
+		if (parentGit) {
+			const relative = path.relative(parentGit, paths.worktreePath).split(path.sep).join('/');
+			const indexed = await runGit(
+				{gitRoot: parentGit},
+				['--literal-pathspecs', 'ls-files', '--cached', '-z', '--', relative],
+				{signal: ui.signal},
+			);
+			if (indexed.stdout.length) throw new RepoLibError('The enclosing Git index already owns this destination.');
+		}
 		ui.signal?.throwIfAborted();
-		await mkdir(paths.libraryPath, {mode: 0o700});
-		await verifyCheckout();
-		await assertLibraryProjectPath(fresh, paths.libraryPath);
-		await writeRemoteMarker(paths.libraryPath, origin, {exclusive: true});
-		await saveConfig({...fresh, projects: [...fresh.projects, name]}, options, fresh);
-		ui.success(`Cloned and registered "${name}".`);
-		return name;
-	} catch (error) {
-		// Only remove an empty directory still owned by this operation. Keep completed source for recovery.
+		await mkdir(paths.worktreePath, {mode: 0o700});
+		const directory = await readDirectoryIdentity(paths.worktreePath, 'Clone destination');
+		const verifyCheckout = async () => {
+			await assertSafePath(config.worktreeRoot, paths.worktreePath, {allowMissing: false});
+			await assertInitDirectoryIdentity(paths.worktreePath, directory, 'Clone destination');
+		};
 		try {
 			await verifyCheckout();
-			await rmdir(paths.worktreePath);
-		} catch {
-			ui.warn(`Inspect "${paths.worktreePath}" before retrying. Use Add project if the clone completed.`);
+			const transport = await checkedAddress(paths.worktreePath, effective, options, ui.signal);
+			if (transport.effective !== effective)
+				throw new RepoLibError('The fetch address changed. Review the clone again.');
+			await ui.busy('Cloning tracked source', () =>
+				runGit(
+					paths.worktreePath,
+					['clone', '--no-local', '--no-recurse-submodules', '--origin', 'origin', '--', effective, '.'],
+					{signal: ui.signal},
+				),
+			);
+			await verifyCheckout();
+			const origins = (await getRemotes({gitRoot: paths.worktreePath}, ui.signal)).filter(
+				remote => remote.name === 'origin',
+			);
+			const origin = origins[0]?.url;
+			if (
+				origins.length !== 1 ||
+				!origin ||
+				(origin !== effective &&
+					!(path.isAbsolute(origin) && path.isAbsolute(effective) && path.relative(effective, origin) === ''))
+			) {
+				throw new RepoLibError(
+					'The cloned origin differs from the approved address. Inspect the checkout before registering it.',
+				);
+			}
+			await using _lock = await lockWorkspace(options);
+			const fresh = await checkDestination();
+			ui.signal?.throwIfAborted();
+			await libraryMkdir(paths.libraryPath, {mode: 0o700});
+			await verifyCheckout();
+			await assertLibraryProjectPath(fresh, paths.libraryPath);
+			await writeRemoteMarker(paths.libraryPath, origin, {exclusive: true});
+			await _lock.commit();
+			await saveConfig({...fresh, projects: [...fresh.projects, name]}, options, fresh);
+			ui.success(`Cloned and registered "${name}".`);
+			return name;
+		} catch (error) {
+			// Only remove an empty directory still owned by this operation. Keep completed source for recovery.
+			try {
+				await verifyCheckout();
+				await rmdir(paths.worktreePath);
+			} catch {
+				ui.warn(`Inspect "${paths.worktreePath}" before retrying. Use Add project if the clone completed.`);
+			}
+			throw error;
 		}
-		throw error;
-	}
+	});
 }
 
 async function currentProjectConfig(
@@ -987,6 +1103,40 @@ function copyLocations(active: ActiveProject, copy: Pick<PlannedCopy, 'relativeP
 	};
 }
 
+async function copyPlannedFile(ui: WorkflowUi, active: ActiveProject, copy: PlannedCopy, restoring: boolean) {
+	ui.signal?.throwIfAborted();
+	await active.checkOwner();
+	if (copy.layer.profile) {
+		await assertLibraryProjectPath(active.config, active.context.libraryPath);
+		await assertLayer(active.config, copy.layer);
+	}
+	const {source, destination, sourceRoot, destinationRoot} = copyLocations(active, copy, restoring);
+	const tree = activeVault()?.tree;
+	const target = restoring ? source : destination;
+	const hash = tree?.linked(target) ? createHash('sha256') : undefined;
+	await copyFileAtomic(source, destination, destinationRoot, copy.state, sourceRoot, {
+		libraryRoot: active.config.libraryRoot,
+		signal: ui.signal,
+		...(hash &&
+			tree && {
+				linked: {
+					onChunk: (bytes: Buffer) => hash.update(bytes),
+					beforePublish: async () => {
+						// Staging a large file can outlive the earlier Git and file checks.
+						await verifyProfileScope(active, [copy.relativePath], ui.signal);
+						const digest = hash.digest('hex');
+						if (copy.comparison) {
+							const local = restoring ? await fileDigest(destination, copy.state.destination!, ui.signal) : digest;
+							if (local !== copy.comparison.localDigest) throw staleReview();
+						}
+						// If staging or publication fails the writer discards this match too.
+						tree.rememberMatch(target, digest);
+					},
+				},
+			}),
+	});
+}
+
 async function applyCopyPlan(
 	ui: WorkflowUi,
 	active: ActiveProject,
@@ -1015,21 +1165,13 @@ async function applyCopyPlan(
 			if (plan.length) await assertCopyPlanBoundaries(ui, active.config, active.context, plan);
 		}
 		for (const copy of plan) {
-			ui.signal?.throwIfAborted();
-			await active.checkOwner();
-			if (copy.layer.profile) {
-				await assertLibraryProjectPath(active.config, active.context.libraryPath);
-				await assertLayer(active.config, copy.layer);
-			}
-			const {source, destination, sourceRoot, destinationRoot} = copyLocations(active, copy, restoring);
-			await copyFileAtomic(source, destination, destinationRoot, copy.state, sourceRoot, {
-				libraryRoot: active.config.libraryRoot,
-			});
+			await copyPlannedFile(ui, active, copy, restoring);
 			copied.push(copy.relativePath);
 		}
 		return copied;
 	} catch (error) {
-		if (copied.length) ui.warn(`Already copied (${copied.length})\n${copied.join('\n')}`);
+		if (copied.length && (restoring || !active.config.vault))
+			ui.warn(`Already copied (${copied.length})\n${copied.join('\n')}`);
 		throw error;
 	}
 }
@@ -1066,13 +1208,43 @@ async function previewContents(
 	return {kind: 'text', before: oldText, after: newText, ...sizes};
 }
 
+// An IPC request can arrive on a separate async chain. A comparison may
+// outlive its scan, so reopen only its exact snapshot without retaining a key.
+function scopedReader(read: ReadReviewFile, persistent?: {ui: WorkflowUi; options: WorkflowOptions}): ReadReviewFile {
+	const session = activeVault();
+	if (!session) return read;
+	const revision = session.revision;
+	if (persistent) {
+		const {
+			options,
+			ui: {vaultKeys},
+		} = persistent;
+		const generation = vaultKeys?.generation;
+		const id = session.id;
+		return async (file, signal) => {
+			if (vaultKeys && (!vaultKeys.has(id) || vaultKeys.generation !== generation)) throw staleReview();
+			return withVault({signal, ...(vaultKeys && {vaultKeys})}, options, () => read(file, signal), revision);
+		};
+	}
+	return (file, signal) =>
+		inVault(session, async () => {
+			await session.checkFresh();
+			if (session.revision !== revision || session.writing) throw staleReview();
+			const result = await read(file, signal);
+			await session.checkFresh();
+			if (session.revision !== revision || session.writing) throw staleReview();
+			return result;
+		});
+}
+
 function reviewFileReader(
 	active: ActiveProject,
 	changes: readonly PlannedCopy[],
-	plan: Pick<SyncReview, 'direction'>,
+	plan: Pick<SyncReview, 'direction' | 'publish'>,
 	cleanup?: PendingCleanup,
 ): ReadReviewFile {
 	const copies = new Map(changes.map(copy => [copy.relativePath, copy]));
+	const publishing = new Set(plan.publish);
 	return async (relative, signal) => {
 		const copy = copies.get(relative);
 		const removal = cleanup?.files.get(relative);
@@ -1083,7 +1255,7 @@ function reviewFileReader(
 		const local = fromPortablePath(file);
 		const stored = path.join(layer.root, local);
 		const {source, destination} = copy
-			? copyLocations(active, copy, plan.direction === 'restore')
+			? copyLocations(active, copy, plan.direction !== 'store' && !publishing.has(relative))
 			: {source: stored, destination: stored};
 		const check = async () => {
 			signal.throwIfAborted();
@@ -1260,12 +1432,27 @@ async function syncCopies(
 		},
 		ui.signal,
 	);
+	const session = activeVault();
 	const inspected = await mapConcurrent(
 		snapshots,
 		COPY_PLAN_CONCURRENCY,
-		async item => {
-			if (!item || typeof item === 'string' || item.state.destination?.size !== item.state.source.size) return item;
+		async (item): Promise<PlannedCopy | string | undefined> => {
+			if (!item || typeof item === 'string' || !item.state.destination) return item;
 			const {source, destination} = copyLocations(active, item, restoring);
+			const saved = restoring ? source : destination;
+			if (session?.tree.linked(saved)) {
+				const comparison = await compareLinked(
+					saved,
+					restoring ? item.state.source : item.state.destination,
+					restoring ? destination : source,
+					restoring ? item.state.destination : item.state.source,
+					session.tree.lastMatch(saved),
+					ui.signal,
+				);
+				await assertCopyState(source, destination, item.state);
+				return comparison.change && comparison.change !== 'match' ? {...item, comparison} : undefined;
+			}
+			if (item.state.destination.size !== item.state.source.size) return item;
 			return (await filesEqual(source, destination, ui.signal, item.state)) ? undefined : item;
 		},
 		ui.signal,
@@ -1284,6 +1471,32 @@ async function syncCopies(
 	let removals = cleanup ? [...cleanup.files.keys()] : [];
 	let selectedRemovals: Set<string> | undefined;
 	let notSelected: string[] = [];
+	const atRisk = changed
+		.filter(({comparison}) => comparison && comparison.change !== (restoring ? 'incoming' : 'local'))
+		.map(copy => copy.relativePath);
+	const linkedFiles: string[] = [];
+	if (session) {
+		for (const {relativePath, layer} of changed) {
+			if (session.tree.linked(path.join(layer.root, fromPortablePath(relativePath)))) linkedFiles.push(relativePath);
+		}
+		for (const [key, {relative, layer}] of cleanup?.files ?? []) {
+			if (session.tree.linked(path.join(layer.root, fromPortablePath(relative)))) linkedFiles.push(key);
+		}
+		await session.checkFresh();
+	}
+	const linkNotice = linkedFiles.length
+		? [
+				restoring
+					? 'Linked files are restored only into this worktree.'
+					: 'Updating a linked file changes the saved copy for every worktree that joined it. Other checkouts stay unchanged.',
+				...(atRisk.length
+					? [
+							'This would overwrite changes or files with no known match. Check each version or use Sync linked files first.',
+						]
+					: []),
+				...(removals.length ? ['Removing a linked copy leaves other members’ copies in place.'] : []),
+			].join(' ')
+		: '';
 	if (ui.reviewSync && (changed.length || removals.length)) {
 		const review: SyncReview = {
 			direction: selection.direction,
@@ -1308,7 +1521,12 @@ async function syncCopies(
 			);
 			review.notice = `Active profile · ${active.inventory.view.current}. Shared copies apply to every profile without its own version. Each removal affects only the named library copy.`;
 		}
-		const approved = await ui.reviewSync(review, reviewFileReader(active, changed, review, cleanup));
+		if (linkNotice) {
+			review.linkedFiles = linkedFiles;
+			if (atRisk.length) review.atRisk = atRisk;
+			review.notice = [review.notice, linkNotice].filter(Boolean).join(' ');
+		}
+		const approved = await ui.reviewSync(review, scopedReader(reviewFileReader(active, changed, review, cleanup)));
 		if (approved === false) throw new CancelledError('Sync cancelled before changing any private files.');
 		if (approved !== true) {
 			if (!isReviewSelection(review, approved)) throw new RepoLibError('Choose files from the current sync review.');
@@ -1323,6 +1541,9 @@ async function syncCopies(
 			}
 		}
 	} else if (!ui.reviewSync) {
+		if (linkNotice) ui.warn(linkNotice + '\nLinked files\n' + linkedFiles.map(file => JSON.stringify(file)).join('\n'));
+		if (atRisk.length)
+			ui.warn('Linked changes at risk\n' + atRisk.map(file => transferText(JSON.stringify(file))).join('\n'));
 		await confirmCliSync(ui, active, restoring, differing, cleanup?.files);
 	}
 	if (!changed.length && !removals.length) return {copied: []};
@@ -1371,6 +1592,7 @@ async function syncCopies(
 		}
 	}
 	const copied = await applyCopyPlan(ui, active, changed, restoring, checkCleanup);
+	await _lock.commit();
 	return notSelected.length ? {copied, notSelected} : {copied};
 }
 
@@ -1445,6 +1667,696 @@ async function scanForSync(ui: WorkflowUi, active: ActiveProject, tracked: Reado
 	return {isTracked, files, removed, skipped, pending};
 }
 
+type VaultSetupRequest = Exclude<VaultRequest, {file: string}>;
+type WorkspaceIdentity = Pick<RepoLibConfig, 'libraryRoot' | 'worktreeRoot' | 'vault'>;
+async function readWorkspace(options: ConfigPathOptions) {
+	try {
+		return await loadConfigFile(options);
+	} catch (error) {
+		if (error instanceof ConfigError && error.code === 'CONFIG_NOT_FOUND') return null;
+		throw error;
+	}
+}
+
+function checkVaultSelection(previous: ConfigFile | null, expected: WorkspaceIdentity | null | undefined) {
+	const config = previous && activeConfig(previous);
+	if (
+		expected !== undefined &&
+		(config?.libraryRoot !== expected?.libraryRoot ||
+			config?.worktreeRoot !== expected?.worktreeRoot ||
+			!isDeepStrictEqual(config?.vault, expected?.vault))
+	)
+		throw staleReview();
+	return config;
+}
+
+function shareablePath(file: string, root: string) {
+	if (
+		!file ||
+		!isWellFormedUnicode(file) ||
+		isReservedPayloadPath(file) ||
+		file.includes('\0') ||
+		file.split('/').some(part => !part || part === '.' || part === '..' || path.basename(part) !== part) ||
+		path.isAbsolute(file) ||
+		hasWindowsStreamPath(path.join(root, fromPortablePath(file))) ||
+		!isPathInside(root, path.join(root, fromPortablePath(file)), {allowEqual: false})
+	)
+		throw new RepoLibError('Choose one project-relative file. Reserved paths, links and directories cannot be shared.');
+}
+
+/** Only this member's effective linked base files participate. All copies enter
+ * the review in restore orientation, then outgoing snapshots are reversed. */
+async function syncLinkedFiles(ui: WorkflowUi, options: WorkflowOptions, file: string, session: VaultSession) {
+	const {active, rows, changes} = await inspectSavedFiles(ui, options, true, undefined, file);
+	await session.checkFresh();
+	if (!rows.length) {
+		if (file) throw new RepoLibError('This linked file is unavailable in the current project.');
+		ui.info('No linked files in this view. Share or join a saved base file first.');
+		return;
+	}
+	const {context} = active;
+	const publish: string[] = [];
+	const replace: string[] = [];
+	const create: string[] = [];
+	const remember: string[] = [];
+	const skipped: string[] = [];
+	const selected: PlannedCopy[] = [];
+	const display = (name: string) => transferText(JSON.stringify(name));
+	for (const row of rows) {
+		const name = row.file;
+		if (row.condition === 'blocked' || row.condition === 'tracked') {
+			if (file)
+				throw new RepoLibError('Cannot sync a tracked or unavailable file. Check Git, links and file permissions.');
+			skipped.push(display(name) + (row.condition === 'tracked' ? ' (tracked)' : ' (unavailable)'));
+			continue;
+		}
+		const copy = changes.get(name);
+		if (!copy) continue;
+		let change = row.linkChange;
+		if (change === 'conflict' || change === 'unknown') {
+			const reason = change === 'conflict' ? 'Both copies changed' : 'No previous match is known';
+			if (!file) {
+				skipped.push(display(name) + ' (' + reason + ')');
+				continue;
+			}
+			const choice = await ui.select(reason + ' for ' + display(name) + '. Which change should be reviewed?', [
+				{value: 'skip', label: 'Keep both copies unchanged'},
+				{value: 'local', label: 'Use this worktree’s file for all joined members'},
+				{value: 'incoming', label: 'Replace this worktree’s file with the saved copy'},
+			]);
+			if (choice === 'skip') {
+				ui.info('Kept both copies unchanged.');
+				return;
+			}
+			if (choice !== 'local' && choice !== 'incoming') throw staleReview();
+			change = choice;
+			await session.checkFresh();
+		}
+		if (change === 'local') {
+			if (!copy.state.destination) throw staleReview();
+			publish.push(name);
+			selected.push({...copy, state: {source: copy.state.destination, destination: copy.state.source}});
+		} else {
+			if (change === 'match') remember.push(name);
+			else if (change === 'incoming') (copy.state.destination ? replace : create).push(name);
+			else throw staleReview();
+			selected.push(copy);
+		}
+	}
+	if (skipped.length)
+		ui.warn('Left unchanged. Sync a single linked file to resolve a conflict.\n' + skipped.join('\n'));
+	if (!selected.length) {
+		if (!skipped.length) ui.success('All linked files match. Nothing to sync.');
+		return;
+	}
+	const notice = [
+		'Updates to the library affect every member that joined the file. Only this checkout can receive files. Git stays unchanged.',
+		...(remember.length ? ['Remembering a match records the current agreement without rewriting either file.'] : []),
+		...(skipped.length
+			? [transferCount(skipped.length, 'file') + ' left out. Check conflicts and unavailable files separately.']
+			: []),
+	].join(' ');
+	const review: SyncReview = {
+		direction: 'linked',
+		sourceRoot: context.libraryPath,
+		destinationRoot: context.worktreePath,
+		publish,
+		replace,
+		create,
+		remember,
+		removeFromLibrary: [],
+		linkedFiles: selected.map(copy => copy.relativePath),
+		notice,
+	};
+	let approved = selected;
+	if (ui.reviewSync) {
+		const answer = await ui.reviewSync(review, scopedReader(reviewFileReader(active, selected, review)));
+		if (answer === false) throw new CancelledError('Linked sync cancelled. Both copies are unchanged.');
+		if (answer !== true) {
+			if (!isReviewSelection(review, answer)) throw new RepoLibError('Choose files from this linked sync review.');
+			const include = new Set(answer);
+			approved = selected.filter(copy => include.has(copy.relativePath));
+		}
+	} else {
+		for (const [title, group] of [
+			['Update the library for all joined members', publish],
+			['Replace in this worktree', replace],
+			['Restore missing files here', create],
+			['Remember matching files', remember],
+		] as const)
+			if (group.length) ui.info(title + '\n' + group.map(display).join('\n'));
+		await confirmOrCancel(ui, notice + '\nSync these linked files?', 'Sync linked files');
+	}
+	const sending = new Set(publish);
+	const matching = new Set(remember);
+	const names = approved.map(copy => copy.relativePath);
+	const localWrites: string[] = [];
+	await using lock = await lockWorkspace(options);
+	await verifyProfileScope(active, names, ui.signal);
+	const fresh = await inventory(active.config, context, ui.signal);
+	await mapConcurrent(
+		approved,
+		METADATA_CONCURRENCY,
+		async copy => {
+			const name = copy.relativePath;
+			const {source, destination} = copyLocations(active, copy, !sending.has(name));
+			if (fileLayer(fresh, name).profile || !session.tree.linked(sending.has(name) ? destination : source))
+				throw staleReview();
+			await assertCopyState(source, destination, copy.state);
+		},
+		ui.signal,
+	);
+	// Stage every outgoing copy in the vault transaction before changing the
+	// checkout. The worktree has its own atomic replacement boundary per file.
+	try {
+		for (const copy of approved) {
+			if (sending.has(copy.relativePath)) await copyPlannedFile(ui, active, copy, false);
+		}
+		for (const copy of approved) {
+			if (sending.has(copy.relativePath) || matching.has(copy.relativePath)) continue;
+			await copyPlannedFile(ui, active, copy, true);
+			localWrites.push(copy.relativePath);
+		}
+		await verifyProfileScope(active, names, ui.signal);
+		for (const copy of approved) {
+			const {relativePath: name, comparison} = copy;
+			if (!sending.has(name) && !matching.has(name)) continue;
+			const {source: saved, destination: local} = copyLocations(active, copy, true);
+			const captured = sending.has(name) ? copy.state.source : copy.state.destination;
+			const current = await inspectProfileFile(context.worktreePath, name);
+			if (!comparison || !captured || !sameFileState(captured, current.state)) throw staleReview();
+			if (matching.has(name)) {
+				if (comparison.localDigest !== (await fileDigest(local, captured, ui.signal))) throw staleReview();
+				session.tree.rememberMatch(saved, comparison.localDigest);
+			}
+		}
+		await lock.commit();
+	} catch (error) {
+		if (localWrites.length)
+			ui.warn('Already restored here. Check these files before retrying.\n' + localWrites.map(display).join('\n'));
+		throw error;
+	}
+	ui.success('Synced ' + transferCount(approved.length, 'linked file') + '. Other checkouts are unchanged.');
+}
+
+async function changeVaultLink(
+	ui: WorkflowUi,
+	request: Extract<VaultRequest, {file: string}>,
+	options: WorkflowOptions,
+) {
+	const session = activeVault();
+	if (!session) throw new RepoLibError('Link or create an encrypted library first.');
+	const {action} = request;
+	let file = request.file;
+	if (file) shareablePath(file, session.root);
+	if (action === 'sync') {
+		await syncLinkedFiles(ui, options, file, session);
+		return session.binding;
+	}
+	if (action === 'join') {
+		const config = await loadConfig(options);
+		const relative = relativeProjectPath(config, await findGitRoot(await withCwd(options), ui.signal));
+		if (!isRegisteredProject(config, relative)) {
+			if (file && !session.tree.offers(relative).includes(file))
+				throw new RepoLibError('This file is unavailable or already exists in the current library view.');
+			await activeProject(ui, options);
+		}
+	}
+	const {active, state} = await profileProject(options, ui.signal);
+	const {context} = active;
+	const project = context.relativePath;
+	if (action === 'join' && !file) {
+		const offers = session.tree.offers(project);
+		if (!offers.length)
+			throw new RepoLibError(
+				'No new shared files are available. Another worktree can share a saved base file from this project.',
+			);
+		file = await ui.select(
+			'Choose a shared file to join',
+			offers.map(name => ({label: transferText(name), value: name})),
+		);
+		if (!offers.includes(file)) throw staleReview();
+	}
+	shareablePath(file, context.worktreePath);
+	const stored = await inspectProfileFile(context.libraryPath, file);
+	const local = await inspectProfileFile(context.worktreePath, file);
+	const target = stored.path;
+	const display = transferText(JSON.stringify(file));
+	const linked = session.tree.linked(target);
+	if (action === 'join') {
+		if (stored.state)
+			throw new RepoLibError('A private saved file already exists. Joining never replaces a saved copy.');
+		if (!session.tree.offers(project).includes(file))
+			throw new RepoLibError('No matching shared file is available for this project.');
+		await checkProfilePath(active, file, {root: context.libraryPath});
+	} else {
+		if (!stored.state || fileLayer(state, file).profile)
+			throw new RepoLibError('Choose an existing base file. Profile overrides stay private.');
+		if (action === 'share' && linked) throw new RepoLibError('This file is already linked.');
+		if (action === 'detach' && !linked) throw new RepoLibError('This file is already private to this worktree.');
+	}
+	const check = async () => {
+		await verifyProfileScope(active, [file], ui.signal);
+		await verifyProfileFiles([stored, local], ui.signal);
+		if (session.tree.linked(target) !== linked) throw staleReview();
+	};
+	await check();
+	await session.checkFresh();
+	const verb = action === 'share' ? 'Share' : action === 'join' ? 'Join' : 'Detach';
+	const detail =
+		action === 'share'
+			? 'Other linked worktrees can see this filename and choose to join. Updates from any joined worktree replace the same saved version.'
+			: action === 'join'
+				? 'This worktree will use the same saved version as the other members. Future updates from any member replace it. Sync linked files separately to copy it here.'
+				: 'Keep the current saved bytes as an independent private copy. Other members keep their versions.';
+	await confirmOrCancel(
+		ui,
+		[
+			verb + ' ' + display + ' in ' + transferText(JSON.stringify(project)) + '?',
+			detail,
+			'No checkout files will be changed. Profile overrides stay private.',
+		].join('\n'),
+		verb + ' file',
+	);
+	await using lock = await lockWorkspace(options);
+	await check();
+	session.tree.share(action, project, target);
+	// Do not publish a reference to a damaged or incompletely stored value.
+	const saved = await fileDigest(target, undefined, ui.signal);
+	// Joining a peer never imports its checkout history. A pre-existing
+	// different file needs an explicit choice on the first sync.
+	if (action !== 'detach' && local.state && !state.owners.get(payloadPathIdentity(file))?.profile) {
+		await verifyProfileScope(active, [file], ui.signal);
+		if (saved === (await fileDigest(local.path, local.state, ui.signal))) session.tree.rememberMatch(target, saved);
+	}
+	await verifyProfileScope(active, [file], ui.signal);
+	await verifyProfileFile(local);
+	await lock.commit();
+	ui.success(
+		display +
+			(action === 'detach'
+				? ' is now private to this worktree.'
+				: ' is now linked. No checkout files changed. Use Sync linked files or repo-lib vault sync to review changes.'),
+	);
+	return session.binding;
+}
+
+/** Vault commands use the same config preconditions and project boundaries
+ * as sync. A file link changes the saved view only. */
+export async function vaultWorkflow(
+	ui: WorkflowUi,
+	request: VaultRequest,
+	options: WorkflowOptions = {},
+	expected?: WorkspaceIdentity | null,
+): Promise<VaultBinding | undefined> {
+	ui.signal?.throwIfAborted();
+	if (!isVaultRequest(request)) throw new RepoLibError('Invalid encrypted library request.');
+	const previous = await readWorkspace(options);
+	const selected = checkVaultSelection(previous, expected);
+	if ('file' in request || request.action === 'info') {
+		if (!selected?.vault)
+			throw new RepoLibError(
+				'No encrypted library is active. Use "repo-lib vault create", "repo-lib vault encrypt" or "repo-lib vault link".',
+			);
+		return withVault(ui, options, async () => {
+			const config = await loadConfig(options);
+			if (!isDeepStrictEqual(config, selected)) throw staleReview();
+			if ('file' in request) return changeVaultLink(ui, request, options);
+			const session = activeVault()!;
+			ui.info(
+				[
+					'Encrypted library unlocked',
+					transferText(config.libraryRoot),
+					transferCount(config.projects.length, 'project') +
+						' · ' +
+						transferCount(session.tree.linkedCount, 'linked file') +
+						' in this worktree',
+					'New files are private. Share and join individual base files to link them.',
+				].join('\n'),
+			);
+			for (const project of config.projects) {
+				const offers = session.tree.offers(project);
+				if (offers.length)
+					ui.info(
+						'Available to join in ' +
+							transferText(JSON.stringify(project)) +
+							'\n' +
+							offers.map(file => transferText(JSON.stringify(file))).join('\n'),
+					);
+			}
+			return session.binding;
+		});
+	}
+	return (await setupVault(ui, request, options, previous)).vault;
+}
+
+async function checkedFolder(ui: WorkflowUi, label: string, detail: string, cwd: string, initial?: string) {
+	const raw = await ui.text(label, initial, {detail});
+	if (!raw.trim()) throw new RepoLibError('Choose a folder.');
+	const absolute = path.resolve(cwd, expandHome(raw));
+	if ((await canonicalizePath(absolute)) !== absolute)
+		throw new ConfigError('Use the real folder path, with no links or aliases.', 'ROOTS_OVERLAP');
+	return absolute;
+}
+
+// Bind destinations that do not exist yet to the nearest existing parent.
+// Creation must remain exclusive and leave existing folders in place.
+async function folderWitness(folder: string, label: string) {
+	let existing = folder;
+	while ((await getPathType(existing)) === 'missing') {
+		const parent = path.dirname(existing);
+		if (parent === existing) throw new RepoLibError('A parent folder is unavailable.');
+		existing = parent;
+	}
+	const identity = await readDirectoryIdentity(existing, label);
+	return async () => {
+		await assertInitDirectoryIdentity(existing, identity, label);
+		if ((await canonicalizePath(folder)) !== folder) throw staleReview();
+		if (existing !== folder && (await getPathType(folder)) !== 'missing') throw staleReview();
+	};
+}
+
+function encryptedRegistry(
+	previous: ConfigFile | null,
+	name: string,
+	config: RepoLibConfig,
+	replace: boolean,
+): WorkspaceRegistry {
+	const base = previous && workspaceRegistry(previous);
+	const next: WorkspaceRegistry = !base
+		? {active: name, format: 'repo-lib-vaults-1', workspaces: [{config, name, archived: false}]}
+		: replace
+			? {
+					format: 'repo-lib-vaults-1',
+					active: base.active,
+					workspaces: base.workspaces.map(workspace =>
+						workspace.name === base.active ? {...workspace, config} : workspace,
+					),
+				}
+			: withWorkspace(base, name, config);
+	validateWorkspaceRegistry(next);
+	return next;
+}
+
+async function setupVault(
+	ui: WorkflowUi,
+	request: VaultSetupRequest,
+	options: WorkflowOptions,
+	previous: ConfigFile | null,
+): Promise<RepoLibConfig> {
+	const {action} = request;
+	const old = previous && activeConfig(previous);
+	const linking = action === 'link',
+		backingUp = action === 'backup',
+		recovering = action === 'recover',
+		migrating = action === 'encrypt';
+	if (migrating && (!old || old.vault)) throw new RepoLibError('Select a plaintext workspace to encrypt.');
+	if (backingUp && !old?.vault) throw new RepoLibError('Select an encrypted workspace for the backup.');
+	if (previous && (migrating || backingUp)) {
+		await assertWorkspaceIsolation(previous, options);
+		await assertCanonicalConfig(activeConfig(previous));
+	}
+	const name = normalizeWorkspaceName(
+		request.name ??
+			(previous && !migrating && !backingUp
+				? await ui.text('Workspace name', 'Work or Personal', {
+						initial: '',
+						detail: 'Choose a new name. The existing workspaces will stay in the list.',
+					})
+				: 'Default'),
+	);
+	if (
+		previous &&
+		!migrating &&
+		!backingUp &&
+		workspaceRegistry(previous).workspaces.some(workspace => workspace.name.toLowerCase() === name.toLowerCase())
+	)
+		throw new RepoLibError('A workspace with this name already exists. Choose a unique name.');
+	const cwd = await withCwd(options);
+	const backupRoot = recovering
+		? await checkedFolder(
+				ui,
+				'Encrypted backup folder',
+				'Choose the backup itself. A working library cannot be imported as a backup.',
+				cwd,
+			)
+		: undefined;
+	const libraryRoot = await checkedFolder(
+		ui,
+		backingUp
+			? 'New encrypted backup folder'
+			: linking
+				? 'Existing encrypted library folder'
+				: 'Encrypted library folder',
+		linking
+			? 'Choose the exact library used by another worktree.'
+			: 'Use a new or empty private folder on a local disk outside Git. Keep the passphrase or protected key file elsewhere.',
+		cwd,
+	);
+	const worktreeRoot =
+		backingUp || migrating
+			? old!.worktreeRoot
+			: await checkedFolder(
+					ui,
+					'Worktree directory',
+					recovering
+						? 'Choose existing matching Git checkouts outside other workspaces. Nothing will be restored into them.'
+						: 'Choose a separate folder for your Git projects. No private files will be imported or restored.',
+					cwd,
+					previous || recovering ? undefined : cwd,
+				);
+	const protectedRoots = previous ? await protectedWorkspaceRoots(previous) : [];
+	if (
+		rootsOverlap(worktreeRoot, libraryRoot) ||
+		(!backingUp && !migrating && protectedRoots.some(root => rootsOverlap(root, worktreeRoot))) ||
+		(!linking && protectedRoots.some(root => rootsOverlap(root, libraryRoot))) ||
+		(backupRoot && [libraryRoot, worktreeRoot, ...protectedRoots].some(root => rootsOverlap(root, backupRoot)))
+	)
+		throw new ConfigError(
+			'Keep the new library, backup, worktree and existing workspace folders separate.',
+			'ROOTS_OVERLAP',
+		);
+	const roots = [libraryRoot, worktreeRoot, ...(backupRoot ? [backupRoot] : [])];
+	const excluded = await credentialExclusions(previous, options, roots);
+	// Never read even a header via a worktree, a configuration alias or Git.
+	const base = await createConfig({libraryRoot, worktreeRoot});
+	await assertConfigOutsideRoots(base, options, previous);
+	await assertOutsideGitAdministration(worktreeRoot);
+	await assertOutsideGitAdministration(libraryRoot, true);
+	if (backupRoot) await assertConfigOutsideRoots({...base, libraryRoot: backupRoot}, options, previous);
+	if (
+		linking &&
+		previous &&
+		workspaceRegistry(previous).workspaces.some(
+			({config}) =>
+				rootsOverlap(config.worktreeRoot, libraryRoot) ||
+				(rootsOverlap(config.libraryRoot, libraryRoot) && (!config.vault || config.libraryRoot !== libraryRoot)),
+		)
+	)
+		throw new RepoLibError('Choose the exact encrypted library folder outside every worktree.');
+	const reopening =
+		linking || (!backingUp && (await getPathType(path.join(libraryRoot, VAULT_DIRECTORY))) === 'directory');
+	if (!reopening) await assertLibraryDestination(libraryRoot);
+	const checkLibrary = await folderWitness(libraryRoot, 'Encrypted folder');
+	const checkWorktree = await folderWitness(worktreeRoot, 'Worktree');
+	const checkPlain = migrating ? await folderWitness(old!.libraryRoot, 'Plaintext library') : undefined;
+	using existing = reopening
+		? await VaultSession.open(ui, libraryRoot, excluded, options, {kind: 'library'})
+		: undefined;
+	using sourceSession = backupRoot
+		? await VaultSession.open(ui, backupRoot, excluded, options, {kind: 'backup', worktree: worktreeRoot})
+		: backingUp
+			? await VaultSession.open(ui, old!.libraryRoot, excluded, options, {kind: 'library', config: old!})
+			: undefined;
+	const sourceConfig = backupRoot
+		? {...sourceSession!.backup!, worktreeRoot, libraryRoot: backupRoot}
+		: backingUp || migrating
+			? old!
+			: undefined;
+	const data = sourceConfig ? backupRegistry(sourceConfig) : backupRegistry(base);
+	const destination: RepoLibConfig = {...data, libraryRoot, worktreeRoot};
+	const makeNext = (vault: VaultBinding) => encryptedRegistry(previous, name, {...destination, vault}, migrating);
+	const planned = backingUp ? undefined : makeNext({id: existing?.id ?? vaultId(), member: vaultId()});
+	async function revalidate() {
+		ui.signal?.throwIfAborted();
+		if (!isDeepStrictEqual(await readWorkspace(options), previous))
+			throw new ConfigError('The configuration changed during setup. Reload the workspace list and try again.');
+		if (planned) await assertWorkspaceIsolation(planned, options);
+		if (previous) {
+			if (!linking && (await protectedWorkspaceRoots(previous)).some(root => rootsOverlap(root, libraryRoot)))
+				throw staleReview();
+			if (migrating || backingUp) {
+				await assertCanonicalConfig(activeConfig(previous));
+				await assertWorkspaceIsolation(previous, options);
+			}
+			if (backupRoot && (await protectedWorkspaceRoots(previous)).some(root => rootsOverlap(root, backupRoot)))
+				throw staleReview();
+		}
+		await assertConfigOutsideRoots(base, options, previous);
+		await assertOutsideGitAdministration(worktreeRoot);
+		await assertOutsideGitAdministration(libraryRoot, true);
+		await checkPlain?.();
+		await sourceSession?.checkFresh();
+		if (backingUp) await sourceSession!.checkMemberRoots(libraryRoot);
+		await existing?.checkFresh();
+		if (existing && !existing.tree.registrations.includes(worktreeRoot)) await existing.checkMemberRoots(worktreeRoot);
+	}
+	await revalidate();
+	const sourceView = <T>(fn: () => Promise<T>) => (sourceSession ? inVault(sourceSession, fn) : fn());
+	const scan = () => sourceView(() => snapshot(sourceConfig!, ui.signal));
+	const source = sourceConfig
+		? await ui.busy('Checking all saved profiles, restore addresses and Git indexes', scan)
+		: undefined;
+	// If the library commit survived but saving the local selection failed,
+	// a new full review can finish only the original, unchanged enrollment.
+	const receipt = (folder: Awaited<ReturnType<typeof readDirectoryIdentity>>) =>
+		setupFingerprint(options, [
+			action,
+			migrating ? workspaceRegistry(previous!).active : name,
+			worktreeRoot,
+			String(folder.dev),
+			String(folder.ino),
+			libraryRoot,
+			source?.config.libraryRoot,
+			source?.checksum,
+		]);
+	let pending: string | undefined;
+	if (existing) {
+		const overlaps = existing.tree.registrations.some(root => rootsOverlap(root, worktreeRoot));
+		if (overlaps && (await getPathType(worktreeRoot)) === 'directory') {
+			pending = existing.tree.pendingEnrollment(
+				worktreeRoot,
+				receipt(await readDirectoryIdentity(worktreeRoot, 'Worktree')),
+			);
+		}
+		if (!pending && !linking)
+			throw new RepoLibError(
+				'Choose a new or empty folder. This encrypted library does not match an unfinished setup.',
+			);
+		if (overlaps && !pending)
+			throw new RepoLibError('This work folder overlaps a worktree already linked to this library.');
+	}
+	const title = backingUp
+		? 'Create encrypted backup'
+		: recovering
+			? 'Recover encrypted backup'
+			: linking
+				? 'Link worktree'
+				: migrating
+					? 'Encrypt library'
+					: 'Create encrypted library';
+	const message = [
+		title + '?',
+		...(pending ? ['Finish the earlier setup using the existing verified copy. No saved files will be replaced.'] : []),
+		...(!backingUp ? ['Workspace “' + transferText(migrating ? workspaceRegistry(previous!).active : name) + '”'] : []),
+		...(source ? ['Source ' + transferText(source.config.libraryRoot), ...transferReview(source)] : []),
+		'Worktree ' + transferText(worktreeRoot),
+		(linking ? 'Library ' : 'Destination ') + transferText(libraryRoot),
+		...(migrating ? ['The old plaintext library stays in place, unencrypted. Only the new copy becomes active.'] : []),
+		...(backingUp
+			? [
+					'Only the active worktree is included, with all its profiles. Linked files become independent copies. Other worktrees and their private files are excluded.',
+				]
+			: [
+					'No checkout files change. New files are private to this worktree. Sharing requires a separate choice for each file.',
+				]),
+		...(previous && !backingUp && !('workspaces' in previous) ? [multiWorkspaceNotice] : []),
+		...(!backingUp ? ['Older versions cannot use the encrypted workspace list.'] : []),
+		'Use a local disk with reliable locking. Never sync an open library through a network or cloud folder.',
+		'The passphrase unlocks the whole library. Keep it safe. There is no password reset.',
+	].join('\n');
+	await confirmOrCancel(ui, message, title);
+	await revalidate();
+	if (backingUp) ui.info('Choose credentials for the backup. Keep them available for recovery.');
+	if (recovering) ui.info('Choose credentials for the new working library.');
+	using credentials = existing ? undefined : await prepareVault(ui, excluded, options);
+	await revalidate();
+	await checkLibrary();
+	await checkWorktree();
+	await mkdir(path.dirname(getConfigPath(options)), {recursive: true, mode: 0o700});
+	await using _lock = await lockConfig(options);
+	await revalidate();
+	await checkLibrary();
+	await checkWorktree();
+	if (!existing) await assertLibraryDestination(libraryRoot);
+	if (source && !sameSnapshot(source, await scan())) throw staleReview();
+	if (source) await readDirectoryIdentity(worktreeRoot, 'Worktree');
+	const worktree = await ensureDirectory(worktreeRoot, 'Worktree');
+	await revalidate();
+	await checkLibrary();
+	ui.signal?.throwIfAborted();
+	let complete = false;
+	try {
+		using created = credentials
+			? await VaultSession.create(ui, libraryRoot, credentials, backingUp ? data : undefined)
+			: undefined;
+		const target = existing ?? created!;
+		await target.begin();
+		if (pending) {
+			if (target.tree.pendingEnrollment(worktreeRoot, receipt(worktree)) !== pending) throw staleReview();
+			target.resumeEnrollment(worktreeRoot, pending);
+		} else target.enroll(backingUp ? '' : worktreeRoot);
+		if (source) {
+			await ui.busy('Encrypting and verifying saved files', () =>
+				sourceView(() =>
+					inVault(target, async () => {
+						if (!pending) await copySnapshot(source, destination, ui.signal);
+						const copy = await snapshot(destination, ui.signal);
+						if (copy.checksum !== source.checksum)
+							throw new RepoLibError('Encrypted copy verification failed. The original workspace remains selected.');
+					}),
+				),
+			);
+			if (!sameSnapshot(source, await scan())) throw staleReview();
+		}
+		await revalidate();
+		await assertInitDirectoryIdentity(worktreeRoot, worktree, 'Worktree');
+		if (!backingUp) target.tree.recordEnrollment(receipt(worktree));
+		await target.commit();
+		complete = true;
+		if (backingUp) {
+			ui.success(
+				'Verified encrypted backup created at ' + transferText(libraryRoot) + '. The current library is unchanged.',
+			);
+			return old!;
+		}
+		const next = makeNext(target.binding);
+		// The binding is immutable. Later commits by peers preserve this
+		// enrollment and must not strand it between publication and selection.
+		await target.checkPublishedLocation();
+		await saveWorkspaceRegistry(next, options, previous);
+		target.remember();
+		if (migrating)
+			ui.warn(
+				'Your original plaintext files remain in ' + transferText(old!.libraryRoot) + '. Keep that copy protected.',
+			);
+		ui.success(
+			title +
+				' complete. ' +
+				(source
+					? 'Verified the saved files and profiles. No checkout files changed.'
+					: 'Add or register a project to get started.'),
+		);
+		return activeConfig(next);
+	} catch (error) {
+		if (complete)
+			throw new RecoveryRequiredError(
+				'The library commit succeeded. Check the workspace list. If the workspace is missing, repeat the same setup with the same folders and credentials for a fresh review. Keep the encrypted folder at ' +
+					transferText(libraryRoot) +
+					'.',
+				1,
+				{cause: error},
+			);
+		if (!existing)
+			ui.warn(
+				'If an incomplete encrypted folder remains at ' +
+					transferText(libraryRoot) +
+					', inspect it before starting again in a new folder.',
+			);
+		throw error;
+	}
+}
+
 const multiWorkspaceNotice =
 	'This saves a workspace list in your configuration. Older versions of Repo Lib cannot open it. Each workspace keeps its own projects and profiles.';
 
@@ -1484,6 +2396,8 @@ export async function workspaceWorkflow(
 		);
 		if (named(name)) throw new RepoLibError('A workspace with this name already exists. Choose a unique name.');
 		const mode = await setupMode(ui, true);
+		if (mode === 'create' || mode === 'link' || mode === 'recover')
+			return (await setupVault(ui, {action: mode, name}, options, previous)).vault;
 		if (mode === 'backup') await transferWorkflow(ui, 'import', options, undefined, {name, previous});
 		else await initializeLibrary(ui, options, mode, {name, previous});
 		return;
@@ -1548,6 +2462,7 @@ export async function workspaceWorkflow(
 	ui.signal?.throwIfAborted();
 	await saveWorkspaceRegistry({...registry, active, workspaces}, options, previous);
 	ui.success(message);
+	return undefined;
 }
 
 export async function initWorkflow(ui: WorkflowUi, options: SetupOptions = {}): Promise<RepoLibConfig> {
@@ -1561,7 +2476,9 @@ export async function initWorkflow(ui: WorkflowUi, options: SetupOptions = {}): 
 		throw new RepoLibError(
 			'A workspace is already configured. Use "repo-lib workspace add <name>" to set up another worktree and library.',
 		);
-	return initializeLibrary(ui, options, await setupMode(ui, false));
+	const mode = await setupMode(ui, false);
+	if (mode === 'create' || mode === 'link' || mode === 'recover') return setupVault(ui, {action: mode}, options, null);
+	return initializeLibrary(ui, options, mode);
 }
 
 interface SetupOptions extends WorkflowOptions {
@@ -1574,15 +2491,30 @@ interface WorkspaceAddition {
 }
 
 function setupMode(ui: WorkflowUi, adding: boolean) {
-	ui.warn('The repo-lib library is plaintext storage. Keep it private and never commit or publish it.');
+	ui.warn('Keep the library private and outside Git. Plaintext libraries store files without encryption.');
 	return ui.select('How should the library be created?', [
 		{
-			label: 'Create an empty library',
+			label: 'Create an encrypted library',
+			value: 'create',
+			detail: 'Protect saved files with a passphrase or protected key file. Add projects individually.',
+		},
+		{
+			label: 'Link to an encrypted library',
+			value: 'link',
+			detail: 'Use an existing library from a different worktree. Files stay private until shared.',
+		},
+		{
+			label: 'Recover an encrypted backup',
+			value: 'recover',
+			detail: 'Verify an encrypted backup against existing checkouts and create a new library.',
+		},
+		{
+			label: 'Create an empty plaintext library',
 			value: 'empty',
 			detail: 'Add one project at a time or clone a repository after setup. No folder scan.',
 		},
 		{
-			label: 'Build from an existing worktree',
+			label: 'Build a plaintext library from an existing worktree',
 			value: 'existing',
 			detail:
 				'Scan your projects folder for Git repositories and choose their restore sources. Private files are added separately.',
@@ -1590,7 +2522,7 @@ function setupMode(ui: WorkflowUi, adding: boolean) {
 		...(adding
 			? [
 					{
-						label: 'Import a workspace backup',
+						label: 'Import a plaintext workspace backup',
 						value: 'backup',
 						detail:
 							'Verify a backup against existing checkouts and open it as a new workspace. Current libraries stay in place.',
@@ -1846,41 +2778,43 @@ export async function addWorkflow(
 	if (pathsToAdd.length === 0) {
 		throw new RepoLibError('repo-lib add requires at least one file or directory.', 2);
 	}
-	const {active, tracked} = await withProjectBoundaries(await activeProject(ui, options), ui.signal);
-	const cwd = await canonicalizePath(await withCwd(options));
-	const selected = pathsToAdd.map(value => path.resolve(cwd, value));
-	const collected = await collectSelectedFiles(
-		active.context.worktreePath,
-		selected,
-		nestedRoots(active.context, 'worktree'),
-		ui.signal,
-		active.context.libraryPath,
-	);
-	const isTracked = await checkoutTrackedPathMatcher(active.context.worktreePath, tracked);
-	const eligible = collected.files.filter(file => !isTracked(file));
-	const skippedDestinations: string[] = [];
-	const result = await syncCopies(ui, active, eligible, {
-		direction: 'store',
-		explicit: true,
-		skipped: skippedDestinations,
-	});
-	const {copied} = result;
+	return withVault(ui, options, async () => {
+		const {active, tracked} = await withProjectBoundaries(await activeProject(ui, options), ui.signal);
+		const cwd = await canonicalizePath(await withCwd(options));
+		const selected = pathsToAdd.map(value => path.resolve(cwd, value));
+		const collected = await collectSelectedFiles(
+			active.context.worktreePath,
+			selected,
+			nestedRoots(active.context, 'worktree'),
+			ui.signal,
+			active.context.libraryPath,
+		);
+		const isTracked = await checkoutTrackedPathMatcher(active.context.worktreePath, tracked);
+		const eligible = collected.files.filter(file => !isTracked(file));
+		const skippedDestinations: string[] = [];
+		const result = await syncCopies(ui, active, eligible, {
+			direction: 'store',
+			explicit: true,
+			skipped: skippedDestinations,
+		});
+		const {copied} = result;
 
-	const skipped = [
-		...skippedDestinations,
-		...collected.files.filter(isTracked).map(file => `${file} (tracked)`),
-		...collected.skipped.map(item => `${item.relativePath} (${item.reason})`),
-	];
-	ui.signal?.throwIfAborted();
-	reportSkipped(ui, skipped);
-	if (copied.length === 0 && eligible.length > skippedDestinations.length) {
-		ui.success('The selected library files are already up to date.');
-	} else if (copied.length === 0) {
-		ui.warn('No eligible untracked files were added.');
-	} else {
-		ui.success(`Added ${copied.length} ${copied.length === 1 ? 'file' : 'files'} to the library.`);
-	}
-	return {...result, removed: [], skipped};
+		const skipped = [
+			...skippedDestinations,
+			...collected.files.filter(isTracked).map(file => `${file} (tracked)`),
+			...collected.skipped.map(item => `${item.relativePath} (${item.reason})`),
+		];
+		ui.signal?.throwIfAborted();
+		reportSkipped(ui, skipped);
+		if (copied.length === 0 && eligible.length > skippedDestinations.length) {
+			ui.success('The selected library files are already up to date.');
+		} else if (copied.length === 0) {
+			ui.warn('No eligible untracked files were added.');
+		} else {
+			ui.success(`Added ${copied.length} ${copied.length === 1 ? 'file' : 'files'} to the library.`);
+		}
+		return {...result, removed: [], skipped};
+	});
 }
 
 export async function pushWorkflow(
@@ -1888,12 +2822,12 @@ export async function pushWorkflow(
 	includeAll: boolean,
 	options: WorkflowOptions = {},
 ): Promise<SyncSummary> {
-	return storeWorkflow(ui, options, includeAll ? 'all' : 'refresh');
+	return withVault(ui, options, () => storeWorkflow(ui, options, includeAll ? 'all' : 'refresh'));
 }
 
 /** Discovery never refreshes known files or proposes a tracked-file cleanup. */
 export async function discoverWorkflow(ui: WorkflowUi, options: WorkflowOptions = {}): Promise<SyncSummary> {
-	return storeWorkflow(ui, options, 'discover');
+	return withVault(ui, options, () => storeWorkflow(ui, options, 'discover'));
 }
 
 async function storeWorkflow(ui: WorkflowUi, options: WorkflowOptions, mode: 'all' | 'refresh' | 'discover') {
@@ -2000,69 +2934,71 @@ async function storeWorkflow(ui: WorkflowUi, options: WorkflowOptions, mode: 'al
 }
 
 export async function pullWorkflow(ui: WorkflowUi, options: WorkflowOptions = {}): Promise<SyncSummary> {
-	const registered = await activeProject(ui, options);
-	if (registered.remoteUrl === undefined) {
-		ui.warn('This project has no remote. Git source will not be updated; only library payload can be restored.');
-	} else {
-		const source = registered.remoteUrl;
-		const verifySource = async () => {
-			const current = await currentProjectConfig(registered);
-			await assertLibraryProjectPath(current, registered.context.libraryPath);
-			if ((await readRemoteMarker(registered.context.libraryPath)) !== source) {
-				throw new RepoLibError('The saved restore source changed. Review the Git update again.');
-			}
-			return current;
-		};
-		const result = await ui.busy('Checking the upstream branch', () =>
-			pullFastForward(
-				registered.context,
-				source,
-				ui.signal,
-				async () =>
-					getNestedProjects(await verifySource(), registered.context.relativePath).map(child => child.worktreePath),
-				ui.reviewSync
-					? async update => {
-							const {branch, upstream, head, incoming, commits, changes} = update;
-							const prompt = [
-								`Fast-forward "${branch}" in "${update.root}" from "${upstream}" at "${displayRemoteAddress(source)}"?`,
-								`${commits} incoming ${commits === 1 ? 'commit' : 'commits'} · ${head.slice(0, 10)} → ${incoming.slice(0, 10)}`,
-								...changes,
-								'A completed Git update stays in place if you cancel the private-file review.',
-							].join('\n');
-							if (!(await ui.confirm(prompt, 'Update tracked source')))
-								throw new CancelledError('Cancelled before updating Git.');
-						}
-					: undefined,
-				() => lockWorkspace(registered.options),
-			),
-		);
-		registered.gitUpdated = result.status === 'updated';
-		registered.verifyRestore = async () => {
-			await verifySource();
-			await assertPullSnapshot(result, result.head, ui.signal);
-		};
-		if (ui.reviewSync) {
-			ui.info(
-				result.status === 'updated'
-					? `Updated ${result.branch} to ${result.head.slice(0, 10)}. This Git update stays in place.`
-					: result.status === 'ahead'
-						? `${result.branch} is ahead of ${result.upstream}. Your local commits are unchanged.`
-						: `${result.branch} is already up to date with ${result.upstream}.`,
+	return withVault(ui, options, async () => {
+		const registered = await activeProject(ui, options);
+		if (registered.remoteUrl === undefined) {
+			ui.warn('This project has no remote. Git source will not be updated; only library payload can be restored.');
+		} else {
+			const source = registered.remoteUrl;
+			const verifySource = async () => {
+				const current = await currentProjectConfig(registered);
+				await assertLibraryProjectPath(current, registered.context.libraryPath);
+				if ((await readRemoteMarker(registered.context.libraryPath)) !== source) {
+					throw new RepoLibError('The saved restore source changed. Review the Git update again.');
+				}
+				return current;
+			};
+			const result = await ui.busy('Checking the upstream branch', () =>
+				pullFastForward(
+					registered.context,
+					source,
+					ui.signal,
+					async () =>
+						getNestedProjects(await verifySource(), registered.context.relativePath).map(child => child.worktreePath),
+					ui.reviewSync
+						? async update => {
+								const {branch, upstream, head, incoming, commits, changes} = update;
+								const prompt = [
+									`Fast-forward "${branch}" in "${update.root}" from "${upstream}" at "${displayRemoteAddress(source)}"?`,
+									`${commits} incoming ${commits === 1 ? 'commit' : 'commits'} · ${head.slice(0, 10)} → ${incoming.slice(0, 10)}`,
+									...changes,
+									'A completed Git update stays in place if you cancel the private-file review.',
+								].join('\n');
+								if (!(await ui.confirm(prompt, 'Update tracked source')))
+									throw new CancelledError('Cancelled before updating Git.');
+							}
+						: undefined,
+					() => lockWorkspace(registered.options),
+				),
 			);
+			registered.gitUpdated = result.status === 'updated';
+			registered.verifyRestore = async () => {
+				await verifySource();
+				await assertPullSnapshot(result, result.head, ui.signal);
+			};
+			if (ui.reviewSync) {
+				ui.info(
+					result.status === 'updated'
+						? `Updated ${result.branch} to ${result.head.slice(0, 10)}. This Git update stays in place.`
+						: result.status === 'ahead'
+							? `${result.branch} is ahead of ${result.upstream}. Your local commits are unchanged.`
+							: `${result.branch} is already up to date with ${result.upstream}.`,
+				);
+			}
 		}
-	}
 
-	ui.signal?.throwIfAborted();
-	const {active, tracked} = await withProjectBoundaries(registered, ui.signal);
-	const {isTracked, files, removed, skipped, pending} = await scanForSync(ui, active, tracked);
-	const result = await syncCopies(ui, active, files, {direction: 'restore', isTracked, skipped}, pending);
+		ui.signal?.throwIfAborted();
+		const {active, tracked} = await withProjectBoundaries(registered, ui.signal);
+		const {isTracked, files, removed, skipped, pending} = await scanForSync(ui, active, tracked);
+		const result = await syncCopies(ui, active, files, {direction: 'restore', isTracked, skipped}, pending);
 
-	ui.signal?.throwIfAborted();
-	ui.success(
-		`Pull complete: ${result.copied.length} restored, ${removed.length} tracked ${removed.length === 1 ? 'entry' : 'entries'} removed from the library.`,
-	);
-	reportSkipped(ui, skipped);
-	return {...result, removed, skipped};
+		ui.signal?.throwIfAborted();
+		ui.success(
+			`Pull complete: ${result.copied.length} restored, ${removed.length} tracked ${removed.length === 1 ? 'entry' : 'entries'} removed from the library.`,
+		);
+		reportSkipped(ui, skipped);
+		return {...result, removed, skipped};
+	});
 }
 
 export async function listWorkflow(ui: WorkflowUi, options: WorkflowOptions = {}): Promise<string[]> {
@@ -2073,31 +3009,35 @@ export async function projectFilesWorkflow(
 	ui: WorkflowUi,
 	options: WorkflowOptions = {},
 ): Promise<{files: string[]; profile: ProfileView}> {
-	ui.signal?.throwIfAborted();
-	const {active, state: payload} = await profileProject(options, ui.signal);
-	const {context} = active;
-	const inspect = payloadInspector();
-	const types = await mapConcurrent(
-		payload.files,
-		METADATA_CONCURRENCY,
-		file => inspect(context.worktreePath, file),
-		ui.signal,
-	);
-	await assertLibraryProjectPath(await currentProjectConfig(active), context.libraryPath);
-	ui.signal?.throwIfAborted();
-	const visible = payload.files.filter((_, i) => types[i] !== 'nested-project');
-	if (visible.length === 0) {
-		ui.info('No payload files are stored for this project.');
-	} else {
-		for (const file of visible) {
-			ui.info(file);
+	return withVault(ui, options, async () => {
+		ui.signal?.throwIfAborted();
+		const {active, state: payload} = await profileProject(options, ui.signal);
+		const {context} = active;
+		const inspect = payloadInspector();
+		const types = await mapConcurrent(
+			payload.files,
+			METADATA_CONCURRENCY,
+			file => inspect(context.worktreePath, file),
+			ui.signal,
+		);
+		await assertLibraryProjectPath(await currentProjectConfig(active), context.libraryPath);
+		ui.signal?.throwIfAborted();
+		const visible = payload.files.filter((_, i) => types[i] !== 'nested-project');
+		if (visible.length === 0) {
+			ui.info('No payload files are stored for this project.');
+		} else {
+			for (const file of visible) {
+				ui.info(file);
+			}
 		}
-	}
-	return {files: visible, profile: visibleProfile(payload, new Set(visible))};
+		return {files: visible, profile: visibleProfile(payload, new Set(visible))};
+	});
 }
 
 export type FileCondition = 'same' | 'different' | 'missing' | 'tracked' | 'blocked' | 'unchecked';
 export interface StoredFile {
+	linked?: boolean;
+	linkChange?: LinkChange;
 	file: string;
 	condition: FileCondition;
 	storedBytes?: number;
@@ -2107,10 +3047,27 @@ export interface StoredFile {
 // Only compare the active view. Never register a checkout, discover additions,
 // read Git-tracked contents, fetch a remote or propose a mutation while browsing.
 export function inspectProjectWorkflow(ui: WorkflowUi, options: WorkflowOptions, full = false) {
-	return inspectProject(ui, options, full);
+	return withVault(ui, options, () => inspectProject(ui, options, full));
 }
 
 async function inspectProject(ui: WorkflowUi, options: WorkflowOptions, full: boolean, scan?: RepoLibConfig) {
+	const {rows, active, changes, state} = await inspectSavedFiles(ui, options, full, scan);
+	const allowed = new Set(rows.map(row => row.file));
+	return {
+		rows,
+		profile: visibleProfile(state, allowed),
+		// Retain the captured states in the main process. Contents are available only on explicit request.
+		read: scopedReader(reviewFileReader(active, [...changes.values()], {direction: 'restore'}), {ui, options}),
+	};
+}
+
+async function inspectSavedFiles(
+	ui: WorkflowUi,
+	options: WorkflowOptions,
+	full: boolean,
+	scan?: RepoLibConfig,
+	linkedFile?: string,
+) {
 	const tracked = new Set<string>();
 	const {active, state} = await profileProject(options, ui.signal, tracked, scan);
 	const {context} = active;
@@ -2123,8 +3080,21 @@ async function inspectProject(ui: WorkflowUi, options: WorkflowOptions, full: bo
 		return {file, condition: 'blocked'};
 	};
 	const inspect = payloadInspector();
+	const session = activeVault();
+	const linked = (file: string) =>
+		session &&
+		!fileLayer(state, file).profile &&
+		session.tree.linked(path.join(context.libraryPath, fromPortablePath(file)));
+	const candidates =
+		linkedFile === undefined
+			? state.files
+			: state.files.filter(file => (!linkedFile || file === linkedFile) && linked(file));
+	if (linkedFile && !candidates.length)
+		throw new RepoLibError(
+			'Choose a linked base file in this project. Private files and profile overrides stay separate.',
+		);
 	const inspected = await mapConcurrent(
-		state.files,
+		candidates,
 		scan ? METADATA_CONCURRENCY / COPY_PLAN_CONCURRENCY : METADATA_CONCURRENCY,
 		async (file): Promise<PlannedCopy | StoredFile | undefined> => {
 			try {
@@ -2145,9 +3115,10 @@ async function inspectProject(ui: WorkflowUi, options: WorkflowOptions, full: bo
 	);
 
 	// Allocate the automatic read budget in stable inventory order, before
-	// awaiting I/O. Missing files and different sizes consume no byte budget.
+	// awaiting I/O. For linked files, direction can require reading both
+	// sides even at different sizes. Charge the larger size to the budget.
 	let remaining = 32n * 1024n * 1024n;
-	const changes: PlannedCopy[] = [];
+	const changes = new Map<string, PlannedCopy>();
 	const compared = await mapConcurrent(
 		inspected,
 		scan ? 1 : COPY_PLAN_CONCURRENCY,
@@ -2159,17 +3130,42 @@ async function inspectProject(ui: WorkflowUi, options: WorkflowOptions, full: bo
 			const size = snapshot.source.size;
 			let condition: FileCondition = 'missing';
 			try {
+				const isLinked = linked(file);
+				let linkChange: LinkChange | undefined;
 				if (local) {
-					if (local.size !== size) condition = 'different';
-					else if (!full && size > remaining) condition = 'unchecked';
+					const cost = local.size > size ? local.size : size;
+					if (local.size !== size && !isLinked) condition = 'different';
+					else if (!full && cost > remaining) condition = local.size === size ? 'unchecked' : 'different';
 					else {
-						remaining -= size;
-						condition = (await filesEqual(source, destination, ui.signal, snapshot)) ? 'same' : 'different';
+						remaining -= cost;
+						if (isLinked && session) {
+							item.comparison = await compareLinked(
+								source,
+								snapshot.source,
+								destination,
+								local,
+								session.tree.lastMatch(source),
+								ui.signal,
+							);
+							linkChange = item.comparison.change;
+							condition = !linkChange || linkChange === 'match' ? 'same' : 'different';
+						} else condition = (await filesEqual(source, destination, ui.signal, snapshot)) ? 'same' : 'different';
 					}
-				}
+				} else if (isLinked) linkChange = 'incoming';
 				await assertCopyState(source, destination, snapshot);
-				if (condition === 'missing' || condition === 'different') changes.push(item);
-				return {file, condition, storedBytes: Number(size), ...(local && {localBytes: Number(local.size)})};
+				if (
+					condition === 'missing' ||
+					condition === 'different' ||
+					(linkedFile !== undefined && linkChange === 'match')
+				)
+					changes.set(file, item);
+				return {
+					file,
+					condition,
+					...(linkChange && {linkChange}),
+					storedBytes: Number(size),
+					...(local && {localBytes: Number(local.size)}),
+				};
 			} catch (error) {
 				return unavailable(file, error);
 			}
@@ -2180,14 +3176,11 @@ async function inspectProject(ui: WorkflowUi, options: WorkflowOptions, full: bo
 	else await assertLibraryProjectPath(await currentProjectConfig(active), context.libraryPath);
 	ui.signal?.throwIfAborted();
 	const rows = compared.filter((row): row is StoredFile => !!row);
-	const allowed = new Set(rows.map(row => row.file));
-	const profile = visibleProfile(state, allowed);
-	return {
-		rows,
-		profile,
-		// Retain the captured states in the main process. Contents are available only on explicit request.
-		read: reviewFileReader(active, changes, {direction: 'restore'}),
-	};
+	if (session)
+		for (const row of rows) {
+			if (!fileLayer(state, row.file).profile) row.linked = !!linked(row.file);
+		}
+	return {active, state, rows, changes};
 }
 
 function visibleProfile(state: Inventory, allowed: ReadonlySet<string>): ProfileView {
@@ -2226,46 +3219,55 @@ async function profileProject(
 // invalidates the batch before any of its filenames reach the window.
 export async function checkProjectsWorkflow(
 	ui: WorkflowUi,
-	expected: Pick<RepoLibConfig, 'libraryRoot' | 'worktreeRoot' | 'projects'>,
+	expected: Pick<RepoLibConfig, 'libraryRoot' | 'worktreeRoot' | 'projects' | 'vault'>,
 	checked: (project: string, result?: {rows: StoredFile[]; profile: string; profileId: string}) => void,
 	options: ConfigPathOptions & {selection?: readonly string[]} = {},
 ) {
-	const config = await loadConfig(options);
-	const {projects, worktreeRoot, libraryRoot} = config;
-	const changed = () => new RepoLibError('The workspace changed. Reload the library before checking again.');
-	if (
-		worktreeRoot !== expected.worktreeRoot ||
-		libraryRoot !== expected.libraryRoot ||
-		!isDeepStrictEqual(projects, expected.projects)
-	)
-		throw changed();
-	await assertConfiguredRootsExist(config);
-	const inspect = async (id: string) => {
-		try {
-			const cwd = projectPaths(config, id).worktreePath;
-			await assertSafePath(worktreeRoot, cwd, {allowRoot: true, allowMissing: false});
-			const selectedProject = {root: await canonicalizePath(cwd), worktreeRoot, libraryRoot};
-			const {rows, profile} = await inspectProject(ui, {...options, cwd, selectedProject}, false, config);
-			return {rows, profile: profile.current, profileId: profile.profiles.find(item => item.active)?.id ?? ''};
-		} catch {
-			ui.signal?.throwIfAborted();
-			return undefined;
+	return withVault(ui, options, async () => {
+		const config = await loadConfig(options);
+		const {projects, worktreeRoot, libraryRoot} = config;
+		const changed = () => new RepoLibError('The workspace changed. Reload the library before checking again.');
+		if (
+			worktreeRoot !== expected.worktreeRoot ||
+			libraryRoot !== expected.libraryRoot ||
+			!isDeepStrictEqual(config.vault, expected.vault) ||
+			!isDeepStrictEqual(projects, expected.projects)
+		)
+			throw changed();
+		await assertConfiguredRootsExist(config);
+		const inspect = async (id: string) => {
+			try {
+				const cwd = projectPaths(config, id).worktreePath;
+				await assertSafePath(worktreeRoot, cwd, {allowRoot: true, allowMissing: false});
+				const selectedProject = {
+					root: await canonicalizePath(cwd),
+					worktreeRoot,
+					libraryRoot,
+					...(config.vault && {vault: config.vault}),
+				};
+				const {rows, profile} = await inspectProject(ui, {...options, cwd, selectedProject}, false, config);
+				return {rows, profile: profile.current, profileId: profile.profiles.find(item => item.active)?.id ?? ''};
+			} catch {
+				ui.signal?.throwIfAborted();
+				return undefined;
+			}
+		};
+		const selected = options.selection ?? projects;
+		if (options.selection) {
+			const available = new Set(projects);
+			for (const id of selected) if (!available.delete(id)) throw changed();
 		}
-	};
-	const selected = options.selection ?? projects;
-	if (options.selection) {
-		const available = new Set(projects);
-		for (const id of selected) if (!available.delete(id)) throw changed();
-	}
-	for (let start = 0; start < selected.length; start += COPY_PLAN_CONCURRENCY) {
-		const group = selected.slice(start, start + COPY_PLAN_CONCURRENCY);
-		const results = await mapConcurrent(group, COPY_PLAN_CONCURRENCY, inspect, ui.signal);
-		if (!isDeepStrictEqual(config, await loadConfig(options))) throw changed();
-		for (const [index, id] of group.entries()) {
-			ui.signal?.throwIfAborted();
-			checked(id, results[index]);
+		for (let start = 0; start < selected.length; start += COPY_PLAN_CONCURRENCY) {
+			const group = selected.slice(start, start + COPY_PLAN_CONCURRENCY);
+			const results = await mapConcurrent(group, COPY_PLAN_CONCURRENCY, inspect, ui.signal);
+			if (!isDeepStrictEqual(config, await loadConfig(options))) throw changed();
+			await activeVault()?.checkFresh();
+			for (const [index, id] of group.entries()) {
+				ui.signal?.throwIfAborted();
+				checked(id, results[index]);
+			}
 		}
-	}
+	});
 }
 
 async function verifyProfileScope(
@@ -2340,6 +3342,21 @@ async function approveProfileChanges(
 		if (!after) (restoring ? plan.removeFromWorktree! : plan.removeFromLibrary).push(before.file);
 		else (before.state ? plan.replace : plan.create).push(before.file);
 	}
+	const session = activeVault();
+	if (session) {
+		await session.checkFresh();
+		const linked = changes.filter(({before, after}) =>
+			[before, after].some(item => item && item.root === active.context.libraryPath && session.tree.linked(item.path)),
+		);
+		if (linked.length) {
+			plan.linkedFiles = linked.map(({before}) => before.file);
+			plan.notice =
+				operation === 'share'
+					? 'Replacing a linked base file changes the saved version for every worktree that joined it. Other checkouts stay unchanged.'
+					: 'Linked base files stay linked. This change affects only the current workspace.';
+			if (!ui.reviewSync) ui.warn(plan.notice);
+		}
+	}
 	if (!ui.reviewSync) {
 		ui.warn(explanation);
 		for (const [action, paths] of [
@@ -2353,24 +3370,27 @@ async function approveProfileChanges(
 		await confirmOrCancel(ui, label + '?');
 		return;
 	}
-	const approved = await ui.reviewSync(plan, async (file, signal) => {
-		const change = entries.get(file);
-		if (!change) throw new RepoLibError('File is outside the current review.');
-		const {before, after} = change;
-		const check = async () => {
-			await verifyProfileScope(active, [file], signal);
-			for (const item of [before, after]) {
-				if (!item) continue;
-				if (item.root !== worktreePath) await assertLibraryProjectPath(active.config, item.root);
-				await verifyProfileFile(item);
-			}
-			signal.throwIfAborted();
-		};
-		await check();
-		const result = await previewContents(before.path, before.state, after?.path, after?.state, signal);
-		await check();
-		return result;
-	});
+	const approved = await ui.reviewSync(
+		plan,
+		scopedReader(async (file, signal) => {
+			const change = entries.get(file);
+			if (!change) throw new RepoLibError('File is outside the current review.');
+			const {before, after} = change;
+			const check = async () => {
+				await verifyProfileScope(active, [file], signal);
+				for (const item of [before, after]) {
+					if (!item) continue;
+					if (item.root !== worktreePath) await assertLibraryProjectPath(active.config, item.root);
+					await verifyProfileFile(item);
+				}
+				signal.throwIfAborted();
+			};
+			await check();
+			const result = await previewContents(before.path, before.state, after?.path, after?.state, signal);
+			await check();
+			return result;
+		}),
+	);
 	if (approved === false) throw new CancelledError('Cancelled before changing the profile or private files.');
 	if (approved !== true && !isReviewSelection(plan, approved))
 		throw new RepoLibError('Review the entire profile change before applying it.');
@@ -2508,6 +3528,7 @@ async function createProfile(
 	const store = path.join(config.libraryRoot, PROFILE_DIRECTORY);
 	const root = profileRoot(config, entry);
 	await assertLibraryProjectPath(config, root);
+	const session = activeVault();
 	if (!config.profiles && (await getPathType(store)) !== 'missing')
 		throw new RepoLibError(
 			'The reserved profile directory already exists. Preserve it and check the configuration before creating a profile.',
@@ -2558,23 +3579,30 @@ async function createProfile(
 		);
 	}
 	ui.signal?.throwIfAborted();
-	if (!config.profiles) await mkdir(store, {mode: 0o700});
+	if (!config.profiles) await libraryMkdir(store, {mode: 0o700});
 	else if ((await getPathType(store)) !== 'directory')
 		throw new RepoLibError('The profile directory is unavailable. Restore it before continuing.');
 	const container = path.join(store, entry.id);
-	await mkdir(container, {mode: 0o700});
+	await libraryMkdir(container, {mode: 0o700});
 	try {
-		await mkdir(root, {recursive: true, mode: 0o700});
+		await libraryMkdir(root, {recursive: true, mode: 0o700});
 		for (const {before, after} of changes) {
 			ui.signal?.throwIfAborted();
 			await verifyProfileScope(active, [before.file], ui.signal);
 			await assertLibraryProjectPath(config, root);
-			await writeProfileFile(config.libraryRoot, before, after);
+			if (session && after) {
+				await verifyProfileFile(after);
+				for await (const bytes of libraryRead(after.path, ui.signal, after.state ?? undefined)) bytes.fill(0);
+				session.tree.duplicateOverride(after.path, before.path);
+			} else await writeProfileFile(config.libraryRoot, before, after, ui.signal);
 		}
 		await verifyProfileScope(active, files, ui.signal);
 		ui.signal?.throwIfAborted();
+		session?.tree.stageProfile(entry.id, profileRegistration(options, config));
+		await _lock.commit();
 		await saveConfig({...config, schemaVersion: 2, profiles: [...(config.profiles ?? []), entry]}, options, config);
 	} catch (error) {
+		if (config.vault) throw error;
 		// Never recursively remove a directory into which a different process may have written.
 		try {
 			await assertLibraryProjectPath(config, root);
@@ -2620,7 +3648,12 @@ async function changeFileScope(
 		);
 		await using _lock = await lockWorkspace(active.options);
 		await verify();
-		await writeProfileFile(config.libraryRoot, own, source);
+		await writeProfileFile(config.libraryRoot, own, source, ui.signal);
+		// A private override takes ownership of this checkout. Do not treat a
+		// future return to the base as a continuation of the previous edit.
+		const tree = activeVault()?.tree;
+		if (tree?.linked(shared.path)) tree.rememberMatch(shared.path, undefined);
+		await _lock.commit();
 		ui.success(`“${file}” now has its own version in “${profile.name}”.`);
 		return;
 	}
@@ -2643,17 +3676,26 @@ async function changeFileScope(
 		await using _lock = await lockWorkspace(active.options);
 		await verify();
 		if (!shared.state) await checkProfilePath(active, file, {root: context.libraryPath});
-		if (!same) await writeProfileFile(config.libraryRoot, shared, own);
+		if (!same) await writeProfileFile(config.libraryRoot, shared, own, ui.signal);
 		try {
 			await verifyProfileScope(active, [file], ui.signal);
 			const published = await inspectProfileFile(context.libraryPath, file);
 			if (!(await matches(published, own, ui.signal)))
 				throw new RepoLibError('The shared copy changed during publication.');
 			await verifyProfileFile(published);
+			const tree = activeVault()?.tree;
+			if (tree?.linked(published.path)) {
+				await verifyProfileFile(local);
+				tree.rememberMatch(
+					published.path,
+					local.state ? await fileDigest(published.path, published.state!, ui.signal) : undefined,
+				);
+			}
 			await assertLayer(config, state.primary);
-			await writeProfileFile(config.libraryRoot, own);
+			await writeProfileFile(config.libraryRoot, own, undefined, ui.signal);
+			await _lock.commit();
 		} catch (error) {
-			ui.warn('The shared copy was saved. The profile copy may still exist. Inspect both versions.');
+			if (!config.vault) ui.warn('The shared copy was saved. The profile copy may still exist. Inspect both versions.');
 			throw error;
 		}
 		ui.success(`“${file}” is shared. Other profiles with overrides keep their own versions.`);
@@ -2681,7 +3723,16 @@ async function changeFileScope(
 			await verifyProfileScope(active, [file], ui.signal);
 			await verifyProfileFile(shared);
 			await assertLayer(config, state.primary);
-			await writeProfileFile(config.libraryRoot, own);
+			const session = activeVault();
+			const remove = async () => {
+				if (session?.tree.linked(shared.path)) {
+					if (!restore) await verifyProfileFile(local);
+					session.tree.rememberMatch(shared.path, await fileDigest(shared.path, shared.state!, ui.signal));
+				}
+				await writeProfileFile(config.libraryRoot, own, undefined, ui.signal);
+			};
+			if (session) await session.commitReset(config, active.options, remove);
+			else await remove();
 		},
 		ui.signal,
 	);
@@ -2689,79 +3740,83 @@ async function changeFileScope(
 }
 
 export async function profileWorkflow(ui: WorkflowUi, request: ProfileRequest, options: WorkflowOptions = {}) {
-	if (!isProfileRequest(request)) throw new RepoLibError('Invalid profile operation.');
-	const {active, state} = await profileProject(options, ui.signal);
-	const {config} = active;
-	const {action, target} = request;
-	const all = state.view.profiles;
-	const selected = all.find(item => item.name === target);
-	if (action === 'list') {
-		await currentProjectConfig(active);
-		ui.signal?.throwIfAborted();
-		ui.info(`${state.primary.profile ? ' ' : '*'} Shared`);
-		for (const profile of all)
-			ui.info(`${profile.active ? '*' : ' '} ${profile.name}${profile.archived ? ' (archived)' : ''}`);
-		return;
-	}
-	if (action === 'switch') {
-		if (target !== SHARED && (!selected || selected.archived))
-			throw new RepoLibError('Choose an available profile in this project.');
-		return switchProfile(ui, active, state, selected);
-	}
-	if (action === 'customize' || action === 'share' || action === 'reset')
-		return changeFileScope(ui, active, state, action, target ?? '');
-	const newName = async () => {
-		const name = normalizeProfileName(
-			request.name ??
-				(await ui.text('Profile name', 'e.g. Staging', {
-					initial: action === 'rename' ? (target ?? '') : '',
-					detail:
-						'Choose a name of up to 48 characters. Shared and existing names, including archived profiles, are reserved.',
-				})),
-		);
-		if (all.some(item => item.name.toLowerCase() === name.toLowerCase() && !(action === 'rename' && item === selected)))
-			throw new RepoLibError('A profile with this name already exists here. Check archived profiles too.');
-		return name;
-	};
-	if (action === 'create' || action === 'duplicate')
-		return createProfile(ui, active, state, await newName(), action === 'duplicate');
-	if (!selected) throw new RepoLibError('Choose a profile from this project.');
-	if (action === 'rename') {
-		const name = await newName();
-		if (name === selected.name) {
-			ui.info('The profile name is unchanged.');
+	return withVault(ui, options, async () => {
+		if (!isProfileRequest(request)) throw new RepoLibError('Invalid profile operation.');
+		const {active, state} = await profileProject(options, ui.signal);
+		const {config} = active;
+		const {action, target} = request;
+		const all = state.view.profiles;
+		const selected = all.find(item => item.name === target);
+		if (action === 'list') {
+			await currentProjectConfig(active);
+			ui.signal?.throwIfAborted();
+			ui.info(`${state.primary.profile ? ' ' : '*'} Shared`);
+			for (const profile of all)
+				ui.info(`${profile.active ? '*' : ' '} ${profile.name}${profile.archived ? ' (archived)' : ''}`);
 			return;
 		}
-		await confirmOrCancel(
-			ui,
-			`Rename “${selected.name}” to “${name}”? No files will move or change.`,
-			'Rename profile',
-		);
-		await saveProfile({...selected, name});
-		ui.success(`Renamed the profile to “${name}”.`);
-	} else {
-		const archive = action === 'archive';
-		if (selected.active) throw new RepoLibError('Switch to a different profile before archiving this one.');
-		if (archive === selected.archived) throw new RepoLibError('This profile is already in that state.');
-		const verb = archive ? 'Archive' : 'Unarchive';
-		await confirmOrCancel(
-			ui,
-			`${verb} “${selected.name}”? All saved files stay in the library. You can reverse this later. Git tracking cleanup still applies.`,
-			verb + ' profile',
-		);
-		await saveProfile({...selected, archived: archive});
-		ui.success(`${verb}d “${selected.name}”. No files changed.`);
-	}
-	async function saveProfile(changed: ProjectProfile) {
-		await using _lock = await lockWorkspace(active.options);
-		await verifyProfileScope(active, [], ui.signal);
-		ui.signal?.throwIfAborted();
-		await saveConfig(
-			{...config, profiles: config.profiles!.map(item => (item.id === changed.id ? changed : item))},
-			options,
-			config,
-		);
-	}
+		if (action === 'switch') {
+			if (target !== SHARED && (!selected || selected.archived))
+				throw new RepoLibError('Choose an available profile in this project.');
+			return switchProfile(ui, active, state, selected);
+		}
+		if (action === 'customize' || action === 'share' || action === 'reset')
+			return changeFileScope(ui, active, state, action, target ?? '');
+		const newName = async () => {
+			const name = normalizeProfileName(
+				request.name ??
+					(await ui.text('Profile name', 'e.g. Staging', {
+						initial: action === 'rename' ? (target ?? '') : '',
+						detail:
+							'Choose a name of up to 48 characters. Shared and existing names, including archived profiles, are reserved.',
+					})),
+			);
+			if (
+				all.some(item => item.name.toLowerCase() === name.toLowerCase() && !(action === 'rename' && item === selected))
+			)
+				throw new RepoLibError('A profile with this name already exists here. Check archived profiles too.');
+			return name;
+		};
+		if (action === 'create' || action === 'duplicate')
+			return createProfile(ui, active, state, await newName(), action === 'duplicate');
+		if (!selected) throw new RepoLibError('Choose a profile from this project.');
+		if (action === 'rename') {
+			const name = await newName();
+			if (name === selected.name) {
+				ui.info('The profile name is unchanged.');
+				return;
+			}
+			await confirmOrCancel(
+				ui,
+				`Rename “${selected.name}” to “${name}”? No files will move or change.`,
+				'Rename profile',
+			);
+			await saveProfile({...selected, name});
+			ui.success(`Renamed the profile to “${name}”.`);
+		} else {
+			const archive = action === 'archive';
+			if (selected.active) throw new RepoLibError('Switch to a different profile before archiving this one.');
+			if (archive === selected.archived) throw new RepoLibError('This profile is already in that state.');
+			const verb = archive ? 'Archive' : 'Unarchive';
+			await confirmOrCancel(
+				ui,
+				`${verb} “${selected.name}”? All saved files stay in the library. You can reverse this later. Git tracking cleanup still applies.`,
+				verb + ' profile',
+			);
+			await saveProfile({...selected, archived: archive});
+			ui.success(`${verb}d “${selected.name}”. No files changed.`);
+		}
+		async function saveProfile(changed: ProjectProfile) {
+			await using _lock = await lockWorkspace(active.options);
+			await verifyProfileScope(active, [], ui.signal);
+			ui.signal?.throwIfAborted();
+			await saveConfig(
+				{...config, profiles: config.profiles!.map(item => (item.id === changed.id ? changed : item))},
+				options,
+				config,
+			);
+		}
+	});
 }
 
 const transferCount = (n: number, noun: string) => `${n} ${noun}${n === 1 ? '' : 's'}`;
@@ -2874,7 +3929,7 @@ export async function transferWorkflow(
 	ui: WorkflowUi,
 	mode: 'export' | 'import',
 	options: WorkflowOptions = {},
-	expected?: Pick<RepoLibConfig, 'libraryRoot' | 'worktreeRoot'> | null,
+	expected?: Pick<RepoLibConfig, 'libraryRoot' | 'worktreeRoot' | 'vault'> | null,
 	addition?: WorkspaceAddition,
 ) {
 	const importing = mode === 'import';
@@ -2887,11 +3942,17 @@ export async function transferWorkflow(
 		previous = null;
 	}
 	const selected = previous && activeConfig(previous);
+	if (selected?.vault && !addition)
+		throw new RepoLibError(
+			'Use "repo-lib vault backup" or "repo-lib vault recover" for encrypted libraries. Plaintext transfer is disabled.',
+		);
 	if (addition && (!importing || !isDeepStrictEqual(addition.previous, previous)))
 		throw new RepoLibError('The workspace list changed. Reload before importing.');
 	if (
 		expected !== undefined &&
-		(selected?.libraryRoot !== expected?.libraryRoot || selected?.worktreeRoot !== expected?.worktreeRoot)
+		(selected?.libraryRoot !== expected?.libraryRoot ||
+			selected?.worktreeRoot !== expected?.worktreeRoot ||
+			!isDeepStrictEqual(selected?.vault, expected?.vault))
 	)
 		throw new RepoLibError('The workspace changed. Reload before transferring data.');
 	const cwd = await withCwd(options);

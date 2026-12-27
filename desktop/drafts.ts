@@ -94,6 +94,7 @@ export class FormDrafts {
 		const data = this.saved;
 		if (
 			!data ||
+			workspace?.locked ||
 			data.workspace !== (workspace?.key ?? this.store.setupKey) ||
 			data.active !== draftScope(workspace, data)
 		)
@@ -103,7 +104,7 @@ export class FormDrafts {
 	begin(command: unknown, workspace: Workspace | null, project: unknown, request: unknown, recover = false) {
 		this.interrupted = false;
 		this.visited.clear();
-		const draft = form(command, project, request);
+		const draft = workspace?.locked ? undefined : form(command, project, request);
 		if (recover) {
 			if (!draft || JSON.stringify(draft) !== JSON.stringify(this.summary(workspace))) throw new Error(changed);
 			this.working = this.saved;
@@ -120,6 +121,13 @@ export class FormDrafts {
 	}
 	prompt(prompt: Prompt) {
 		this.field = undefined;
+		// Setup can switch from an ordinary form to encrypted library creation.
+		// Never attach a passphrase to a draft or reopen a passphrase step.
+		if (prompt.kind === 'secret') {
+			if (this.working && this.saved === this.working) void this.clear();
+			this.working = undefined;
+			return;
+		}
 		if (!this.working || prompt.kind !== 'text') return;
 		this.field = {id: prompt.id, label: prompt.message};
 		this.visited.add(prompt.message);
@@ -150,6 +158,11 @@ export class FormDrafts {
 	interrupt() {
 		this.interrupted = true;
 		this.field = undefined;
+	}
+	lock(workspace: Workspace) {
+		this.interrupt();
+		this.working = undefined;
+		if (this.saved?.workspace === workspace.key) void this.clear();
 	}
 	finish(outcome: Outcome) {
 		if (this.saved && this.working === this.saved) {

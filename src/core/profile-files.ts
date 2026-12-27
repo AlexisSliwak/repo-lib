@@ -1,5 +1,6 @@
 import path from 'node:path';
-import {rm} from 'node:fs/promises';
+import {finishWorktreeWrite} from './vault-context.js';
+import {libraryRemove} from './vault-io.js';
 import {RepoLibError, errorMessage} from './errors.js';
 import {mapConcurrent} from './concurrency.js';
 import {
@@ -60,7 +61,13 @@ export async function matches(first: ProfileFile, second: ProfileFile, signal?: 
 	);
 }
 
-export async function writeProfileFile(libraryRoot: string, before: ProfileFile, after?: ProfileFile) {
+export async function writeProfileFile(
+	libraryRoot: string,
+	before: ProfileFile,
+	after?: ProfileFile,
+	signal?: AbortSignal,
+) {
+	signal?.throwIfAborted();
 	if (after) {
 		if (!after.state) throw new RepoLibError(`The saved version of “${after.file}” is missing.`);
 		await copyFileAtomic(
@@ -69,11 +76,12 @@ export async function writeProfileFile(libraryRoot: string, before: ProfileFile,
 			before.root,
 			{source: after.state, destination: before.state},
 			after.root,
-			{libraryRoot},
+			{libraryRoot, signal},
 		);
 	} else {
 		await verifyProfileFile(before);
-		if (before.state) await rm(before.path);
+		signal?.throwIfAborted();
+		if (before.state) await libraryRemove(before.path);
 	}
 }
 
@@ -95,10 +103,10 @@ export async function applyProfileSwitch(
 			if (before.state && !previous?.state) throw new RepoLibError(`No recoverable copy for “${before.file}”.`);
 			if (previous) await verifyProfileFile(previous);
 			signal?.throwIfAborted();
-			await writeProfileFile(libraryRoot, before, after);
+			await writeProfileFile(libraryRoot, before, after, signal);
 			publishing = before.file;
 			const snapshot = await inspectProfileFile(before.root, before.file);
-			if (after ? !(await matches(snapshot, after)) : snapshot.state)
+			if (after ? !(await finishWorktreeWrite(() => matches(snapshot, after))) : snapshot.state)
 				throw new RepoLibError(`“${before.file}” changed during the switch.`);
 			published.push({snapshot, original: before.state ? previous : undefined});
 			publishing = undefined;
@@ -114,7 +122,7 @@ export async function applyProfileSwitch(
 		for (const {snapshot, original} of published.reverse()) {
 			try {
 				await check(snapshot.file, true);
-				await writeProfileFile(libraryRoot, snapshot, original);
+				await finishWorktreeWrite(() => writeProfileFile(libraryRoot, snapshot, original));
 			} catch {
 				inspect.push(snapshot.file);
 			}

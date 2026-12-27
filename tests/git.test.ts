@@ -127,6 +127,21 @@ describe('repository inspection', () => {
 		expect(process.env.GIT_DIR).toBe(path.join(other, '.git'));
 	});
 
+	it.each(['REPO_LIB_KEY_FILE', 'Repo_Lib_Key_File'])('keeps %s out of Git subprocesses', async name => {
+		const root = await tempDirectory('private-environment');
+		await initializeRepository(root);
+		const synthetic = path.join(root, 'synthetic-key');
+		vi.stubEnv(name, synthetic);
+		// --config-env fails if the named variable was absent in the Git process.
+		const args = [`--config-env=repoLibTest.key=${name}`, 'config', '--get', 'repoLibTest.key'];
+		for (const location of [root, {gitRoot: root}]) {
+			const result = await runGit(location, args, {allowExitCodes: [0, 128]});
+			expect(result.exitCode).toBe(128);
+			expect(result.stdout).toHaveLength(0);
+		}
+		expect(process.env[name]).toBe(synthetic);
+	});
+
 	it('finds and canonicalizes the root from a nested directory', async () => {
 		const root = await tempDirectory('root with spaces');
 		await initializeRepository(root);

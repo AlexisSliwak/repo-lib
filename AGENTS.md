@@ -1,7 +1,7 @@
 # Project goal
 
 `repo-lib` preserves private, machine-local, untracked project files in a separate
-plaintext library and restores them beside source managed by Git. Prioritize
+encrypted or legacy plaintext library and restores them beside source managed by Git. Prioritize
 preventing data loss and accidental secret exposure over sync convenience. The
 library is not a tracked-source backup or a secret manager; never commit or
 publish real library payload. See [README.md](README.md) for command semantics.
@@ -12,14 +12,38 @@ publish real library payload. See [README.md](README.md) for command semantics.
   relative paths. Keep canonical roots non-overlapping and operations inside the
   intended project. Never traverse symlinks, junctions, `.git`, or nested project
   boundaries, including submodules and linked worktrees.
-- A **workspace** pairs one worktree and library. Keep all roots disjoint,
-  including archived pairs. The CLI and desktop share the active selection.
+- A **workspace** pairs one worktree with a library view. Keep all roots
+  disjoint, including archived pairs, except for the exact same encrypted
+  library path and vault ID with distinct member IDs. The CLI and desktop share the active selection.
   Ask before converting a single configuration to a list. Preserve other
   workspaces on every write and export only the active pair. Switching changes
   selection without syncing files. Invalidate old reviews and private results
   even when the new workspace has the same project names. Check registered
   and resolved roots, configuration and lock before writing. A disconnected
   drive must allow listing and switching to an available workspace.
+- Default to encrypted setup. Convert plaintext only by reviewed, verified
+  copy to a new destination. Preserve the original. Keep credentials and
+  private results out of configuration, logs, Git, arguments and drafts.
+  Protect automation files outside all registered roots. Keep the key cache
+  in the main process and invalidate stale operations on lock or selection
+  changes. A passphrase unlocks the entire vault. A worktree starts private.
+  Only a reviewed share and join link a saved base file. Never auto-join,
+  overwrite a private slot or link profile overrides and restore addresses.
+  Detach keeps the current bytes. Tracked cleanup removes only that binding.
+  Keep ordinary files in checkouts. Linked sync reviews both directions
+  against the member's own encrypted last match. Never infer a winner from
+  timestamps, propagate deletion, update Git or write to another checkout.
+  Leave conflicts and unknown differences for a single-file choice and
+  fresh approval. Report native restores even if vault publication fails.
+- Use `src/core/vault-io.ts` for logical library operations. Keep physical
+  checks outside the virtual view. Do not read a live SQLite database via
+  unrelated file descriptors. Scope each session to its async operation.
+  Finish review before taking the configuration lock, then acquire one
+  database writer. Recheck the sealed snapshot, roots, membership, selection,
+  Git and file state. Publish ciphertext, references and a fresh seal together.
+  Reject stale approvals. Keep enrollment and profile registration recoverable
+  if the configuration save fails. Git, checkout and config writes have
+  separate recovery rules. See [the verified protocol](verification/vault-protocol.md).
 - **Tracked** means present in the Git index, including staged additions and
   indexed files missing from disk. Check native case aliases even on POSIX.
   Reserve metadata segments in every letter case. Never copy tracked files as payload.
@@ -44,7 +68,9 @@ publish real library payload. See [README.md](README.md) for command semantics.
   the index and saved versions again, update the selection last and report
   failed recovery.
   Review tracked cleanup by scope, including inactive and archived copies.
-- A backup contains plaintext. Review the projects, restore addresses and
+- Use encrypted backups for encrypted workspaces. Include only the active
+  member and turn links into independent copies. Never silently export
+  plaintext. Legacy backups contain plaintext. Review the projects, restore addresses and
   destination. Include shared, inactive and archived copies. Check the matching
   Git indexes and verify contents before activating a separate imported library.
   Preserve the former configuration and library. Never restore into a checkout
@@ -101,7 +127,8 @@ publish real library payload. See [README.md](README.md) for command semantics.
   Protect unfinished work and the running copy. Block releases that erase
   desktop state or cannot read the workspace. Check compatibility before
   delivery and revalidate postponed installs before launch. Require explicit
-  workspace list support in release metadata and the installed app. A saved
+  workspace list support in release metadata and the installed app. Require
+  `repo-lib-vaults-1` support in both for encrypted configurations. A saved
   path alone never authorizes launching another program.
 - Keep Git execution shell-free and file replacement in the shared safety
   helpers. Preserve portable path handling and Windows behavior. Keep workflow
@@ -141,6 +168,10 @@ details. Use [tests/helpers.ts](tests/helpers.ts) for isolated real Git reposito
 local bare remotes, and temporary configuration; never test against personal
 libraries. Exercise relevant traversal, tracked/ignored, nested-project,
 overwrite, cancellation, and partial-failure cases.
+
+When changing vault behavior, check the protocol against the implementation
+and run `bash verification/check.sh` with Node and Z3. Cover concurrent
+clients, interrupted publication and uncommitted reads with isolated databases.
 
 Before committing, run new and relevant existing tests and all required checks
 from the repository root: `pnpm run typecheck`, `pnpm test`, `pnpm run coverage`,

@@ -19,8 +19,9 @@ import {
 	installation as reopenInstallation,
 	installRelease,
 	safeInstallParent,
+	type WorkspaceBuild,
 } from './installer.js';
-import {canUpdate, desktopIncompatibility, latestRelease, repository, UpdateError} from './releases.js';
+import {canUpdate, desktopIncompatibility, latestRelease, repository, UpdateError, vaultFormat} from './releases.js';
 import {FormDrafts} from './drafts.js';
 import {Updater} from './updater.js';
 import {DesktopStore, diagnosticText} from './state.js';
@@ -51,14 +52,16 @@ async function workspaceConfig() {
 	if (file) await assertCanonicalConfig(activeConfig(file));
 	return file;
 }
-async function compatibleWorkspace(build: {version: string; workspaceFormat?: unknown}) {
+async function compatibleWorkspace(build: WorkspaceBuild) {
 	const incompatible = desktopIncompatibility(build.version);
 	if (incompatible) throw new UpdateError(incompatible);
 	const config = await workspaceConfig();
 	if (!canOpenWorkspace(config, build))
 		throw new UpdateError(
 			config && 'workspaces' in config
-				? 'This build cannot confirm support for your workspace list. Keep this copy or choose a newer release.'
+				? config.format === vaultFormat
+					? 'This build cannot confirm support for encrypted libraries. Keep this copy or choose a compatible release.'
+					: 'This build cannot confirm support for your workspace list. Keep this copy or choose a newer release.'
 				: 'This build cannot read your profiles. Keep using this copy or choose a release that supports version 2 workspaces.',
 		);
 	return config;
@@ -141,7 +144,7 @@ export async function startServices(
 	if (previous && canUpdate(version, previous.version)) {
 		installation = reopenInstallation(previous);
 		restored = true;
-		updater.installed(previous.version);
+		updater.installed(previous);
 	} else if (previous) await store.rememberInstallation(null);
 	void store.note('launch', 'completed');
 	updater.configure(store.preferences);
@@ -373,7 +376,7 @@ export async function startServices(
 		}
 		installation = candidate;
 		restored = false;
-		updater.installed(installation.version);
+		updater.installed(installation);
 		await store.rememberInstallation(installation);
 		if (store.current.warning)
 			ui.warn('Keep the installation folder. Restart will only be available from this window.');

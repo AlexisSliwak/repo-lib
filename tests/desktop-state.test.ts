@@ -5,7 +5,7 @@ import {it, expect, vi} from 'vitest';
 import * as atomic from '../src/core/atomic-file.js';
 import {createSandbox, linkDirectory} from './helpers.js';
 import {checkPreferences, defaults, resumeProject, reviewFor, shortcutFor} from '../desktop/preferences.js';
-import {DesktopStore, diagnosticText, windowFrame, workspaceWithKeys} from '../desktop/state.js';
+import {DesktopStore, diagnosticText, draftScope, windowFrame, workspaceWithKeys} from '../desktop/state.js';
 
 const config = {
 	schemaVersion: 1 as const,
@@ -103,6 +103,44 @@ it('retains the original keys on reload, updates profiles and follows names thro
 		const switched = workspaceWithKeys({...config, ...other}, again);
 		expect(switched.projectKeys[0]).not.toBe(session.project);
 		expect(resumeProject(switched, session)).toBeUndefined();
+	}
+});
+
+it('keeps sessions, project keys and workspace drafts bound to the same vault and member', () => {
+	const vault = {id: 'a'.repeat(32), member: '1'.repeat(32)};
+	const replacement = '2'.repeat(32);
+	const local = {
+		name: 'Local',
+		archived: false,
+		config: {...config, worktreeRoot: '/elsewhere', libraryRoot: '/other'},
+	};
+	const file = (binding: typeof vault, active = 'Linked') => ({
+		format: 'repo-lib-vaults-1' as const,
+		active,
+		workspaces: [local, {name: 'Linked', archived: false, config: {...config, vault: binding}}],
+	});
+	const linked = workspaceWithKeys(file(vault), current);
+	expect(linked).toMatchObject({vaultRegistry: true, multiWorkspace: true, vault});
+	expect(linked.key).not.toBe(current.key);
+	expect(workspaceWithKeys(file({...vault}), linked).projectKeys).toBe(linked.projectKeys);
+	const stored = {...session, workspace: linked.key, project: linked.projectKeys[0]!};
+	expect(resumeProject(linked, stored)?.project).toBe(config.projects[0]);
+	const rename = {command: 'workspace' as const, request: {workspace: 'rename' as const, target: 'Linked'}};
+	const plain = workspaceWithKeys(file(vault, 'Local'));
+	expect(plain.vaultRegistry).toBe(true);
+	expect(plain.vault).toBeUndefined();
+	expect(plain.key).toBe(workspaceWithKeys(local.config).key);
+	const originalScope = draftScope(plain, rename);
+	expect(originalScope).toBe(linked.key);
+	for (const binding of [
+		{...vault, member: replacement},
+		{...vault, id: replacement},
+	]) {
+		const changed = workspaceWithKeys(file(binding), linked);
+		expect(changed.key).not.toBe(linked.key);
+		expect(changed.projectKeys[0]).not.toBe(linked.projectKeys[0]);
+		expect(resumeProject(changed, stored)).toBeUndefined();
+		expect(draftScope(workspaceWithKeys(file(binding, 'Local')), rename)).not.toBe(originalScope);
 	}
 });
 
@@ -574,6 +612,38 @@ it('retains supported workspace compatibility on a postponed install and rejects
 	expect(cleared.pendingInstall).toBeNull();
 	for (const workspaceFormat of [null, true, 'repo-lib-workspaces-2', '']) {
 		await writeFile(file, JSON.stringify({...data, pendingInstall: {...receipt, workspaceFormat}}));
+		const unsupported = new DesktopStore(box.root, box);
+		await unsupported.load();
+		expect(unsupported.pendingInstall).toBeNull();
+	}
+});
+
+it('preserves both capabilities on a postponed vault update and refuses partial or malformed claims', async () => {
+	await using box = await createSandbox();
+	const file = path.join(box.root, 'repo-lib-desktop.json');
+	const receipt = {
+		version: '1.2.3',
+		directory: path.join(box.root, 'Repo Lib 1.2.3-X7KsrY'),
+		stamp: 'a'.repeat(64),
+		workspaceFormat: 'repo-lib-workspaces-1' as const,
+		vaultFormat: 'repo-lib-vaults-1' as const,
+	};
+	const store = new DesktopStore(box.root, box);
+	await store.rememberInstallation(receipt);
+	await store.reset();
+	const data = JSON.parse(await readFile(file, 'utf8'));
+	expect(data.pendingInstall).toEqual(receipt);
+	const next = new DesktopStore(box.root, box);
+	await next.load();
+	expect(next.pendingInstall).toEqual(receipt);
+	for (const invalid of [
+		{workspaceFormat: undefined},
+		{vaultFormat: null},
+		{vaultFormat: true},
+		{vaultFormat: 'repo-lib-vaults-2'},
+		{vaultFormat: ['repo-lib-vaults-1']},
+	]) {
+		await writeFile(file, JSON.stringify({...data, pendingInstall: {...receipt, ...invalid}}));
 		const unsupported = new DesktopStore(box.root, box);
 		await unsupported.load();
 		expect(unsupported.pendingInstall).toBeNull();

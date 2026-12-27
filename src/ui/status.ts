@@ -21,20 +21,45 @@ export function statusReport(rows: readonly StoredFile[], profile: Pick<ProfileV
 	};
 	const overrides = new Set(profile.overrides);
 	// Only expose the effective paths and their scope, never the profile registry or a preview reader.
-	const files = rows.map(({file, condition}) => {
+	const files = rows.map(({file, condition, linked, linkChange}) => {
 		counts[condition]++;
-		return {file, condition, scope: overrides.has(file) ? 'profile' : 'shared'} as const;
+		return {
+			file,
+			condition,
+			...(linked !== undefined && {linked}),
+			...(linked && linkChange && {linkChange}),
+			scope: overrides.has(file) ? 'profile' : 'shared',
+		} as const;
 	});
 	return {profile: profile.current, counts, files};
 }
 
 export function showStatus(ui: WorkflowUi, {profile, counts, files}: ReturnType<typeof statusReport>) {
-	const label = `Profile ${profile}`;
+	const encrypted = files.some(file => file.linked !== undefined);
+	const label = profile === SHARED && encrypted ? 'Base profile' : `Profile ${profile}`;
 	if (!files.length) {
 		ui.info(`${label} · No saved files. Use repo-lib add <path> to save an untracked file.`);
 		return;
 	}
 	const summary = `${label} · ${files.length} saved ${files.length === 1 ? 'file' : 'files'} · ${counts.same} in sync`;
+	const changes = {
+		local: 'Local edit',
+		incoming: 'Incoming',
+		conflict: 'Both changed',
+		unknown: 'No previous match',
+		match: 'Matching copies',
+	};
+	const links = files
+		.filter(file => file.linked)
+		.map(file => terminalJson(file.file) + (file.linkChange ? ' · ' + changes[file.linkChange] : ''));
+	if (links.length)
+		ui.info(
+			'Linked across worktrees (' +
+				links.length +
+				')\n' +
+				links.join('\n') +
+				'\nReview with repo-lib vault sync. Choose one file to resolve a conflict.',
+		);
 	if (counts.same === files.length) ui.success(summary);
 	else ui.info(summary);
 	for (const [condition, title, guidance] of groups) {
@@ -42,8 +67,9 @@ export function showStatus(ui: WorkflowUi, {profile, counts, files}: ReturnType<
 		ui.warn(`${title} (${counts[condition]}) · ${guidance}`);
 		for (const row of files) {
 			if (row.condition !== condition) continue;
-			const scope = row.scope === 'shared' ? SHARED : profile;
-			ui.info(`  ${terminalJson(row.file)}${profile === SHARED ? '' : `  [${scope}]`}`);
+			const scope =
+				row.linked !== undefined ? (row.linked ? 'Linked' : 'Private') : row.scope === 'shared' ? SHARED : profile;
+			ui.info(`  ${terminalJson(row.file)}${profile === SHARED && row.linked === undefined ? '' : `  [${scope}]`}`);
 		}
 	}
 }

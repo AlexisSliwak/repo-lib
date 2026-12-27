@@ -1,5 +1,5 @@
 import {parseArgs} from 'node:util';
-import {profileActions, type ProfileRequest, type WorkspaceRequest} from './requests.js';
+import {profileActions, type ProfileRequest, type VaultRequest, type WorkspaceRequest} from './requests.js';
 import {UsageError} from './errors.js';
 
 export type CliCommand =
@@ -13,6 +13,7 @@ export type CliCommand =
 	| {name: 'add'; paths: string[]}
 	| {name: 'list'}
 	| {name: 'status'; full: boolean; json: boolean}
+	| {name: 'vault'; request: VaultRequest}
 	| {name: 'workspace'; request: WorkspaceRequest}
 	| {name: 'profile'; request: ProfileRequest};
 
@@ -31,10 +32,9 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 				version: {type: 'boolean', short: 'v'},
 			},
 		});
-	} catch (error) {
-		throw new UsageError(error instanceof Error ? error.message : String(error), {
-			cause: error,
-		});
+	} catch {
+		// parseArgs can repeat a secret supplied as an unsupported option.
+		throw new UsageError('Unknown option or invalid option value. Use -- before paths starting with a dash.');
 	}
 
 	if (parsed.values.version === true) {
@@ -72,6 +72,26 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 			if (name === 'push') return {name, all: parsed.values.all === true};
 			if (name === 'status') return {name, full: parsed.values.full === true, json: parsed.values.json === true};
 			return {name};
+		}
+		case 'vault': {
+			const [action, target] = positionals;
+			if (action === 'create' || action === 'link') {
+				if (positionals.length === 1) return {name, request: {action}};
+				if (positionals.length === 2 && target?.trim()) return {name, request: {action, name: target}};
+			}
+			if (
+				(action === 'encrypt' || action === 'info' || action === 'backup' || action === 'recover') &&
+				positionals.length === 1
+			)
+				return {name, request: {action}};
+			if (action === 'sync' && positionals.length === 1) return {name, request: {action, file: ''}};
+			if (
+				(action === 'share' || action === 'join' || action === 'detach' || action === 'sync') &&
+				positionals.length === 2 &&
+				target?.trim()
+			)
+				return {name, request: {action, file: target}};
+			throw new UsageError('Choose a vault command and provide only the indicated workspace name or file.');
 		}
 		case 'workspace': {
 			const [action = 'list', target, next] = positionals;
@@ -114,9 +134,42 @@ const commands: Record<CommandName, {usage: string; summary: string; details: st
 	init: {
 		usage: 'init',
 		summary: 'Set up your first worktree and library',
-		details: `Choose separate folders. Keep the plaintext library outside every Git checkout.
-You can register existing projects now and save files later with repo-lib add.
-Use repo-lib workspace add <name> for another worktree and library.`,
+		details: `Encrypted setup is selected first. You can also choose a plaintext library.
+Keep the library outside every Git checkout.
+Use repo-lib add in each project to save files in an encrypted library.
+Use repo-lib vault create [name] for another encrypted workspace.
+Use repo-lib workspace add <name> to choose how to set up another workspace.`,
+	},
+	vault: {
+		usage: 'vault <command>',
+		summary: 'Manage encrypted libraries and sharing',
+		details: `  repo-lib vault create [name]  Set up an encrypted workspace.
+  repo-lib vault encrypt        Make a new encrypted copy and switch to it.
+  repo-lib vault link [name]    Attach a new worktree to an encrypted library.
+  repo-lib vault info           Show the active vault details.
+  repo-lib vault backup         Back up only this worktree's saved files.
+  repo-lib vault recover        Create a new encrypted library from a backup.
+
+Use create for your first workspace or to add another.
+Encrypt leaves the original plaintext library in place. Keep it protected.
+The backup is encrypted. Recovery changes no checkout files.
+Review repo-lib status before repo-lib pull.
+
+Files are private by default, even between worktrees linked to the same vault.
+Use a project-relative path to a saved base file. Profile overrides stay private.
+
+  repo-lib vault share <file>   Make a saved file available to other worktrees.
+  repo-lib vault join <file>    Use a file shared by another worktree.
+  repo-lib vault sync [file]    Review linked changes in both directions.
+  repo-lib vault detach <file>  Keep a private copy for this worktree.
+
+Sync leaves Git and other checkouts alone. It never deletes files. If both
+copies changed or their last match is unknown, sync one file to choose a side.
+
+Enter passphrases only at the hidden terminal prompt. For redirected streams,
+set REPO_LIB_KEY_FILE to the absolute path of a protected, single-line UTF-8
+passphrase file outside workspaces and Git checkouts. Never put a passphrase in
+arguments or environment variables. The CLI never reads one from a pipe.`,
 	},
 	workspace: {
 		usage: 'workspace [list]',
@@ -144,7 +197,9 @@ This local check skips new files and makes no changes or network requests.
           It includes filenames and the active profile name, never file contents.
 
 A successful check exits 0 even if files differ or could not be compared.
-Use repo-lib status --full --json to include large files in scripted checks.`,
+Use repo-lib status --full --json to include large files in scripted checks.
+With an encrypted library, set REPO_LIB_KEY_FILE to a protected key file path
+when redirecting input or output.`,
 	},
 	list: {
 		usage: 'list',
@@ -190,9 +245,11 @@ Run repo-lib status first for a local check without fetching or writing files.`,
   repo-lib profile archive|unarchive <name>
   repo-lib profile customize|share|reset <project-relative-file>
 
-Back up with repo-lib export before creating the first profile.
+Back up with repo-lib export (plaintext) or repo-lib vault backup (encrypted)
+before creating the first profile.
 Use a path from repo-lib list. Customize makes a private copy for this profile.
 Share promotes its saved copy to Shared. Reset discards the override.
+Use repo-lib vault share <file> to share across linked worktrees.
 
   repo-lib profile create Development
   repo-lib profile customize .env
@@ -200,17 +257,19 @@ Share promotes its saved copy to Shared. Reset discards the override.
 	},
 	export: {
 		usage: 'export',
-		summary: 'Back up the active workspace',
+		summary: 'Back up the active plaintext workspace',
 		details: `Choose a private parent folder for a new plaintext backup.
 The backup includes saved files, archived profiles and restore addresses.
-Save worktree changes first. Back up tracked source separately.`,
+Save worktree changes first. Back up tracked source separately.
+For an encrypted library, use repo-lib vault backup.`,
 	},
 	import: {
 		usage: 'import',
 		summary: 'Verify a backup and use a new library',
 		details: `Choose a trusted backup, matching Git checkouts and a new library location.
 Import preserves the previous configuration and library. It changes no checkout
-files. Run repo-lib status in a project to check it before restoring.`,
+files. Run repo-lib status in a project to check it before restoring.
+For an encrypted backup, use repo-lib vault recover.`,
 	},
 	'whats-new': {
 		usage: 'whats-new',
@@ -240,6 +299,8 @@ ${Object.values(commands)
 
 Run repo-lib <command> --help or -h for details. Start with repo-lib init.
 Change the active library with repo-lib workspace switch <name>.
+Encrypted files are private by default. See repo-lib vault --help for sharing
+and protected key file setup with REPO_LIB_KEY_FILE.
 
 Updates and support:
   https://github.com/AlexisSliwak/repo-lib/releases

@@ -9,6 +9,18 @@ import {readText, createSandbox, git, initRepository} from './helpers.js';
 
 afterEach(() => cleanup());
 
+it('starts interactive setup on encrypted storage and cancels before creating a workspace', async () => {
+	await using box = await createSandbox();
+	const instance = render(<WorkflowApp interactive workflow={ui => initWorkflow(ui, box.options(box.root))} />);
+	await expect.poll(() => instance.lastFrame(), {timeout: 5000}).toMatch(/[❯>] Create an encrypted library/u);
+	await new Promise<void>(resolve => setImmediate(resolve));
+	instance.stdin.write('\r');
+	await expect.poll(() => instance.lastFrame()).toContain('Encrypted library folder');
+	instance.stdin.write('\u001b');
+	await expect.poll(() => instance.frames.join('\n')).toContain('Cancelled');
+	await expect(loadConfig(box)).rejects.toMatchObject({code: 'CONFIG_NOT_FOUND'});
+});
+
 it('takes the two typed workspace paths without prepending the first library or current directory', async () => {
 	await using box = await createSandbox();
 	await mkdir(box.library);
@@ -40,6 +52,14 @@ it('takes the two typed workspace paths without prepending the first library or 
 		await new Promise<void>(resolve => setImmediate(resolve));
 	};
 	await waitFor('How should the library be created?');
+	for (const selected of [
+		/[❯>] Link to an encrypted library/u,
+		/[❯>] Recover an encrypted backup/u,
+		/[❯>] Create an empty plaintext library/u,
+	]) {
+		instance.stdin.write('\u001b[B');
+		await expect.poll(() => instance.lastFrame()).toMatch(selected);
+	}
 	instance.stdin.write('\r');
 	for (const [prompt, value] of [
 		['Library directory', 'client-files'],

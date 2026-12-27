@@ -2,6 +2,54 @@
 
 All source paths below are relative to the repository root (four levels above this reference directory). Refresh symbols, tests, scripts, and applicable instructions before use. These are investigation routes, not pre-established findings. README.md and AGENTS.md own product constraints; tests provide evidence of specific behavior, not blanket proof of safety.
 
+## Encrypted libraries
+
+Start with the workspace selection and `vaultWorkflow` in `src/core/workflows.ts`.
+Follow `setupVault` and `changeVaultLink` from `src/cli.tsx` and
+`desktop/renderer.ts` through prompt ownership in `desktop/operations.ts`.
+Use `tests/vault-workflows.test.ts` and `tests/desktop/workspaces.mjs`.
+Create two isolated configurations, two checkouts with the same relative
+project name and a single library. Hold a review in one client and commit
+a change in the other. Does the stale approval fail without changing
+either checkout? Check rejection even if the bytes change back.
+
+- Follow `src/core/vault-keyring.ts`, `src/core/vault-credential.ts`,
+  `src/core/vault-context.ts` and `src/core/vault-session.ts` through
+  unlock, lock, cancellation, switches and late preview reads. Use
+  `tests/vault-keyring.test.ts`, `tests/vault-credential.test.ts` and
+  `tests/vault-cli-streams.test.ts`. Use synthetic credentials only. Clear
+  inherited `REPO_LIB_KEY_FILE` and set a disposable `REPO_LIB_CONFIG`.
+  Verify rejected permissions, stdout on locked JSON requests, and that
+  diagnostics, drafts, child Git environments and settings omit secrets.
+- Trace each logical read and write through `src/core/vault-io.ts` and
+  `src/core/vault-tree.ts`. Use `tests/vault-io.test.ts`,
+  `tests/vault-tree.test.ts` and `tests/vault-profiles.test.ts`. Compare
+  private views before sharing, after one explicit join, after an update
+  and after detach or cleanup. Check project boundaries, independent profile
+  overrides and restore addresses. No join replaces a private slot.
+- Check `src/core/linked-files.ts` against the [linked sync model](../../../../verification/linked-sync.smt2).
+  Exercise `vault sync` from independent configurations. Compare missing,
+  matching, diverged and unknown files, active overrides and unchecked
+  selections. Never copy a peer's last match or write into its checkout.
+  In `tests/desktop/workspaces.mjs`, check both preview directions,
+  stale edits and fresh approvals. Fail a commit after a native restore
+  and verify the warning, encrypted rollback and retry.
+- Compare lock order, snapshot validation, revision freshness and publication
+  in `src/core/vault-database.ts` with [the protocol](../../../../verification/vault-protocol.md).
+  Use `tests/vault-process.test.ts` for independent writers, crash recovery
+  and cancellation. Check the model against membership and blob retention in
+  `tests/vault-protocol.test.mjs`. Use `tests/vault-workflows.test.ts` to check
+  a peer committing between chunks with and without a detached copy.
+  Run `bash verification/check.sh` with
+  Node and Z3. Report the model bounds and assumptions separately from
+  integration evidence. Keep unrelated descriptors off live SQLite files.
+- Verify backup and recovery with matching Git indexes, changed sources,
+  archived overrides and a failed config save. Preserve the original,
+  exclude other members, restore privately and require new approval on retry.
+  Trace the configuration lock, enrollment receipt and profile activation
+  separately from SQLite rollback. Observe the saved bytes and actual
+  checkout after failure. Do not infer that Git or native writes rolled back.
+
 ## Flows and ownership
 
 For the desktop entry point, trace `desktop/renderer.ts` through the named
@@ -102,7 +150,7 @@ before use. Exercise directory replacement, incompatible profiles, legacy
 desktop writers that drop drafts and consent, postponement and changes before
 relaunch. Use `tests/desktop-updates.test.ts` and the offline
 archive install in `scripts/verify-update.mjs`. Keep all test installs isolated.
-Compare the `repo-lib-workspaces-1` marker in `scripts/release-assets.mjs`
+Compare the `repo-lib-workspaces-1` and `repo-lib-vaults-1` markers in `scripts/release-assets.mjs`
 with the staged manifest, download and installation receipt. Convert a
 workspace while an offer is visible. The previous offer must be rechecked
 before download, installation or relaunch.
@@ -477,18 +525,20 @@ When checking the configuration location, verify both the resolved target and it
 Trace `repo-lib workspace` and `desktop/switcher.ts` through `desktop/main.ts`
 and `workspaceWorkflow` to `loadConfigFile` and the shared write lock. Check
 that listing a single configuration leaves it unchanged and that only an
-approved add or rename converts it to a list. Use `tests/workspaces.test.ts`
+approved add, rename or encrypted setup converts it to a list. Use `tests/workspaces.test.ts`
 and `tests/desktop/workspaces.mjs` to switch between same-named projects during
 a review. Verify that stale approvals, search results, pins and session activity
 cannot cross workspaces. Check logs for private names. Test disconnected drives
-and overlapping roots including archived pairs. Search for a name and a folder
+and overlapping roots including archived pairs. Only identical encrypted roots
+with the same vault ID and distinct members can be shared. Exercise
+`tests/vault-config.test.ts`. Search for a name and a folder
 on later pages, then unarchive a result without switching. Trace replacement
 and additive imports, profile upgrades and registration through the final write.
 Redirect an archived root and recheck physical and registered locations, the
 configuration path and adjacent lock before publishing a backup or new roots.
 Verify inactive entries survive and export includes only the selected pair.
 Check that the desktop installer protects every root and blocks relaunch into
-a build without workspace list support.
+a build without the required workspace list and encrypted format support.
 
 Configuration loads validate the stored project registries once, then canonicalize
 only the selected roots on use. Do not pass the already-validated projects through the creation
@@ -583,17 +633,17 @@ with names such as `--push` and `--all`. Exercise exact remote, branch and merge
 
 No telemetry is sent. Compare the desktop's in-memory activity with the bounded, local diagnostic log. Trace `DesktopStore.note` through storage, display, copy and confirmed clearing. Inject synthetic errors and malformed saved entries. Verify that raw text, paths, addresses, profile names and file contents cannot reach diagnostics or support links.
 
-Operational messages flow through `WorkflowUi`. Prompt-capable commands use `WorkflowApp` and Ink when stdin and stdout are both terminals. All listings and commands with either stream redirected use `runLineWorkflow`. Check that each filename is written once, a redirected confirmation exits with a visible error, and a closed output pipe reports to stderr after cleanup. Exercise the final write and cancellation with `tests/line-workflow.test.ts`. Both use the same workflow failure and cancellation status mapping. Usage and bootstrap errors go to stderr in `src/cli.tsx`. Check a narrow captured output with the installed CLI. Follow filesystem/Git exceptions through `errorMessage` and error classes. `GitCommandError` keeps subprocess buffers internal. Inject synthetic remote output and check safe recovery advice and exit status in the terminal and desktop. Exercise new marker creation with a credential-bearing URL through both entry points. Verify that credentials, private paths and payload stay out of diagnostics and exported evidence.
+Operational messages flow through `WorkflowUi`. Check the choice of `WorkflowApp` or `runLineWorkflow` against the actual stream flags and command. Passphrase prompts require private terminal streams. Exercise listings on encrypted and plaintext workspaces, and keep `status --json` non-interactive. Check that each filename is written once, a redirected confirmation exits with a visible error, and a closed output pipe reports to stderr after cleanup. Exercise the final write and cancellation with `tests/line-workflow.test.ts`. Both use the same workflow failure and cancellation status mapping. Usage and bootstrap errors go to stderr in `src/cli.tsx`. Check a narrow captured output with the installed CLI. Follow filesystem/Git exceptions through `errorMessage` and error classes. `GitCommandError` keeps subprocess buffers internal. Inject synthetic remote output and check safe recovery advice and exit status in the terminal and desktop. Exercise new marker creation with a credential-bearing URL through both entry points. Verify that credentials, private paths and payload stay out of diagnostics and exported evidence.
 
 Check busy-label cleanup in `finally`, duplicate workflow prevention, cancellation without an active prompt, and whether `WorkflowUi.signal` reaches Git pulls and filesystem checkpoints. Verify the final visible result corresponds to completed work; absent messages do not prove no files changed. FakeUi checks establish core decisions, while rendered frames and packaged process checks cover different boundaries. If interactive timing or another OS cannot be tested, name that gap.
 
 ## Checks and guidance maintenance
 
-Commands run from the repository root. Source of truth: package.json scripts, README development steps, and CI. Require Node >=22.13 for the pinned pnpm 11 development toolchain (the published CLI supports >=22.12), available Git, and the pinned packageManager (currently pnpm@11.15.1); refresh rather than upgrading. Dependency setup is `pnpm install --frozen-lockfile` when needed and authorized; preserve the lockfile.
+Commands run from the repository root. Source of truth: package.json scripts, README development steps, and CI. Require Node >=22.13 with SQLite support for the CLI and the pinned pnpm 11 development toolchain, available Git, and the pinned packageManager (currently pnpm@11.15.1); refresh rather than upgrading. Dependency setup is `pnpm install --frozen-lockfile` when needed and authorized; preserve the lockfile.
 
 For focused evidence, select relevant existing test files through the test script, for example `pnpm test tests/workflows.test.ts tests/git.test.ts` or `pnpm test tests/filesystem.test.ts tests/config-projects.test.ts`. The script runs Vitest; these selections are identified commands, not prior execution evidence.
 
-`pnpm run check` runs the project gates from AGENTS.md and CI. It runs `pnpm run format:check`, `pnpm run lint`, `pnpm run typecheck`, `pnpm test`, `pnpm run coverage`, `pnpm run build`, `pnpm run pack:verify` and `pnpm run desktop:build`. Use the read-only formatting check during audits. Build recreates dist and prepack also builds. Package verification packs into a temporary directory, installs the tarball, and runs version, command help, status, workspace listing, profile, skipped-file and non-interactive transfer checks with synthetic config. CI also runs `pnpm audit --audit-level high` on Ubuntu with Node 24. Inspect security overrides in pnpm-workspace.yaml and revalidate advisory reachability before calling an affected development package an exploitable application defect. Installation and dependency audits can need registry access even though Git workflow tests use local remotes. Report environmental failures separately from product defects.
+`pnpm run check` runs the project gates from AGENTS.md and CI. It runs `pnpm run format:check`, `pnpm run lint`, `pnpm run typecheck`, `pnpm test`, `pnpm run coverage`, `pnpm run build`, `pnpm run pack:verify` and `pnpm run desktop:build`. Use the read-only formatting check during audits. Build recreates dist and prepack also builds. Package verification packs into a temporary directory, installs the tarball, and runs version, command help, status, workspace listing, profile, encrypted migration and reopen, locked JSON, skipped-file and non-interactive transfer checks with synthetic config. CI also runs `pnpm audit --audit-level high` on Ubuntu with Node 24. Inspect security overrides in pnpm-workspace.yaml and revalidate advisory reachability before calling an affected development package an exploitable application defect. Installation and dependency audits can need registry access even though Git workflow tests use local remotes. Report environmental failures separately from product defects.
 
 Trace the frozen install through `.github/actions/setup/action.yml` and CI. Verify
 that Windows, macOS and Linux x64/arm64 packaging waits for the complete test

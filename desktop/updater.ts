@@ -8,7 +8,7 @@ import {
 	type Release,
 } from './releases.js';
 import type {Channel, Preferences} from './preferences.js';
-import {canOpenWorkspace, type CachedDownload} from './installer.js';
+import {canOpenWorkspace, type CachedDownload, type WorkspaceBuild} from './installer.js';
 import type {ConfigFile} from '../src/core/config.js';
 import {RecoveryRequiredError} from '../src/core/errors.js';
 
@@ -22,12 +22,14 @@ export interface UpdateStatus {
 	size?: number;
 	legacy?: boolean;
 	workspaceFormat?: Release['workspaceFormat'];
+	vaultFormat?: Release['vaultFormat'];
 	incompatible?: string;
 	notes?: string;
 	installers?: Pick<Release['installers'][number], 'format' | 'digest' | 'name'>[];
 	message?: string;
 	download?: DownloadStatus;
 	installed?: string;
+	installedBlocked?: boolean;
 	cleanupWarning?: string;
 }
 type DownloadStatus =
@@ -57,7 +59,8 @@ export class Updater {
 	private current: UpdateStatus = {phase: 'idle', channel: 'Stable', notify: false};
 	private automatic = false;
 	private dismissed: string | undefined;
-	private pending: string | undefined;
+	private pending: WorkspaceBuild | undefined;
+	private pendingBlocked = false;
 	private transfer:
 		| {release: Release; automatic: boolean; controller: AbortController; state: DownloadStatus; cache?: CachedDownload}
 		| undefined;
@@ -72,7 +75,11 @@ export class Updater {
 	get status(): UpdateStatus {
 		return {
 			...this.current,
-			...(this.pending && releaseChannel(this.pending) === this.current.channel && {installed: this.pending}),
+			...(this.pending &&
+				releaseChannel(this.pending.version) === this.current.channel && {
+					installed: this.pending.version,
+					...(this.pendingBlocked && {installedBlocked: true}),
+				}),
 			...(this.transfer && this.current.phase === 'available' && {download: this.transfer.state}),
 			...(this.cleanupWarning && {cleanupWarning: this.cleanupWarning}),
 		};
@@ -85,9 +92,10 @@ export class Updater {
 	get cached() {
 		return this.transfer?.cache;
 	}
-	installed(version?: string) {
-		this.pending = version;
-		if (version === this.offer?.version) {
+	installed(build?: WorkspaceBuild) {
+		this.pending = build;
+		this.pendingBlocked = false;
+		if (build && build.version === this.offer?.version) {
 			this.clearDownload();
 			this.current.notify = false;
 		}
@@ -115,21 +123,27 @@ export class Updater {
 			this.settings?.automaticChecks === true &&
 			this.settings.notifications &&
 			this.dismissed !== this.offer.version &&
-			this.pending !== this.offer.version
+			this.pending?.version !== this.offer.version
 		);
 	}
 	// A local switch can arrive before a check returns. Only that pending check
 	// needs the selection. Keep workspace details out of the offer and status.
 	workspaceChanged(file: ConfigFile | null) {
 		if (this.request) this.request.workspace = file;
-		if (!this.offer || !this.settings) return;
-		const offer = forWorkspace(this.offer, file);
-		if (offer === this.offer) return;
-		this.setOffer(offer);
-		if (this.current.phase !== 'available') return;
-		const notify = !this.request && !this.current.message && this.shouldNotify(this.current.incompatible);
-		this.publish({...this.current, notify});
-		if (!offer.blocked && !this.request && !this.transfer) this.startDownload(true);
+		const blocked = !!this.pending && !canOpenWorkspace(file, this.pending);
+		const pendingChanged = blocked !== this.pendingBlocked;
+		this.pendingBlocked = blocked;
+		const offer = this.offer && this.settings && forWorkspace(this.offer, file);
+		if (offer && offer !== this.offer) {
+			this.setOffer(offer);
+			if (this.current.phase === 'available') {
+				const notify = !this.request && !this.current.message && this.shouldNotify(this.current.incompatible);
+				this.publish({...this.current, notify});
+				if (!offer.blocked && !this.request && !this.transfer) this.startDownload(true);
+				return;
+			}
+		}
+		if (pendingChanged) this.publish();
 	}
 	configure({channel, automaticChecks, notifications, automaticDownloads}: Settings) {
 		const switched = this.settings?.channel !== channel;
@@ -192,6 +206,7 @@ export class Updater {
 				size: release.archive.size,
 				legacy: needsOlderWorkspace(release.version),
 				...(release.workspaceFormat && {workspaceFormat: release.workspaceFormat}),
+				...(release.vaultFormat && {vaultFormat: release.vaultFormat}),
 				...(incompatible && {incompatible}),
 				notes: release.notes,
 				installers: release.installers.map(({format, digest, name}) => ({format, digest, name})),
@@ -227,7 +242,7 @@ export class Updater {
 		}
 		if (
 			!this.download ||
-			this.pending === release.version ||
+			this.pending?.version === release.version ||
 			this.transfer?.cache ||
 			this.transfer?.state.phase === 'downloading'
 		)

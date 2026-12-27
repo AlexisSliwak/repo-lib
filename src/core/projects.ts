@@ -2,7 +2,8 @@ import path from 'node:path';
 import {realpath} from 'node:fs/promises';
 import {canonicalizePath, normalizeProjectRelativePath, type RepoLibConfig} from './config.js';
 import {findGitRoot, getGitlinkPaths} from './git.js';
-import {assertSafePath, assertSameNativePathIdentity} from './filesystem.js';
+import {assertSafePath, assertSameNativePathIdentity, canonicalMissingPath} from './filesystem.js';
+import {vaultFiles} from './vault-context.js';
 import {errorMessage} from './errors.js';
 import {
 	decodePathBytes,
@@ -214,7 +215,9 @@ export async function resolvePathInProject(
 	options: ProjectPathOptions = {},
 ): Promise<string> {
 	const base = options.space === 'library' ? project.libraryPath : project.worktreePath;
-	const [canonicalBase, canonicalCandidate] = await Promise.all([canonicalizePath(base), canonicalizePath(candidate)]);
+	const canonical = (target: string) =>
+		vaultFiles(path.resolve(target)) ? canonicalMissingPath(path.resolve(target)) : canonicalizePath(target);
+	const [canonicalBase, canonicalCandidate] = await Promise.all([canonical(base), canonical(candidate)]);
 
 	if (!isPathInside(canonicalBase, canonicalCandidate)) {
 		throw new ProjectError(
@@ -224,7 +227,7 @@ export async function resolvePathInProject(
 	}
 
 	if (options.nestedProjectRoots) {
-		const canonicalNestedRoots = await Promise.all(options.nestedProjectRoots.map(root => canonicalizePath(root)));
+		const canonicalNestedRoots = await Promise.all(options.nestedProjectRoots.map(canonical));
 		assertOutsideNestedProject(candidate, canonicalCandidate, canonicalNestedRoots);
 	}
 

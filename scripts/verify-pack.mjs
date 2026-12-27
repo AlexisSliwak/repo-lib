@@ -12,7 +12,12 @@ if (args.length && (args.length !== 2 || args[0] !== '--output' || !args[1].ends
 }
 const destination = args[1];
 const smokeEnv = {
-	...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_'))),
+	...Object.fromEntries(
+		Object.entries(process.env).filter(
+			([key]) =>
+				!key.toUpperCase().startsWith('GIT_') && !['REPO_LIB_CONFIG', 'REPO_LIB_KEY_FILE'].includes(key.toUpperCase()),
+		),
+	),
 	GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
 	GIT_CONFIG_NOSYSTEM: '1',
 	GIT_TEMPLATE_DIR: '',
@@ -61,9 +66,14 @@ try {
 	run(pnpmCommand(), ['add', '--ignore-scripts', tarballPath], projectRoot);
 	const smoke = run(pnpmCommand(), ['exec', 'repo-lib', '--help'], projectRoot, smokeEnv);
 	if (
-		!['repo-lib export', 'repo-lib import', 'repo-lib push', 'repo-lib workspace', 'repo-lib status'].every(line =>
-			smoke.stdout.includes(line),
-		)
+		![
+			'repo-lib export',
+			'repo-lib import',
+			'repo-lib push',
+			'repo-lib workspace',
+			'repo-lib status',
+			'repo-lib vault',
+		].every(line => smoke.stdout.includes(line))
 	) {
 		throw new Error('Packaged CLI help did not run successfully.');
 	}
@@ -92,6 +102,48 @@ try {
 	if (list.stdout.includes('\u001B[')) {
 		throw new Error('Packaged non-interactive list output contains ANSI control codes.');
 	}
+	// Use the installed build and a separate disposable config. No live
+	// credentials, no passphrase on the command line and no global setup.
+	const vaultConfig = path.join(installRoot, 'config', 'encrypted.json');
+	await copyFile(configPath, vaultConfig);
+	const vaultRoot = path.join(installRoot, 'encrypted');
+	run(
+		{executable: process.execPath, prefix: [], label: 'node'},
+		[
+			'--input-type=module',
+			'--eval',
+			`
+   import assert from 'node:assert/strict';
+   import {randomBytes} from 'node:crypto';
+   const {vaultWorkflow,listWorkflow}=await import(new URL('./dist/core/workflows.js',import.meta.resolve(process.argv[1])));
+   const passphrase=randomBytes(32).toString('hex');
+   const ui={text:async()=>process.argv[2],secret:async()=>passphrase,confirm:async()=>true,busy:async(_,run)=>run(),info(){},warn(){},success(){}};
+   await vaultWorkflow(ui,{action:'encrypt'});
+   assert.deepEqual(await listWorkflow(ui),['.env']);
+   assert.equal((await vaultWorkflow(ui,{action:'info'})).id.length,32);
+  `,
+			name + '/package.json',
+			vaultRoot,
+		],
+		projectRoot,
+		{...smokeEnv, REPO_LIB_CONFIG: vaultConfig},
+	);
+	const cipher = await readFile(path.join(vaultRoot, '.repo-lib-vault', 'library.sqlite'));
+	if (
+		cipher.includes('PACKAGED_SMOKE=1') ||
+		cipher.includes('project/.env') ||
+		existsSync(path.join(projectRoot, '.env'))
+	)
+		throw new Error('Packaged vault migration exposed private data.');
+	const locked = run(
+		pnpmCommand(),
+		['exec', 'repo-lib', 'status', '--json'],
+		projectRoot,
+		{...smokeEnv, REPO_LIB_CONFIG: vaultConfig},
+		1,
+	);
+	if (locked.stdout || !locked.stderr.includes('REPO_LIB_KEY_FILE'))
+		throw new Error('Packaged CLI accepted a locked JSON request or wrote to stdout.');
 	// Listings and redirected commands bypass Ink. Check the installed interactive UI and its
 	// runtime dependencies as well, without requiring a pseudo-terminal in CI.
 	run(
@@ -157,6 +209,13 @@ try {
 	const active = cli('list');
 	if (!active.includes('• .env') || !active.includes('• staging-only') || active.includes('PACKAGED_PROFILE'))
 		throw new Error('Packaged CLI did not list the expected shared and private file names.');
+	const vaultHelp = cli('vault', '--help');
+	if (
+		!['create', 'encrypt', 'link', 'backup', 'recover', 'share', 'join', 'detach', 'info'].every(action =>
+			vaultHelp.includes('repo-lib vault ' + action),
+		)
+	)
+		throw new Error('Packaged CLI is missing vault help.');
 	const help = cli('status', '--help');
 	if (!help.includes('status [--full] [--json]') || cli('help', 'status') !== help)
 		throw new Error('Packaged CLI status help is missing or inconsistent.');

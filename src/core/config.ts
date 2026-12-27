@@ -14,6 +14,7 @@ import {
 	payloadPathIdentity,
 	rootsOverlap,
 	sortPayloadPaths,
+	VAULT_DIRECTORY,
 } from './path-policy.js';
 
 export const CONFIG_SCHEMA_VERSION = 1 as const;
@@ -27,10 +28,17 @@ export interface ProjectProfile {
 	archived: boolean;
 }
 
+/** Public identifiers only. Unlock material belongs outside the configuration. */
+export interface VaultBinding {
+	id: string;
+	member: string;
+}
+
 export interface RepoLibConfig {
 	/** Version 2 prevents older writers from silently syncing the shared layer over a profile. */
 	schemaVersion: typeof CONFIG_SCHEMA_VERSION | 2;
 	profiles?: ProjectProfile[];
+	vault?: VaultBinding;
 	libraryRoot: string;
 	worktreeRoot: string;
 	projects: string[];
@@ -42,28 +50,28 @@ export interface NamedWorkspace {
 	archived: boolean;
 }
 
-// Older writers must reject a collection instead of silently dropping all the
-// other workspaces when they save a project or profile. Each pair keeps its
-// original v1/v2 schema, including the independent profile upgrade decision.
+// Even a lone vault needs an outer format that older plaintext writers reject.
+// Each pair keeps its independent v1/v2 profile upgrade decision.
 export interface WorkspaceRegistry {
-	format: 'repo-lib-workspaces-1';
+	format: 'repo-lib-workspaces-1' | 'repo-lib-vaults-1';
 	active: string;
 	workspaces: NamedWorkspace[];
 }
 export type ConfigFile = RepoLibConfig | WorkspaceRegistry;
 
+function registryFor(active: string, workspaces: NamedWorkspace[]): WorkspaceRegistry {
+	const format = workspaces.some(({config}) => config.vault) ? 'repo-lib-vaults-1' : 'repo-lib-workspaces-1';
+	return {format, active, workspaces};
+}
+
 export function workspaceRegistry(file: ConfigFile): WorkspaceRegistry {
 	if ('workspaces' in file) return file;
-	return {
-		format: 'repo-lib-workspaces-1',
-		active: 'Default',
-		workspaces: [{name: 'Default', config: file, archived: false}],
-	};
+	return registryFor('Default', [{name: 'Default', config: file, archived: false}]);
 }
 
 export function withWorkspace(previous: ConfigFile, name: string, config: RepoLibConfig): WorkspaceRegistry {
 	const registry = workspaceRegistry(previous);
-	return {...registry, active: name, workspaces: [...registry.workspaces, {name, config, archived: false}]};
+	return registryFor(name, [...registry.workspaces, {name, config, archived: false}]);
 }
 
 export function activeConfig(file: ConfigFile): RepoLibConfig {
@@ -76,8 +84,9 @@ export function workspaceRoots(file: ConfigFile) {
 }
 
 async function rootAliases(roots: string[]) {
-	const resolved = await mapConcurrent(roots, METADATA_CONCURRENCY, root => resolveAncestor(root, true));
-	return resolved.filter((root, index) => root !== roots[index]);
+	const unique = [...new Set(roots)];
+	const resolved = await mapConcurrent(unique, METADATA_CONCURRENCY, root => resolveAncestor(root, true));
+	return resolved.filter((root, index) => root !== unique[index]);
 }
 
 /** Protect both the registered path and the current destination of a moved drive or directory link. */
@@ -86,6 +95,15 @@ export async function protectedWorkspaceRoots(file: ConfigFile, librariesOnly = 
 		? workspaceRegistry(file).workspaces.map(({config}) => config.libraryRoot)
 		: workspaceRoots(file);
 	return [...new Set(roots.concat(await rootAliases(roots)))];
+}
+
+// A separately configured worktree may not appear in this config file.
+// Once the manifest is authenticated, guard its other members too.
+export async function protectedMemberRoots(worktrees: readonly string[], options: ConfigPathOptions) {
+	const registered = [...worktrees];
+	const roots = [...new Set(registered.concat(await rootAliases(registered)))];
+	if (roots.length) await assertConfigLocations(roots, options);
+	return roots;
 }
 
 function workspaceOverlap() {
@@ -99,9 +117,19 @@ function workspaceOverlap() {
 export async function assertWorkspaceIsolation(file: ConfigFile, options?: ConfigPathOptions) {
 	if (!('workspaces' in file)) return [];
 	const active = activeConfig(file);
-	const others = file.workspaces.flatMap(({config}) =>
-		config === active ? [] : [config.worktreeRoot, config.libraryRoot],
-	);
+	const others = file.workspaces.flatMap(({config}) => {
+		if (config === active) return [];
+		// Only the identical registered vault root is shared. A different
+		// registered path resolving to it is still an overlap.
+		if (
+			config.vault &&
+			config.vault.id === active.vault?.id &&
+			config.vault.member !== active.vault.member &&
+			config.libraryRoot === active.libraryRoot
+		)
+			return [config.worktreeRoot];
+		return [config.worktreeRoot, config.libraryRoot];
+	});
 	const aliases = await rootAliases(others);
 	if (
 		others
@@ -122,6 +150,7 @@ export function workspaceSummary(file: ConfigFile) {
 		active: name === active,
 		worktreeRoot: config.worktreeRoot,
 		libraryRoot: config.libraryRoot,
+		...(config.vault && {vault: {...config.vault}}),
 		projectCount: config.projects.length,
 	}));
 }
@@ -140,6 +169,7 @@ export interface CreateConfigOptions {
 	worktreeRoot: string;
 	projects?: readonly string[];
 	profiles?: readonly ProjectProfile[];
+	vault?: VaultBinding;
 	cwd?: string;
 }
 
@@ -288,7 +318,7 @@ function normalizeName(value: string, kind: 'profile' | 'workspace') {
 export const normalizeProfileName = (value: string) => normalizeName(value, 'profile');
 export const normalizeWorkspaceName = (value: string) => normalizeName(value, 'workspace');
 
-function validateProfiles(value: unknown, projects: ReadonlySet<string>) {
+function validateProfiles(value: unknown, projects: ReadonlySet<string>, strictFields: boolean) {
 	if (!Array.isArray(value) || !value.length)
 		throw new ConfigError('A version 2 configuration needs a profile registry.');
 	const ids = new Set<string>();
@@ -297,6 +327,8 @@ function validateProfiles(value: unknown, projects: ReadonlySet<string>) {
 	for (const profile of value) {
 		if (
 			!isRecord(profile) ||
+			(strictFields &&
+				Object.keys(profile).some(key => !['id', 'project', 'name', 'active', 'archived'].includes(key))) ||
 			typeof profile.id !== 'string' ||
 			!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u.test(profile.id) ||
 			typeof profile.project !== 'string' ||
@@ -323,7 +355,9 @@ function validateProfiles(value: unknown, projects: ReadonlySet<string>) {
 	}
 }
 
-export function validateConfig(value: unknown): asserts value is RepoLibConfig {
+const vaultIdentifier = /^[a-f0-9]{32}$/u;
+
+export function validateConfig(value: unknown, inVaultRegistry = false): asserts value is RepoLibConfig {
 	if (!isRecord(value)) {
 		throw new ConfigError('Configuration must be a JSON object.');
 	}
@@ -332,6 +366,29 @@ export function validateConfig(value: unknown): asserts value is RepoLibConfig {
 
 	if (value.schemaVersion !== CONFIG_SCHEMA_VERSION && value.schemaVersion !== 2) {
 		throw new ConfigError(`Unsupported configuration schema version "${String(value.schemaVersion)}".`);
+	}
+
+	// Keep legacy readers' tolerance for extra settings out of the vault
+	// format, even on plaintext entries saved alongside encrypted ones.
+	const strictFields = inVaultRegistry || 'vault' in value;
+	if (
+		strictFields &&
+		Object.keys(value).some(
+			key => !['schemaVersion', 'profiles', 'libraryRoot', 'worktreeRoot', 'projects', 'vault'].includes(key),
+		)
+	)
+		throw new ConfigError('Unexpected settings in a vault workspace.');
+	if ('vault' in value) {
+		const {vault} = value;
+		if (
+			!isRecord(vault) ||
+			typeof vault.id !== 'string' ||
+			!vaultIdentifier.test(vault.id) ||
+			typeof vault.member !== 'string' ||
+			!vaultIdentifier.test(vault.member) ||
+			Object.keys(vault).some(key => key !== 'id' && key !== 'member')
+		)
+			throw new ConfigError('Invalid encrypted vault configuration. Only vault and member IDs may be stored.');
 	}
 
 	for (const key of ['libraryRoot', 'worktreeRoot'] as const) {
@@ -372,20 +429,25 @@ export function validateConfig(value: unknown): asserts value is RepoLibConfig {
 		}
 		seen.add(identity);
 	}
-	if (value.schemaVersion === 2) validateProfiles(value.profiles, seen);
+	if (value.schemaVersion === 2) validateProfiles(value.profiles, seen, strictFields);
 	else if (value.profiles !== undefined) throw new ConfigError('A profile registry requires configuration version 2.');
 }
 
 export function validateWorkspaceRegistry(value: unknown): asserts value is WorkspaceRegistry {
 	if (
 		!isRecord(value) ||
-		value.format !== 'repo-lib-workspaces-1' ||
+		(value.format !== 'repo-lib-workspaces-1' && value.format !== 'repo-lib-vaults-1') ||
 		!Array.isArray(value.workspaces) ||
 		Object.keys(value).some(key => !['format', 'active', 'workspaces'].includes(key))
 	)
 		throw new ConfigError('Invalid or unsupported workspace registry.');
 	const names = new Set<string>();
+	const vaults = new Map<string, {root: string; members: Set<string>}>();
 	const roots: string[] = [];
+	const addRoot = (directory: string) => {
+		const root = payloadPathIdentity(path.resolve(directory));
+		roots.push(root.endsWith(path.sep) ? root : root + path.sep);
+	};
 	let selected = false;
 	for (const entry of value.workspaces) {
 		if (
@@ -400,13 +462,25 @@ export function validateWorkspaceRegistry(value: unknown): asserts value is Work
 		if (names.has(key)) throw new ConfigError('Choose a unique workspace name.');
 		names.add(key);
 		if (entry.name === value.active && !entry.archived) selected = true;
-		validateConfig(entry.config);
-		for (const directory of [entry.config.libraryRoot, entry.config.worktreeRoot]) {
-			const root = payloadPathIdentity(path.resolve(directory));
-			roots.push(root.endsWith(path.sep) ? root : root + path.sep);
+		validateConfig(entry.config, value.format === 'repo-lib-vaults-1');
+		const {worktreeRoot, libraryRoot, vault} = entry.config;
+		addRoot(worktreeRoot);
+		if (vault) {
+			const existing = vaults.get(vault.id);
+			if (existing) {
+				if (existing.root !== libraryRoot || existing.members.has(vault.member))
+					throw new ConfigError('Each vault needs one exact library root and distinct member IDs.');
+				existing.members.add(vault.member);
+				continue;
+			}
+			vaults.set(vault.id, {root: libraryRoot, members: new Set([vault.member])});
 		}
+		addRoot(libraryRoot);
 	}
 	if (!selected) throw new ConfigError('The active workspace is missing or archived.');
+	const expectedFormat = vaults.size ? 'repo-lib-vaults-1' : 'repo-lib-workspaces-1';
+	if (value.format !== expectedFormat)
+		throw new ConfigError('The workspace registry format does not match its encrypted vaults.');
 	// In code-unit order a root immediately precedes its first descendant.
 	// Include the separator so a sibling such as "work-old" cannot intervene.
 	roots.sort();
@@ -424,6 +498,7 @@ export async function createConfig(options: CreateConfigOptions): Promise<RepoLi
 	const config: RepoLibConfig = {
 		schemaVersion: options.profiles ? 2 : CONFIG_SCHEMA_VERSION,
 		...(options.profiles && {profiles: [...options.profiles]}),
+		...(options.vault !== undefined && {vault: {...options.vault}}),
 		libraryRoot,
 		worktreeRoot,
 		projects,
@@ -505,9 +580,16 @@ export async function assertConfigOutsideRoots(
 	options: ConfigPathOptions = {},
 	previous?: ConfigFile | null,
 ) {
-	// Import can change the active roots. Both sets protect private files.
-	const roots = workspaceRoots(file);
-	await assertConfigLocations(previous ? new Set(roots.concat(workspaceRoots(previous))) : roots, options);
+	const roots = new Set(workspaceRoots(file));
+	if (previous) {
+		// Migration and import replace roots that the new registry's live
+		// isolation checks no longer see. Protect their current targets too.
+		const replaced = workspaceRoots(previous).filter(root => !roots.has(root));
+		if (replaced.length) {
+			for (const root of replaced.concat(await rootAliases(replaced))) roots.add(root);
+		}
+	}
+	await assertConfigLocations(roots, options);
 }
 
 async function assertConfigLocations(folders: Iterable<string>, options: ConfigPathOptions) {
@@ -594,12 +676,19 @@ async function readConfig(options: ConfigPathOptions): Promise<unknown> {
 	}
 }
 
+// In-memory operations use a single workspace. Neither side of a file
+// replacement may use that shape for an encrypted workspace.
+function assertNoBareVault(file: ConfigFile) {
+	if ('vault' in file) throw new ConfigError('An encrypted workspace requires a vault registry.');
+}
+
 /** Listing and switching must still work with a disconnected drive. Check the
  * selected roots on use, without walking the other workspaces. */
 export async function loadConfigFile(options: ConfigPathOptions = {}): Promise<ConfigFile> {
 	const parsed = await readConfig(options);
 	if (isRecord(parsed) && ('workspaces' in parsed || 'format' in parsed)) validateWorkspaceRegistry(parsed);
 	else validateConfig(parsed);
+	assertNoBareVault(parsed);
 	await assertConfigOutsideRoots(parsed, options);
 	return parsed;
 }
@@ -616,6 +705,16 @@ export async function assertCanonicalConfig(config: RepoLibConfig): Promise<void
 	if (canonical.libraryRoot !== config.libraryRoot || canonical.worktreeRoot !== config.worktreeRoot) {
 		throw new ConfigError('The workspace configuration contains non-canonical root paths.');
 	}
+	if (!config.vault) {
+		// A damaged or dangling marker must also prevent a plaintext fallback.
+		try {
+			await lstat(path.join(config.libraryRoot, VAULT_DIRECTORY));
+		} catch (error) {
+			if (isRecord(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return;
+			throw new ConfigError('Cannot check the library for encrypted storage.', 'CONFIG_PATH_INVALID', {cause: error});
+		}
+		throw new ConfigError('This library contains an encrypted vault. Select a workspace linked to the vault.');
+	}
 }
 
 export async function loadConfig(options: ConfigPathOptions = {}): Promise<RepoLibConfig> {
@@ -625,13 +724,34 @@ export async function loadConfig(options: ConfigPathOptions = {}): Promise<RepoL
 	return config;
 }
 
+// Names can change. Match by worktree so migration cannot detach an inactive
+// pair and ordinary edits cannot change an existing encrypted binding.
+function assertVaultTransition(previous: WorkspaceRegistry, next: WorkspaceRegistry) {
+	const byRoot = new Map(next.workspaces.map(({config}) => [config.worktreeRoot, config]));
+	for (const {name, config} of previous.workspaces) {
+		const updated = byRoot.get(config.worktreeRoot);
+		if (
+			config.vault &&
+			(updated?.libraryRoot !== config.libraryRoot || !isDeepStrictEqual(updated.vault, config.vault))
+		)
+			throw new ConfigError('Cannot remove or change an existing encrypted vault binding.');
+		if (!updated && name !== previous.active)
+			throw new ConfigError('Keep all inactive and archived workspaces when updating a vault registry.');
+	}
+}
+
 async function writeConfigFile(
 	file: ConfigFile,
 	options: ConfigPathOptions,
 	previousConfig?: ConfigFile | null,
 ): Promise<void> {
-	if ('workspaces' in file) {
+	assertNoBareVault(file);
+	if (previousConfig) assertNoBareVault(previousConfig);
+	const priorRegistry = previousConfig && 'workspaces' in previousConfig ? previousConfig : undefined;
+	if ('workspaces' in file || priorRegistry) {
 		validateWorkspaceRegistry(file);
+		if (priorRegistry && (priorRegistry.format === 'repo-lib-vaults-1' || file.format === 'repo-lib-vaults-1'))
+			assertVaultTransition(priorRegistry, file);
 		await assertWorkspaceIsolation(file, options);
 	}
 	await assertConfigOutsideRoots(file, options, previousConfig);
@@ -640,7 +760,6 @@ async function writeConfigFile(
 	// Registration is a read-modify-write operation; never replace newer settings
 	// with the configuration loaded before an interactive prompt.
 	const assertUnchanged = async (): Promise<void> => {
-		if (previousConfig === undefined) return;
 		if (previousConfig === null) {
 			await assertConfigFile(configPath, true);
 			if (await configExists(options))
@@ -650,9 +769,12 @@ async function writeConfigFile(
 			return;
 		}
 		try {
-			// The expected value was validated on load. Compare the entire file,
-			// including inactive workspaces, without normalizing every name again.
-			if (isDeepStrictEqual(await readConfig(options), previousConfig)) return;
+			if (previousConfig === undefined) {
+				// A direct save can repair malformed UTF-8 only when the caller
+				// supplied that exact legacy pair. Never flatten a damaged registry.
+				await assertConfigFile(configPath);
+				if (!('workspaces' in file) && isDeepStrictEqual(JSON.parse(await readFile(configPath, 'utf8')), file)) return;
+			} else if (isDeepStrictEqual(await readConfig(options), previousConfig)) return;
 		} catch (error) {
 			throw new ConfigError(
 				'Configuration changed or became unreadable during registration. Its current contents were preserved; retry after other writers have stopped.',
@@ -667,7 +789,6 @@ async function writeConfigFile(
 
 	try {
 		await assertUnchanged();
-		if (previousConfig === undefined) await assertConfigFile(configPath, true);
 		await mkdir(directory, {recursive: true, mode: 0o700});
 		await replaceFileAtomic(configPath, async temporaryPath => {
 			await writeFile(temporaryPath, `${JSON.stringify(file, null, 2)}\n`, {
@@ -701,7 +822,7 @@ async function writeConfigFile(
 export async function saveWorkspaceRegistry(
 	registry: WorkspaceRegistry,
 	options: ConfigPathOptions,
-	previous: ConfigFile,
+	previous: ConfigFile | null,
 ) {
 	await writeConfigFile(registry, options, previous);
 }
@@ -747,8 +868,8 @@ export async function saveConfig(
 		const workspaces = previous.workspaces.map(entry =>
 			entry.name === active ? {...entry, config: normalized} : entry,
 		);
-		await writeConfigFile({...previous, workspaces}, options, previous);
-	} else await writeConfigFile(normalized, options, previous);
+		await writeConfigFile(registryFor(active, workspaces), options, previous);
+	} else await writeConfigFile(normalized.vault ? workspaceRegistry(normalized) : normalized, options, previous);
 	return normalized;
 }
 

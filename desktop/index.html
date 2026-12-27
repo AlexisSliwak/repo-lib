@@ -31,6 +31,9 @@
 			<nav aria-label="Workspace">
 				<button disabled class="nav-item" data-view="library"><i data-icon="library"></i>Project library</button>
 				<button disabled class="nav-item" data-view="activity"><i data-icon="activity"></i>Session activity</button>
+				<button disabled id="encryption" class="nav-item" aria-haspopup="dialog">
+					<i data-icon="hide"></i>Encryption
+				</button>
 				<button disabled id="backups" class="nav-item"><i data-icon="archive"></i>Backups</button>
 			</nav>
 			<nav id="project-nav" aria-label="Projects" hidden></nav>
@@ -59,6 +62,7 @@
 					<i data-icon="right"></i><strong id="breadcrumb">Project library</strong>
 				</div>
 				<div class="top-tools">
+					<button hidden disabled id="vault-lock" class="button small" type="button"></button>
 					<button disabled id="quick" aria-haspopup="dialog">
 						<i data-icon="search"></i><span>Quick switcher</span><kbd></kbd>
 					</button>

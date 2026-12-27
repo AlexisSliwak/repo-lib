@@ -54,6 +54,63 @@ async function reopen(box: Sandbox, keys: ReturnType<typeof keyring>) {
 	return drafts;
 }
 
+it('never drafts a passphrase or recovers the setup form across a secret prompt', async () => {
+	await using box = await createSandbox();
+	const keys = keyring();
+	const store = new DesktopStore(box.root, box);
+	const drafts = new FormDrafts(store, keys);
+	for (const command of ['init', 'vault'] as const) {
+		drafts.begin(command, null, undefined, undefined);
+		drafts.prompt(field(1, 'Library directory'));
+		drafts.answered(1, 'private directory');
+		await drafts.flush();
+		if (command === 'init') expect(drafts.summary(null)).toEqual({command: 'init'});
+		else expect(drafts.summary(null)).toBeUndefined();
+		const prompt: Prompt = {kind: 'secret', id: 2, message: 'Passphrase'};
+		drafts.prompt(prompt);
+		expect(prompt).not.toHaveProperty('draft');
+		drafts.edit(1, 'late input');
+		drafts.edit(2, 'fixture secret');
+		drafts.answered(2, 'fixture secret');
+		drafts.prompt(field(3, 'Passphrase'));
+		drafts.edit(3, 'not a draft');
+		drafts.interrupt();
+		drafts.finish({status: 'cancelled'});
+		await drafts.flush();
+		await store.flush();
+		expect(store.encryptedDraft).toBeNull();
+		expect(drafts.summary(null)).toBeUndefined();
+		expect((await reopen(box, keys)).summary(null)).toBeUndefined();
+	}
+	expect(keys.encryptStringAsync).toHaveBeenCalledTimes(1);
+	expect(keys.encryptStringAsync.mock.calls[0]?.[0]).not.toMatch(/fixture secret|Passphrase|late input|not a draft/);
+});
+
+it('invalidates active form text when locking and refuses recovery while locked', async () => {
+	await using box = await createSandbox();
+	const keys = keyring();
+	const store = new DesktopStore(box.root, box);
+	const drafts = new FormDrafts(store, keys);
+	drafts.begin('clone', workspace, undefined, undefined);
+	drafts.prompt(field(1, 'Remote'));
+	drafts.edit(1, 'https://example.invalid/project');
+	await drafts.flush();
+	expect(drafts.summary(workspace)).toEqual({command: 'clone'});
+	const locked = {...workspace, locked: true};
+	expect(drafts.summary(locked)).toBeUndefined();
+	expect(() => drafts.begin('clone', locked, undefined, undefined, true)).toThrow(/workspace changed/);
+	drafts.lock(workspace);
+	drafts.edit(1, 'late input');
+	drafts.begin('clone', locked, undefined, undefined);
+	drafts.prompt(field(2, 'Remote'));
+	drafts.edit(2, 'https://example.invalid/other');
+	await drafts.flush();
+	await store.flush();
+	expect(drafts.summary(workspace)).toBeUndefined();
+	expect((await reopen(box, keys)).summary(workspace)).toBeUndefined();
+	expect(store.encryptedDraft).toBeNull();
+});
+
 it('binds an encrypted workspace rename to both the active and targeted root pairs across restarts', async () => {
 	await using box = await createSandbox();
 	const keys = keyring();

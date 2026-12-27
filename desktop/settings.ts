@@ -45,8 +45,8 @@ const destinations: [Section, string, string, string][] = [
 	['updates', 'automaticChecks', 'Check automatically', 'background automatic checks startup'],
 	['updates', 'automaticDownloads', 'Download portable updates automatically', 'background automatic downloads'],
 	['updates', 'notifications', 'Show update notices', 'alerts notifications'],
-	['backup', 'backup-export', 'Export backup', 'save workspace'],
-	['backup', 'backup-import', 'Import backup', 'restore workspace'],
+	['backup', 'backup-export', 'Export backup', 'save workspace encrypted vault'],
+	['backup', 'backup-import', 'Import backup', 'restore workspace recover encrypted vault'],
 	['help', 'support-links', 'Help & feedback', 'report bug github issue guide suggest improvement'],
 	['help', 'diagnostic-log', 'Local diagnostics', 'failures errors troubleshoot copy clear log'],
 	['help', 'app-data', 'Local app data', 'uninstall remove delete settings'],
@@ -177,6 +177,9 @@ export class Settings {
 					previous.phase === value.phase &&
 					previous.refreshing === value.refreshing &&
 					previous.installed === value.installed &&
+					previous.installedBlocked === value.installedBlocked &&
+					previous.workspaceFormat === value.workspaceFormat &&
+					previous.vaultFormat === value.vaultFormat &&
 					previous.checkedAt === value.checkedAt &&
 					previous.message === value.message &&
 					previous.cleanupWarning === value.cleanupWarning
@@ -208,7 +211,7 @@ export class Settings {
 		consent.hidden = !this.state.askForUpdates;
 		const channel = document.getElementById('consent-channel')!;
 		if (channel.textContent !== this.preferences.channel) channel.textContent = this.preferences.channel;
-		document.getElementById('ready-update')!.hidden = !this.status.installed;
+		document.getElementById('ready-update')!.hidden = !this.status.installed || !!this.status.installedBlocked;
 		const notice = document.getElementById('update-notice')!;
 		notice.hidden =
 			!this.status.notify || !this.preferences.notifications || this.status.channel !== this.preferences.channel;
@@ -310,6 +313,14 @@ export class Settings {
 	go(section: Section, project = '') {
 		this.section = section;
 		this.target = project;
+	}
+	forgetWorkspace() {
+		// The detached settings page can still contain project names and form text.
+		this.host?.replaceChildren();
+		this.host = undefined;
+		this.setup = undefined;
+		this.workspace = null;
+		this.target = '';
 	}
 	find() {
 		const field = this.host?.querySelector<HTMLInputElement>('#find-setting');
@@ -553,10 +564,16 @@ export class Settings {
 							control('Worktree', '', node('span', 'path', visiblePath(workspace.worktreeRoot))),
 							control(
 								'Library',
-								'Plaintext files. Keep this folder private and outside Git.',
+								workspace.vault
+									? `Encrypted · ${workspace.locked ? 'Locked' : 'Unlocked'}. Keep this folder private and outside Git.`
+									: 'Plaintext files. Keep this folder private and outside Git.',
 								node('span', 'path', visiblePath(workspace.libraryRoot)),
 							),
-							control('Registered projects', '', node('span', 'count', String(workspace.projects.length))),
+							control(
+								'Registered projects',
+								'',
+								node('span', 'count', workspace.locked ? 'Locked' : String(workspace.projects.length)),
+							),
 						]
 					: []),
 			),
@@ -717,7 +734,7 @@ export class Settings {
 		this.updateResult();
 		if (this.status.notify) void api.dismissUpdate();
 	}
-	private restartActions(version: string) {
+	private restartActions(version: string, blocked = false) {
 		const open = async (restart: boolean | 'forget') => {
 			const controls = actions.querySelectorAll('button');
 			for (const control of controls) control.disabled = true;
@@ -732,12 +749,20 @@ export class Settings {
 		};
 		const actions = group(
 			'pending-install',
-			node('strong', '', `Repo Lib ${version} is ready to open`),
+			node(
+				'strong',
+				'',
+				blocked ? `Repo Lib ${version} cannot open your current workspace.` : `Repo Lib ${version} is ready to open`,
+			),
 			group(
 				'tool-actions',
 				button('Forget reminder', () => void open('forget'), 'small'),
-				button('Show in folder', () => void open(false), 'small', 'folder'),
-				button('Update and Restart', () => void open(true), 'primary', 'refresh'),
+				...(blocked
+					? []
+					: [
+							button('Show in folder', () => void open(false), 'small', 'folder'),
+							button('Update and Restart', () => void open(true), 'primary', 'refresh'),
+						]),
 			),
 		);
 		return actions;
@@ -841,11 +866,13 @@ export class Settings {
 							: 'Check GitHub for the latest ' + selected + ' build';
 		description.append(node('strong', '', headline));
 		const offer = group('release-offer');
-		if (status.installed) offer.append(this.restartActions(status.installed));
+		if (status.installed) offer.append(this.restartActions(status.installed, status.installedBlocked));
 		if (status.phase === 'available' && status.version) {
 			const version = status.version;
 			const registryBlocked =
 				this.workspace?.multiWorkspace && (status.legacy || status.workspaceFormat !== 'repo-lib-workspaces-1');
+			const vaultBlocked =
+				this.workspace?.vaultRegistry && (registryBlocked || status.vaultFormat !== 'repo-lib-vaults-1');
 			offer.append(this.notes(version, status.notes ?? ''));
 			const installers = status.installers ?? [];
 			const choices = group('tool-actions installer-actions');
@@ -856,6 +883,14 @@ export class Settings {
 				rpm: 'Fedora (.rpm)',
 			};
 			if (status.incompatible) description.append(node('p', 'pending', status.incompatible));
+			else if (vaultBlocked)
+				description.append(
+					node(
+						'p',
+						'pending',
+						'This build cannot confirm support for encrypted libraries. Keep this copy or choose a compatible release.',
+					),
+				);
 			else if (registryBlocked)
 				description.append(
 					node(
@@ -929,8 +964,9 @@ export class Settings {
 		}
 	}
 	private backup(host: HTMLElement) {
+		const encrypted = !!this.workspace?.vault;
 		const create = button('Export backup…', () => this.launch('exportWorkspace'), 'primary', 'store');
-		create.disabled = !this.workspace;
+		create.disabled = !this.workspace || !!this.workspace.locked;
 		host.append(
 			title('Private workspace backups', 'archive'),
 			...(this.workspace ? [node('p', 'muted', 'Active workspace · ' + visiblePath(this.workspace.name))] : []),
@@ -939,7 +975,7 @@ export class Settings {
 				icon('drive'),
 				group(
 					'',
-					node('h3', '', 'Plaintext files may contain secrets'),
+					node('h3', '', encrypted ? 'Encrypted workspace backup' : 'Plaintext files may contain secrets'),
 					node('p', '', 'Keep backups outside Git. Store them privately and import only copies you trust.'),
 				),
 			),
@@ -949,7 +985,10 @@ export class Settings {
 					'backup-export',
 					control(
 						'Export workspace',
-						'Save the active workspace’s registered projects, shared files, profile versions, archived profiles and restore addresses in a new folder.',
+						encrypted
+							? (this.workspace?.locked ? 'Unlock the library to export. ' : '') +
+									'Save this workspace and the shared files it inherits in an encrypted backup. Other workspaces stay separate.'
+							: 'Save the active workspace’s registered projects, shared files, profile versions, archived profiles and restore addresses in a new folder.',
 						create,
 					),
 				),
@@ -957,7 +996,9 @@ export class Settings {
 					'backup-import',
 					control(
 						'Import workspace',
-						'Verify a backup against matching Git checkouts, then activate a new library for this workspace. Existing files and other workspaces stay intact.',
+						encrypted
+							? 'Choose the matching worktree and a new encrypted library folder. Recovery leaves your checkout and other workspaces intact.'
+							: 'Verify a backup against matching Git checkouts, then activate a new library for this workspace. Existing files and other workspaces stay intact.',
 						button('Import backup…', () => this.launch('importWorkspace'), '', 'restore'),
 					),
 				),
@@ -965,7 +1006,8 @@ export class Settings {
 			node(
 				'p',
 				'muted help-copy',
-				'Backups exclude Git source, unsaved worktree changes, app preferences and diagnostics. A previous workspace configuration is preserved beside the imported library.',
+				'Backups exclude Git source, unsaved worktree changes, app preferences and diagnostics.' +
+					(encrypted ? '' : ' A previous workspace configuration is preserved beside the imported library.'),
 			),
 		);
 	}

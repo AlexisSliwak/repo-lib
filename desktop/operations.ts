@@ -2,7 +2,44 @@ import {isReviewSelection, type ReadReviewFile, type WorkflowUi} from '../src/co
 import {GitCommandError} from '../src/core/git.js';
 import {CancelledError} from '../src/core/errors.js';
 import {workflowFailure} from '../src/ui/workflow-failure.js';
-import type {Answer, Outcome, Preview, Progress, Prompt, Question} from './contracts.js';
+import type {VaultKeyring} from '../src/core/vault-keyring.js';
+import {
+	lockedWorkspace,
+	type Answer,
+	type Outcome,
+	type Preview,
+	type Progress,
+	type Prompt,
+	type Question,
+	type Workspace,
+} from './contracts.js';
+
+type Binding = Pick<Workspace, 'libraryRoot' | 'worktreeRoot' | 'vault'>;
+export function sameBinding(a: Binding | null, b: Binding | null) {
+	return (
+		a?.libraryRoot === b?.libraryRoot &&
+		a?.worktreeRoot === b?.worktreeRoot &&
+		a?.vault?.id === b?.vault?.id &&
+		a?.vault?.member === b?.vault?.member
+	);
+}
+
+// A key authenticates a whole library. Only the explicitly opened member may
+// use it, even if the CLI changes the selection to another member of that vault.
+export function vaultView(
+	next: Workspace,
+	previous: Workspace | null,
+	keys: Pick<VaultKeyring, 'has'>,
+	approved?: Workspace['vault'],
+): Workspace {
+	if (!next.vault) return next;
+	const opened = approved?.id === next.vault.id && approved.member === next.vault.member;
+	if ((previous && !sameBinding(previous, next)) || (previous?.locked !== false && !opened) || !keys.has(next.vault.id))
+		return lockedWorkspace(next);
+	// workspaceWithKeys associates the full profile registry with this object.
+	next.locked = false;
+	return next;
+}
 
 /** The main process owns the pending prompt and drains a cancelled operation before accepting another. */
 export class Operations {
@@ -16,10 +53,17 @@ export class Operations {
 	private previewController: AbortController | undefined;
 	private previewFinished: Promise<void> = Promise.resolve();
 
-	constructor(private readonly emit: (event: Progress) => void) {}
+	constructor(
+		private readonly emit: (event: Progress) => void,
+		private readonly vaultKeys?: WorkflowUi['vaultKeys'],
+	) {}
 
 	get running() {
 		return this.active !== undefined;
+	}
+
+	get awaitingAnswer() {
+		return this.prompt !== undefined;
 	}
 
 	directoryQuestion(id: number) {
@@ -73,7 +117,7 @@ export class Operations {
 		return result;
 	}
 
-	answer(id: number, value: unknown): boolean {
+	answer(id: number, value: unknown, saveText?: (text: string) => void): boolean {
 		const pending = this.prompt;
 		if (!pending || pending.question.id !== id) return false;
 		const q = pending.question;
@@ -83,7 +127,11 @@ export class Operations {
 			if (typeof value !== 'boolean') return false;
 		} else if (typeof value !== 'string') return false;
 		if (q.kind === 'select' && !q.options.some(option => option.value === value)) return false;
-		if (q.kind === 'text' && (typeof value !== 'string' || !value.trim() || value.includes('\0'))) return false;
+		if (q.kind === 'secret' && (typeof value !== 'string' || !value.trim() || /[\r\n\0]/u.test(value))) return false;
+		if (q.kind === 'text') {
+			if (typeof value !== 'string' || !value.trim() || value.includes('\0')) return false;
+			saveText?.(value);
+		}
 		this.prompt = undefined;
 		this.previewController?.abort();
 		pending.resolve(value);
@@ -108,6 +156,8 @@ export class Operations {
 		const {signal} = controller;
 		const ask = (question: Question, preview?: ReadReviewFile): Promise<Answer> => {
 			signal.throwIfAborted();
+			// A background listing has no operation dialog to answer a prompt.
+			if (quiet) throw new Error('Unlock the library before continuing.');
 			const prompt = {...question, id: ++this.serial};
 			return new Promise((resolve, reject) => {
 				this.prompt = {question: prompt, resolve, reject, ...(preview && {preview})};
@@ -116,6 +166,8 @@ export class Operations {
 		};
 		const ui: WorkflowUi = {
 			signal,
+			...(this.vaultKeys && {vaultKeys: this.vaultKeys}),
+			secret: async message => String(await ask({kind: 'secret', message})),
 			text: async (message, placeholder = '', field) =>
 				String(await ask({kind: 'text', message, placeholder, ...field})),
 			select: async (message, options) => String(await ask({kind: 'select', message, options})),

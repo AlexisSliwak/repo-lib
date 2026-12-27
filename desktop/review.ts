@@ -19,13 +19,20 @@ import {
 
 import type {ReviewPreferences} from './preferences.js';
 type Layout = ReviewPreferences['layout'];
-type Action = 'create' | 'replace' | 'remove';
+type Action = 'create' | 'replace' | 'remove' | 'publish' | 'remember';
 export interface ReviewTarget {
 	file: string;
 	profileId: string | undefined;
-	action: 'create' | 'replace';
+	linked?: boolean;
+	action: 'create' | 'replace' | 'linked';
 }
-const statuses = {create: 'Added', replace: 'Modified', remove: 'Deleted'};
+const statuses = {
+	create: 'Added',
+	replace: 'Modified',
+	remove: 'Deleted',
+	publish: 'Update library',
+	remember: 'Remember match',
+};
 function lineCell(line: DiffLine | undefined, side: 'old' | 'new' | 'both', showEndings: boolean) {
 	const cell = group('diff-line ' + (line?.kind ?? 'blank'));
 	if (!line) return cell;
@@ -175,7 +182,7 @@ export function reviewPanel(
 		visiblePath(plan.labels && Object.hasOwn(plan.labels, file) ? plan.labels[file]! : file);
 	const operation = plan.profileChange?.operation;
 	// A profile change can affect both sides. A cleanup-only plan never copies to the worktree.
-	const directional = !fixed && (plan.create.length > 0 || plan.replace.length > 0);
+	const directional = !fixed && plan.direction !== 'linked' && (plan.create.length > 0 || plan.replace.length > 0);
 	const root = (label: string, path: string, glyph: 'folder' | 'archive') =>
 		group('review-root', icon(glyph), group('', node('span', '', label), node('code', '', visiblePath(path))));
 	const worktree = root(
@@ -193,6 +200,7 @@ export function reviewPanel(
 	else if (storing) roots.append(worktree, icon('arrow'), library);
 	else roots.append(library, icon('arrow'), worktree);
 	const groups = [
+		{action: 'publish', paths: plan.publish ?? [], title: 'Update library for all joined worktrees'},
 		{
 			action: 'create',
 			paths: plan.create,
@@ -215,20 +223,32 @@ export function reviewPanel(
 			paths: plan.removeFromLibrary,
 			title: fixed ? 'Remove profile copy' : 'Remove from library · now tracked by Git',
 		},
+		{action: 'remember', paths: plan.remember ?? [], title: 'Remember matches · files stay unchanged'},
 		{action: 'remove', paths: plan.removeFromWorktree ?? [], title: 'Remove from worktree · saved in outgoing profile'},
 	] as const;
 	const all = groups.flatMap(group => group.paths);
+	const linked = new Set(plan.linkedFiles);
+	const atRisk = new Set(plan.atRisk);
 	const focused = focus !== undefined && !fixed;
 	const focusFile = focus?.file;
-	// Only preselect the same action on the same stored copy. A new override,
-	// a removed override, or a newly created local file needs a fresh choice.
+	// A profile or worktree link can change between comparison and review.
 	const target =
 		focused &&
+		focus.action !== 'linked' &&
 		plan[focus.action].includes(focus.file) &&
+		linked.has(focus.file) === !!focus.linked &&
 		(plan.copyProfiles && Object.hasOwn(plan.copyProfiles, focus.file) ? plan.copyProfiles[focus.file] : undefined) ===
 			focus.profileId;
 	const included = new Set<string>(
-		fixed ? all : focused ? (target && preferences.selectAll ? [focus.file] : []) : preferences.selectAll ? all : [],
+		fixed
+			? all
+			: !preferences.selectAll
+				? []
+				: focused
+					? target && !atRisk.has(focus.file)
+						? [focus.file]
+						: []
+					: all.filter(file => !atRisk.has(file)),
 	);
 	const count = all.length;
 	const overview = group('review-overview', node('h3', '', fixed ? 'Changes to apply together' : 'Selected changes'));
@@ -313,12 +333,14 @@ export function reviewPanel(
 			node(
 				'p',
 				'focus-notice',
-				target
-					? visiblePath(focus.file) +
+				focus.action === 'linked' || (target && atRisk.has(focus.file))
+					? 'Review the linked changes before selecting this file.'
+					: target
+						? visiblePath(focus.file) +
 							(preferences.selectAll
 								? ' is the only file checked to start.'
 								: ' is ready to review. Nothing is checked.')
-					: 'This file or its scope changed. Nothing is checked. Review the new plan or cancel.',
+						: 'This file or its scope changed. Nothing is checked. Review the new plan or cancel.',
 			),
 		);
 	let selected: {file: string; action: Action} | undefined;
@@ -348,7 +370,7 @@ export function reviewPanel(
 				? 'Profile'
 				: operation === 'share'
 					? 'Shared'
-					: storing || (selected.action === 'remove' && !fixed)
+					: storing || selected.action === 'publish' || (selected.action === 'remove' && !fixed)
 						? 'Library'
 						: 'Worktree';
 		if (preview && preview.kind !== 'unavailable') {
@@ -365,6 +387,8 @@ export function reviewPanel(
 			let message: string;
 			if (!preview) message = 'Loading file differences…';
 			else if (preview.kind === 'unavailable') message = 'File unavailable or changed. Cancel and start a new review.';
+			else if (selected.action === 'remember')
+				message = 'These files match. Only the encrypted record of this match will change.';
 			else if (preview.kind === 'binary') message = 'Binary or non-UTF-8 file. A text diff is unavailable.';
 			else if (preview.kind === 'large') message = 'This file exceeds the 256 KiB text preview limit.';
 			else if (!diff) message = 'This change contains too many lines for an inline diff.';
@@ -517,6 +541,10 @@ export function reviewPanel(
 					const row = button(label, () => void select(file, action, row), 'diff-file ' + action, 'file');
 					row.setAttribute('aria-label', statuses[action] + ' ' + label);
 					row.title = label;
+					if (atRisk.has(file)) {
+						row.prepend(icon('alert'));
+						row.title = 'Linked changes could be lost. Compare the copies before selecting this file.';
+					}
 					if (target && file === focusFile) row.classList.add('focused-file');
 					if (selected?.file === file) row.setAttribute('aria-current', 'true');
 					const box = node('input');
@@ -524,6 +552,12 @@ export function reviewPanel(
 					box.value = file;
 					box.checked = included.has(file);
 					box.setAttribute('aria-label', 'Include ' + label);
+					if (linked.has(file)) {
+						row.append(node('span', 'scope personal', 'Linked'));
+						row.title += ' · Linked across worktrees';
+						row.setAttribute('aria-description', 'Linked across worktrees');
+						box.setAttribute('aria-description', 'Linked across worktrees');
+					}
 					box.onchange = () => {
 						if (box.checked) included.add(file);
 						else included.delete(file);
@@ -595,8 +629,9 @@ export function openComparison(
 	scope: string,
 	layout: Layout,
 	read: () => Promise<Preview>,
-	review: (command: 'push' | 'pull', action: ReviewTarget['action']) => void,
+	review: (command: 'push' | 'pull', action: 'create' | 'replace') => void,
 	reload: () => void,
+	syncLinked?: () => void,
 ) {
 	const {dialog, dismiss} = transientDialog('comparison', 'Compare ' + visiblePath(file));
 	const close = iconButton('Close comparison', 'close', dismiss);
@@ -649,7 +684,9 @@ export function openComparison(
 				return;
 			}
 			const missing = preview.beforeBytes === null;
-			hint.textContent = 'Restore checks Git first. You’ll review any changes before applying them.';
+			hint.textContent = syncLinked
+				? 'Review this file alone. Git and other checkouts stay unchanged.'
+				: 'Restore checks Git first. You’ll review any changes before applying them.';
 			sides.append(
 				node('span', '', 'Worktree · ' + size(preview.beforeBytes)),
 				node('span', '', 'Library · ' + size(preview.afterBytes)),
@@ -668,6 +705,16 @@ export function openComparison(
 								? 'The saved file is empty.'
 								: 'This file has too many lines to preview.';
 				body.replaceChildren(node('p', 'diff-empty', message));
+			}
+			if (syncLinked) {
+				footer.insertBefore(
+					syncButton('Review linked sync', 'linked', () => {
+						dismiss();
+						syncLinked();
+					}),
+					done,
+				);
+				return;
 			}
 			const start = (cmd: 'push' | 'pull') => {
 				dismiss();

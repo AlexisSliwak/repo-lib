@@ -166,9 +166,38 @@ main:has(> .setup-panel) {
 .setup-warning .icon {
 	color: var(--amber);
 }
+.setup-vault {
+	flex-wrap: wrap;
+	justify-content: center;
+	column-gap: 22px;
+	margin-top: 15px;
+}
+.encryption-dialog .dialog-body {
+	display: grid;
+	gap: 10px;
+}
+.encryption-dialog .setup-choice {
+	justify-content: flex-start;
+	padding: 12px 14px;
+	gap: 12px;
+}
+.encryption-dialog .setup-choice > .icon:first-child {
+	margin: 0;
+	color: var(--accent);
+}
+.encryption-dialog .muted {
+	font-size: 13px;
+}
+.locked-library {
+	display: grid;
+	justify-items: center;
+	gap: 16px;
+	max-width: 500px;
+	margin: 10vh auto 0;
+}
 @media (max-height: 710px) {
 	.archive-art {
-		width: 200px;
+		width: 168px;
 	}
 	.setup-panel > p {
 		margin: 9px auto 16px;
@@ -177,8 +206,9 @@ main:has(> .setup-panel) {
 	.button.setup-choice {
 		padding: 12px 16px;
 	}
+	.setup-vault,
 	.setup-warning {
-		margin-top: 15px;
+		margin-top: 10px;
 	}
 }
 .limited-check,
@@ -698,6 +728,9 @@ main:has(> .setup-panel) {
 	height: 18px;
 	color: var(--accent);
 }
+.button.sync-direction.linked .icon {
+	color: var(--violet);
+}
 .button.sync-direction.pull .icon {
 	color: var(--blue);
 }
@@ -860,6 +893,7 @@ main:has(> .setup-panel) {
 .file-condition.missing {
 	color: var(--blue);
 }
+.file-condition.conflict,
 .file-condition.tracked,
 .file-condition.blocked {
 	color: var(--red);

@@ -1,9 +1,10 @@
 import {ConfirmInput, Select, Spinner, TextInput} from '@inkjs/ui';
-import {Box, Text, useApp, useInput} from 'ink';
+import {Box, Text, useApp, useInput, usePaste, useStdin} from 'ink';
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {workflowFailure} from './workflow-failure.js';
 import {CancelledError} from '../core/errors.js';
 import type {WorkflowUi} from '../core/workflows.js';
+import {editSecret} from './line-workflow.js';
 import {messageStyle, type MessageKind} from './message-style.js';
 
 interface Message {
@@ -14,14 +15,65 @@ interface Message {
 
 interface Prompt {
 	id: number;
-	message: string;
-	hint: string;
 	input: React.JSX.Element;
 }
 
 export interface WorkflowAppProps {
 	workflow(ui: WorkflowUi): Promise<unknown>;
 	interactive?: boolean;
+}
+
+function question(message: string, hint: string, input?: React.JSX.Element) {
+	return (
+		<>
+			<Text bold>{message}</Text>
+			{input}
+			<Text color="gray">{hint} · Esc to cancel</Text>
+		</>
+	);
+}
+
+function SecretInput({message, submit, cancel}: {message: string; submit(value: string): void; cancel(): void}) {
+	const {stdin} = useStdin();
+	const [ready, setReady] = useState(false);
+	const characters = useRef<string[]>([]);
+	const accept = (input: string) => {
+		const result = editSecret(characters.current, input);
+		if (result === 'cancel') cancel();
+		if (result === 'submit') {
+			submit(characters.current.join(''));
+			characters.current.length = 0;
+		}
+	};
+	useInput((input, key) => {
+		if (key.ctrl || key.escape || key.meta || key.tab) cancel();
+		else if (key.return) accept('\r');
+		else if (key.backspace) accept('\b');
+		else accept(input);
+	});
+	usePaste(text => {
+		// A paste cannot submit this prompt or answer the next one.
+		if (/\p{Cc}/u.test(text)) cancel();
+		else accept(text);
+	});
+	useEffect(() => {
+		if (!stdin.isTTY || !stdin.isRaw) {
+			cancel();
+			return;
+		}
+		stdin.on('end', cancel);
+		stdin.on('close', cancel);
+		stdin.on('error', cancel);
+		// Ink attaches input handlers after the first frame. A paste can arrive as soon as the prompt appears.
+		setReady(true);
+		return () => {
+			characters.current.length = 0;
+			stdin.off('end', cancel);
+			stdin.off('close', cancel);
+			stdin.off('error', cancel);
+		};
+	}, [stdin, cancel]);
+	return ready ? question(message, 'Input hidden · Enter to submit') : null;
 }
 
 export function WorkflowApp({
@@ -37,6 +89,10 @@ export function WorkflowApp({
 	const pendingMessages = useRef<Message[]>([]);
 	const started = useRef(false);
 	const cancellation = useRef(new AbortController());
+	const cancel = (): void => {
+		cancellation.current.abort(new CancelledError('Cancelled; any completed changes remain.'));
+		setPrompt(undefined);
+	};
 
 	const append = (kind: MessageKind, text: string): void => {
 		const pending = pendingMessages.current;
@@ -50,11 +106,7 @@ export function WorkflowApp({
 		});
 	};
 
-	const ask = async <T,>(
-		message: string,
-		hint: string,
-		input: (answer: (value: T) => void) => React.JSX.Element,
-	): Promise<T> => {
+	const ask = async <T,>(input: (answer: (value: T) => void) => React.JSX.Element): Promise<T> => {
 		const {signal} = cancellation.current;
 		signal.throwIfAborted();
 		if (!interactive) throw new Error('This command requires an interactive terminal for input.');
@@ -67,29 +119,42 @@ export function WorkflowApp({
 				setPrompt(undefined);
 				resolve(value);
 			};
-			setPrompt({id: sequence.current++, message, hint, input: input(answer)});
+			setPrompt({id: sequence.current++, input: input(answer)});
 		});
 	};
 
 	const ui = useMemo<WorkflowUi>(
 		() => ({
 			signal: cancellation.current.signal,
+			secret: message => ask<string>(answer => <SecretInput message={message} submit={answer} cancel={cancel} />),
 			text: (message, placeholder, field) =>
-				ask<string>(message, field?.detail ? field.detail + ' · Enter to submit' : 'Enter to submit', answer => (
-					<TextInput
-						defaultValue={field?.initial ?? placeholder ?? ''}
-						placeholder={field?.initial !== undefined ? (placeholder ?? '') : ''}
-						onSubmit={answer}
-					/>
-				)),
+				ask<string>(answer =>
+					question(
+						message,
+						field?.detail ? field.detail + ' · Enter to submit' : 'Enter to submit',
+						<TextInput
+							defaultValue={field?.initial ?? placeholder ?? ''}
+							placeholder={field?.initial !== undefined ? (placeholder ?? '') : ''}
+							onSubmit={answer}
+						/>,
+					),
+				),
 			select: (message, options) =>
-				ask<string>(message, '↑ ↓ to move · Enter to choose', answer => (
-					<Select options={[...options]} visibleOptionCount={Math.min(7, options.length)} onChange={answer} />
-				)),
+				ask<string>(answer =>
+					question(
+						message,
+						'↑ ↓ to move · Enter to choose',
+						<Select options={[...options]} visibleOptionCount={Math.min(7, options.length)} onChange={answer} />,
+					),
+				),
 			confirm: (message, acceptLabel) =>
-				ask<boolean>(message, `Y for ${acceptLabel ?? 'Yes'} · Enter for No`, answer => (
-					<ConfirmInput defaultChoice="cancel" onConfirm={() => answer(true)} onCancel={() => answer(false)} />
-				)),
+				ask<boolean>(answer =>
+					question(
+						message,
+						`Y for ${acceptLabel ?? 'Yes'} · Enter for No`,
+						<ConfirmInput defaultChoice="cancel" onConfirm={() => answer(true)} onCancel={() => answer(false)} />,
+					),
+				),
 			info: message => append('info', message),
 			warn: message => append('warning', message),
 			success: message => append('success', message),
@@ -143,11 +208,7 @@ export function WorkflowApp({
 
 	useInput(
 		(input, key) => {
-			if ((key.ctrl && input === 'c') || (key.escape && prompt)) {
-				const error = new CancelledError('Cancelled; any completed changes remain.');
-				cancellation.current.abort(error);
-				setPrompt(undefined);
-			}
+			if ((key.ctrl && input === 'c') || (key.escape && prompt)) cancel();
 		},
 		{isActive: interactive && finishedCode === undefined},
 	);
@@ -168,9 +229,7 @@ export function WorkflowApp({
 			{busyLabel === undefined ? null : <Spinner label={busyLabel} />}
 			{prompt === undefined ? null : (
 				<Box key={prompt.id} flexDirection="column" marginTop={1}>
-					<Text bold>{prompt.message}</Text>
 					{prompt.input}
-					<Text color="gray">{prompt.hint} · Esc to cancel</Text>
 				</Box>
 			)}
 		</Box>

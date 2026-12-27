@@ -52,6 +52,14 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.node == 24
         run: pnpm audit --audit-level high
 
+      - name: Verify concurrent vault publication and sharing
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 24
+        shell: bash
+        run: |
+          sudo -n apt-get update
+          sudo -n apt-get install -y --no-install-recommends z3
+          bash verification/check.sh
+
       - name: Check formatting, lint, types, tests, coverage and builds
         run: pnpm run check
 

@@ -3,6 +3,7 @@ import {isUtf8} from 'node:buffer';
 
 export const PROFILE_DIRECTORY = '.repo-lib-profiles';
 export const REMOTE_REPO_FILE = 'remote-repo.txt';
+export const VAULT_DIRECTORY = '.repo-lib-vault';
 
 /** UTF-8 encoding replaces unpaired UTF-16 surrogates, changing path/URL identity. */
 export function isWellFormedUnicode(value: string): boolean {
@@ -97,7 +98,7 @@ export function fromPortablePath(value: string): string {
 export function isReservedSegment(segment: string) {
 	// The checkout and its mirror can be on volumes with different case rules.
 	const name = segment.toLowerCase();
-	return name === '.git' || name === REMOTE_REPO_FILE || name === PROFILE_DIRECTORY;
+	return name === '.git' || name === REMOTE_REPO_FILE || name === PROFILE_DIRECTORY || name === VAULT_DIRECTORY;
 }
 
 /** Reserved segments apply to project identities as well as their payload. */

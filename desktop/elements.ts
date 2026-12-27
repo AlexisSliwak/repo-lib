@@ -1,4 +1,5 @@
 const paths = {
+	sync: 'M3 8h18l-5-5M21 16H3l5 5',
 	sidebar: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM9 4v16',
 	grid: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
 	list: 'M4 5h.1M4 12h.1M4 19h.1M9 5h12M9 12h12M9 19h12',
@@ -110,16 +111,19 @@ export function iconButton(label: string, glyph: Icon, action: () => void, extra
 	return el;
 }
 
-export function syncButton(label: string, command: 'push' | 'pull', click: () => void) {
+export function syncButton(label: string, command: 'push' | 'pull' | 'linked', click: () => void) {
 	const storing = command === 'push';
-	const control = button(label, click, 'sync-direction ' + command, storing ? 'store' : 'restore');
-	const direction = storing ? 'Worktree → Library' : 'Library → Worktree';
+	const linked = command === 'linked';
+	const control = button(label, click, 'sync-direction ' + command, linked ? 'sync' : storing ? 'store' : 'restore');
+	const direction = linked ? 'Worktree ↔ Library' : storing ? 'Worktree → Library' : 'Library → Worktree';
 	control.append(node('span', '', direction));
 	control.setAttribute('aria-label', label);
 	control.setAttribute('aria-description', direction);
-	control.title = storing
-		? 'Review updating saved copies and cleaning up files Git now tracks.'
-		: 'Check Git, then review restoring saved copies.';
+	control.title = linked
+		? 'Review both directions for linked files. Conflicts stay separate. No Git updates.'
+		: storing
+			? 'Review updating saved copies and cleaning up files Git now tracks.'
+			: 'Check Git, then review restoring saved copies.';
 	return control;
 }
 

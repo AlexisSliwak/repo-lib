@@ -182,7 +182,9 @@ it.each([version, nightly])('delivers verified in-app updates alongside installe
 			const name = `repo-lib-${build}-${suffix}`;
 			expect(update.archive.name).toBe(name);
 			expect(update.workspaceFormat).toBe('repo-lib-workspaces-1');
+			expect(update.vaultFormat).toBe('repo-lib-vaults-1');
 			expect(update.notes).not.toContain('repo-lib-workspaces');
+			expect(update.notes).not.toContain('repo-lib-vaults');
 			expect(update.notes).toContain('Better reviews');
 			expect(update.notes).not.toContain('releases/download');
 			expect(update.installers.map(asset => asset.url)).toEqual(

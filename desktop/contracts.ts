@@ -1,8 +1,8 @@
 import type {DesktopState, Preferences, SavedSession} from './preferences.js';
 import type {UpdateStatus} from './updater.js';
-import type {ProfileRequest, RestoreSource} from '../src/core/requests.js';
+import type {ProfileRequest, RestoreSource, VaultRequest} from '../src/core/requests.js';
 import type {ProfileView} from '../src/core/profiles.js';
-import type {WorkspaceSummary} from '../src/core/config.js';
+import type {VaultBinding, WorkspaceSummary} from '../src/core/config.js';
 import type {
 	RepositoryInfo,
 	StoredFile,
@@ -16,6 +16,8 @@ import type {
 export const commands = [
 	'init',
 	'workspace',
+	'vault',
+	'lock',
 	'installUpdate',
 	'exportWorkspace',
 	'importWorkspace',
@@ -40,7 +42,7 @@ export type WorkspaceAction =
 	| {workspace: 'add'}
 	| {workspace: 'switch' | 'rename' | 'archive' | 'unarchive'; target: string};
 
-export type CommandRequest = ProfileRequest | WorkspaceAction | RestoreSource;
+export type CommandRequest = ProfileRequest | WorkspaceAction | RestoreSource | VaultRequest;
 
 export interface Workspace {
 	name: string;
@@ -52,8 +54,15 @@ export interface Workspace {
 	projectKeys: string[];
 	usesProfiles: boolean;
 	multiWorkspace: boolean;
+	vaultRegistry?: boolean;
+	vault?: VaultBinding;
+	locked?: boolean;
 	activeProfiles: string[];
 	activeProfileKeys: string[];
+}
+// Keep workspace management available without disclosing the project catalog.
+export function lockedWorkspace(workspace: Workspace): Workspace {
+	return {...workspace, locked: true, projects: [], projectKeys: [], activeProfiles: [], activeProfileKeys: []};
 }
 export const formCommands = [
 	'workspace',
@@ -72,6 +81,7 @@ export interface Draft {
 }
 export type Question =
 	| ({kind: 'text'; message: string; placeholder: string; draft?: string} & TextField)
+	| {kind: 'secret'; message: string}
 	| {kind: 'select'; message: string; options: readonly SelectOption[]}
 	| {kind: 'confirm'; message: string; acceptLabel?: string}
 	| {kind: 'review'; plan: SyncReview};
@@ -79,6 +89,7 @@ export type Prompt = Question & {id: number};
 export type Answer = string | boolean | string[];
 export type Preview = ReviewContents | {kind: 'unavailable'};
 export type Progress =
+	| {kind: 'locked'}
 	| {kind: 'message'; level: 'info' | 'warn' | 'success'; message: string}
 	| {kind: 'busy'; message: string}
 	| {kind: 'prompt'; prompt: Prompt};

@@ -2,7 +2,8 @@ import {createHash} from 'node:crypto';
 import {renameSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {mkdir, readFile, readdir, rename, rm, truncate, writeFile} from 'node:fs/promises';
-import {expect, it} from 'vitest';
+import {expect, it, vi} from 'vitest';
+import * as filesystem from '../src/core/filesystem.js';
 import {Operations} from '../desktop/operations.js';
 import type {Progress} from '../desktop/contracts.js';
 import {createSandbox, FakeUi, git, initRepository, linkDirectory, type Sandbox} from './helpers.js';
@@ -370,6 +371,49 @@ it('blocks destination replacement, unexpected config changes and collisions wit
 	await saveConfig({...config, profiles: profiles.slice(1)}, options, config);
 	await expect(applyTransfer(plan, options)).rejects.toThrow(/changed/);
 	await expect(readdir(dest)).rejects.toMatchObject({code: 'ENOENT'});
+});
+
+it('reports the copied prefix in review order even when later backup files finish first', async () => {
+	await using box = await createSandbox();
+	const {config, shared, options} = await fixture(box);
+	const plan = await prepareTransfer(config, path.join(box.root, 'ordered'));
+	const {entries} = plan.source;
+	expect(entries.slice(0, 2).map(item => item.name)).toEqual(['app/common.bin', 'app/empty']);
+	const finished = new Set<string>();
+	let release!: () => void;
+	const later = new Promise<void>(resolve => {
+		release = resolve;
+	});
+	const copy = filesystem.copyFileAtomic;
+	const delayed = vi.spyOn(filesystem, 'copyFileAtomic').mockImplementation(async (...args) => {
+		const [source] = args;
+		if (source === path.join(shared, 'common.bin')) await later;
+		try {
+			await copy(...args);
+			finished.add(source);
+		} finally {
+			if (source === path.join(shared, 'empty')) release();
+		}
+	});
+	const reports: {done: number; bytes: bigint; prefixComplete: boolean}[] = [];
+	try {
+		await applyTransfer(plan, options, undefined, (done, bytes) => {
+			reports.push({
+				done,
+				bytes,
+				prefixComplete: entries.slice(0, done).every(({name}) => finished.has(path.join(config.libraryRoot, name))),
+			});
+		});
+	} finally {
+		delayed.mockRestore();
+	}
+	let total = 0n;
+	expect(reports).toEqual(
+		entries.map(({state}, index) => {
+			total += state.size;
+			return {done: index + 1, bytes: total, prefixComplete: true};
+		}),
+	);
 });
 
 it.each(['export', 'import'] as const)(

@@ -1,6 +1,6 @@
 ---
 name: audit-repo-lib
-description: "Audit repo-lib's file safety, Git synchronization, configuration, terminal workflows, and packaging; verify findings and plan or perform authorized audit follow-ups. Use for project or scoped audits, not audit-skill creation or routine feature work."
+description: "Audit repo-lib's encrypted and plaintext file safety, Git synchronization, configuration, terminal workflows, and packaging; verify findings and plan or perform authorized audit follow-ups. Use for project or scoped audits, not audit-skill creation or routine feature work."
 ---
 
 # Audit repo-lib
@@ -11,7 +11,7 @@ Produce evidence-backed findings and independently actionable fix groups for thi
 
 Resolve the repository containing this skill and read applicable AGENTS.md files and README.md. Refresh the anchors and commands below against current source; requirements come from the project instructions and documented product intent, not merely today's implementation.
 
-Prioritize preventing data loss and secret exposure. The plaintext library stores untracked machine-local files, never tracked source or reserved remote metadata as payload. The Git index defines tracked status. Canonical roots must not overlap; traversal and mutations must stay within the intended project and exclude links, junctions, Git administration, and nested projects. Keep `init` registration separate from payload import, explicit `add` separate from non-ignored bulk discovery, and missing worktree files separate from library deletion. Remote `pull` must fast-forward before overlay and refresh tracked paths before pruning/copying. Cancellation can leave completed Git updates or pruning in place; do not infer transaction-wide rollback from per-file replacement.
+Prioritize preventing data loss and secret exposure. Encrypted and legacy plaintext libraries preserve only untracked machine-local payload. Keep indexed files and remote metadata out of it. The Git index defines tracked status. Keep canonical roots disjoint except for an identical encrypted vault with distinct worktree members. Traversal and mutations must stay within the intended project and exclude links, junctions, Git administration and nested projects. Keep `init` registration separate from payload import, explicit `add` separate from non-ignored bulk discovery, and missing worktree files separate from library deletion. Remote `pull` must fast-forward before overlay and refresh tracked paths before pruning/copying. Distinguish a vault commit from completed Git, native file and configuration changes. Trace both the publishing and receiving worktrees for file links. Exercise cancellation, stale approvals, protected key handling and recovery with synthetic data. See the [vault walkthrough](references/project-context.md#encrypted-libraries).
 
 Honor the requested area/baseline. A scoped audit follows its consequential dependencies without expanding to unrelated areas. Audit-only writes are reports and their local ignore setup; application fixes, dependency changes, commits, and external posts require authorization in the user's request. Preserve existing edits and prior reports. Never inspect or exercise the user's real library, load personal configuration to run the CLI, or include real payload/credentials in reports. Use isolated fixtures from tests/helpers.ts.
 

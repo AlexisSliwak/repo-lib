@@ -37,6 +37,16 @@ describe('atomic staging cleanup diagnostics', () => {
 		await sandbox.cleanup();
 	});
 
+	it('reports a completed creation and a surviving temporary name if unlink fails', async () => {
+		const destination = path.join(sandbox.library, 'new-file');
+		failure.cleanup = true;
+		await expect(
+			replaceFileAtomic(destination, file => writeFile(file, 'private staging bytes'), 'create'),
+		).rejects.toThrow(/Already restored.*Temporary file cleanup.*cleanup denied/);
+		expect(await readFile(destination, 'utf8')).toBe('private staging bytes');
+		expect(failure.cleanupCalls).toBe(1);
+	});
+
 	it.each(['stage', 'rename', 'cancel'])(
 		'reports surviving staging after %s and cleanup fail, preserving the primary status',
 		async phase => {

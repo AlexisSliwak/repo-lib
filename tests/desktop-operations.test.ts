@@ -1,9 +1,11 @@
 import path from 'node:path';
 import {mkdir, readFile, stat, writeFile} from 'node:fs/promises';
 import {expect, it} from 'vitest';
-import {Operations} from '../desktop/operations.js';
-import type {Progress, Prompt} from '../desktop/contracts.js';
-import {registerWorkflow, pushWorkflow, listWorkflow} from '../src/core/workflows.js';
+import {Operations, sameBinding, vaultView} from '../desktop/operations.js';
+import type {Progress, Prompt, Workspace} from '../desktop/contracts.js';
+import {initWorkflow, registerWorkflow, pushWorkflow, listWorkflow, vaultWorkflow} from '../src/core/workflows.js';
+import {VaultKeyring} from '../src/core/vault-keyring.js';
+import {loadConfig} from '../src/core/config.js';
 import {GitCommandError} from '../src/core/git.js';
 import {AtomicCleanupError} from '../src/core/atomic-file.js';
 import {createSandbox, FakeUi, initRepository} from './helpers.js';
@@ -19,6 +21,132 @@ function session() {
 	};
 	return {messages, operations, question};
 }
+
+it('binds a cached key to the opened worktree, library and member, including after a CLI rebind', () => {
+	const vault = {id: 'a'.repeat(32), member: 'b'.repeat(32)};
+	const keys = {has: (id: string) => id === vault.id};
+	const workspace: Workspace = {
+		name: 'Personal',
+		workspaces: [],
+		vault,
+		libraryRoot: '/library',
+		worktreeRoot: '/local',
+		projects: ['private project'],
+		projectKeys: ['project-key'],
+		activeProfiles: ['private profile'],
+		activeProfileKeys: ['profile-key'],
+		usesProfiles: true,
+		multiWorkspace: true,
+		key: 'workspace-key',
+	};
+	const hidden = {locked: true, projects: [], projectKeys: [], activeProfiles: [], activeProfileKeys: []};
+	const initial = vaultView(workspace, null, keys);
+	expect(initial).toMatchObject(hidden);
+	expect(vaultView(workspace, initial, keys)).toMatchObject(hidden);
+	expect(vaultView(workspace, initial, {has: () => false}, vault)).toMatchObject(hidden);
+	const opened = vaultView(workspace, initial, keys, vault);
+	expect(opened).toMatchObject({locked: false, projects: ['private project']});
+	expect(vaultView({...workspace, name: 'Renamed'}, opened, keys).locked).toBe(false);
+	expect(vaultView(workspace, opened, {has: () => false})).toMatchObject(hidden);
+	for (const changed of [
+		{...workspace, libraryRoot: '/replacement'},
+		{...workspace, worktreeRoot: '/different'},
+		{...workspace, vault: {...vault, member: 'c'.repeat(32)}},
+		{...workspace, vault: {...vault, id: 'd'.repeat(32)}},
+	]) {
+		expect(sameBinding(opened, changed)).toBe(false);
+		expect(vaultView(changed, opened, keys)).toMatchObject(hidden);
+		expect(vaultView(changed, opened, keys, vault)).toMatchObject(hidden);
+	}
+	expect(sameBinding(opened, {libraryRoot: workspace.libraryRoot, worktreeRoot: workspace.worktreeRoot})).toBe(false);
+	expect(sameBinding(null, null)).toBe(true);
+	expect(sameBinding(opened, null)).toBe(false);
+});
+
+it('requests a passphrase once without offering a path picker or recording a text answer', async () => {
+	const {operations, messages, question} = session();
+	const secret = '  a fixture passphrase  ';
+	const edits: string[] = [];
+	let accepted = false;
+	const result = operations.run(async ui => {
+		accepted = (await ui.secret!('Unlock library')) === secret;
+		await ui.text('Directory');
+		return {};
+	});
+	await Promise.resolve();
+	const prompt = question();
+	expect(prompt).toEqual({id: prompt.id, kind: 'secret', message: 'Unlock library'});
+	expect(operations.directoryQuestion(prompt.id)).toBeUndefined();
+	for (const invalid of [false, [], '', '  ', 'a\0b', 'a\nb', 'a\rb']) {
+		expect(operations.answer(prompt.id, invalid)).toBe(false);
+	}
+	const edit = (value: string) => edits.push(value);
+	expect(operations.answer(prompt.id, secret, edit)).toBe(true);
+	await new Promise<void>(resolve => setImmediate(resolve));
+	expect(accepted).toBe(true);
+	expect(operations.answer(prompt.id, secret, edit)).toBe(false);
+	expect(operations.answer(question().id, 'fixture', edit)).toBe(true);
+	expect(await result).toEqual({status: 'completed'});
+	expect(edits).toEqual(['fixture']);
+	expect(JSON.stringify(messages)).not.toContain(secret);
+});
+
+it('never waits for an unlock during a background read or reuses a cancelled passphrase prompt', async () => {
+	const {operations, messages, question} = session();
+	const unlock = (quiet = false) =>
+		operations.run(async ui => {
+			await ui.secret!('Unlock library');
+			return {};
+		}, quiet);
+	expect(await unlock(true)).toMatchObject({status: 'failed', message: expect.stringMatching(/unlock/i)});
+	expect(messages).toEqual([]);
+	const first = unlock();
+	await Promise.resolve();
+	const old = question();
+	await operations.cancel();
+	expect(await first).toMatchObject({status: 'cancelled'});
+	const next = unlock();
+	await Promise.resolve();
+	expect(operations.answer(old.id, 'late passphrase')).toBe(false);
+	expect(operations.answer(question().id, 'current passphrase')).toBe(true);
+	expect(await next).toEqual({status: 'completed'});
+});
+
+it('sets up the first encrypted workspace and permits quiet reads only while its key is in memory', async () => {
+	await using sandbox = await createSandbox();
+	const options = {...sandbox.options(sandbox.root), env: {}};
+	const keys = new VaultKeyring();
+	const phrase = 'fixture passphrase for setup';
+	const answers = ['create', sandbox.library, sandbox.worktree, true, phrase, phrase];
+	const prompts: Prompt[] = [];
+	const fields: string[] = [];
+	const operations = new Operations(event => {
+		if (event.kind !== 'prompt') return;
+		prompts.push(event.prompt);
+		if (!operations.answer(event.prompt.id, answers.shift(), value => fields.push(value)))
+			throw new Error('Unexpected setup question');
+	}, keys);
+	const setup = await operations.run(async ui => {
+		await initWorkflow(ui, options);
+		return {};
+	});
+	expect(setup.status).toBe('completed');
+	const config = await loadConfig(options);
+	expect(config.vault).toBeDefined();
+	expect(keys.has(config.vault!.id)).toBe(true);
+	const inspect = () =>
+		operations.run(async ui => {
+			await vaultWorkflow(ui, {action: 'info'}, options, config);
+			return {};
+		}, true);
+	expect(await inspect()).toEqual({status: 'completed'});
+	keys.clear();
+	expect(await inspect()).toMatchObject({status: 'failed', message: expect.stringMatching(/unlock/i)});
+	expect(prompts.map(item => item.kind)).toEqual(['select', 'text', 'text', 'confirm', 'secret', 'secret']);
+	expect(fields).toEqual([sandbox.library, sandbox.worktree]);
+	expect(JSON.stringify(prompts)).not.toContain(phrase);
+	expect(await readFile(sandbox.configPath, 'utf8')).not.toContain(phrase);
+});
 
 it('accepts only unique files named in the pending review and rejects stale submissions', async () => {
 	const {operations, question} = session();

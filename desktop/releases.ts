@@ -4,6 +4,7 @@ import {record, type Channel} from './preferences.js';
 
 export const repository = 'https://github.com/AlexisSliwak/repo-lib';
 export const workspaceFormat = 'repo-lib-workspaces-1';
+export const vaultFormat = 'repo-lib-vaults-1';
 const api = 'https://api.github.com/repos/AlexisSliwak/repo-lib/releases';
 const releaseHosts = new Set(['github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com']);
 const stableVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
@@ -20,6 +21,7 @@ export interface Release {
 	version: string;
 	channel: Channel;
 	workspaceFormat?: typeof workspaceFormat;
+	vaultFormat?: typeof vaultFormat;
 	/** Workspace compatibility at check time. Explicit actions recheck the live configuration. */
 	blocked?: boolean;
 	archive: Asset;
@@ -241,6 +243,7 @@ export async function latestRelease(
 				installers,
 				notes: releaseNotes(body),
 				...(typeof body === 'string' && body.includes(`<!-- ${workspaceFormat} -->`) && {workspaceFormat}),
+				...(typeof body === 'string' && body.includes(`<!-- ${vaultFormat} -->`) && {vaultFormat}),
 			};
 		}
 		if (channel === 'Stable' || releases.length < 100) break;

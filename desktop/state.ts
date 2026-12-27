@@ -1,7 +1,8 @@
 import {hash} from 'node:crypto';
-import {lstat, readFile, unlink, writeFile} from 'node:fs/promises';
+import {readFile, unlink, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {replaceFileAtomic} from '../src/core/atomic-file.js';
+import {nativeFileStat} from '../src/core/vault-io.js';
 import {payloadPathIdentity} from '../src/core/path-policy.js';
 import {
 	activeConfig,
@@ -12,10 +13,11 @@ import {
 	type ConfigFile,
 	type ConfigPathOptions,
 	type ProjectProfile,
+	type RepoLibConfig,
 } from '../src/core/config.js';
 import {checkedPath, sameFileState, type FileState} from '../src/core/filesystem.js';
 import type {InstallReceipt} from './installer.js';
-import {isReleaseVersion, workspaceFormat} from './releases.js';
+import {isReleaseVersion, vaultFormat, workspaceFormat} from './releases.js';
 import {
 	commands,
 	failureReasons,
@@ -73,14 +75,22 @@ export function windowFrame(frame: Frame | null, [primary, ...others]: Rectangle
 
 // Keep keys compatible with existing pins, sessions, encrypted drafts and review overrides.
 const identity = (...parts: string[]) => hash('sha256', JSON.stringify(parts), 'hex');
+function workspaceKey({
+	libraryRoot,
+	worktreeRoot,
+	vault,
+}: Pick<RepoLibConfig, 'libraryRoot' | 'worktreeRoot' | 'vault'>) {
+	return vault ? identity(libraryRoot, worktreeRoot, vault.id, vault.member) : identity(libraryRoot, worktreeRoot);
+}
 export const profileKey = (id?: string) => (id ? identity(id) : '');
 // Keep inactive profile names and IDs in the main process, off the IPC snapshot.
 const profileRegistry = new WeakMap<Workspace, readonly ProjectProfile[]>();
 export function workspaceWithKeys(file: ConfigFile, previous?: Workspace | null): Workspace {
-	const {libraryRoot, worktreeRoot, projects, profiles = [], schemaVersion} = activeConfig(file);
+	const config = activeConfig(file);
+	const {libraryRoot, worktreeRoot, vault, projects, profiles = [], schemaVersion} = config;
 	const registry = workspaceRegistry(file);
 	const active = new Map(profiles.filter(p => p.active).map(p => [payloadPathIdentity(p.project), p]));
-	const key = identity(libraryRoot, worktreeRoot);
+	const key = workspaceKey(config);
 	const unchanged =
 		previous?.key === key &&
 		previous.projects.length === projects.length &&
@@ -89,6 +99,8 @@ export function workspaceWithKeys(file: ConfigFile, previous?: Workspace | null)
 		name: registry.active,
 		workspaces: workspaceSummary(registry),
 		multiWorkspace: 'workspaces' in file,
+		vaultRegistry: registry.format === vaultFormat,
+		...(vault && {vault}),
 		libraryRoot,
 		worktreeRoot,
 		projects: unchanged ? previous.projects : [...projects],
@@ -110,7 +122,7 @@ export function draftScope(workspace: Workspace | null, {command, project, reque
 		if (!workspace) return;
 		if (!target) return '';
 		const entry = workspace.workspaces.find(item => item.name === target);
-		return entry && identity(entry.libraryRoot, entry.worktreeRoot);
+		return entry && workspaceKey(entry);
 	}
 	if (!project) return '';
 	if (!workspace) return;
@@ -205,6 +217,8 @@ function installReceipt(value: unknown): InstallReceipt | null {
 		!record(value) ||
 		!isReleaseVersion(value.version) ||
 		(value.workspaceFormat !== undefined && value.workspaceFormat !== workspaceFormat) ||
+		(value.vaultFormat !== undefined &&
+			(value.vaultFormat !== vaultFormat || value.workspaceFormat !== workspaceFormat)) ||
 		typeof value.stamp !== 'string' ||
 		!/^[a-f0-9]{64}$/u.test(value.stamp) ||
 		typeof value.directory !== 'string' ||
@@ -224,6 +238,7 @@ function installReceipt(value: unknown): InstallReceipt | null {
 		stamp: value.stamp,
 		directory: value.directory,
 		...(value.workspaceFormat && {workspaceFormat: value.workspaceFormat}),
+		...(value.vaultFormat && {vaultFormat: value.vaultFormat}),
 	};
 }
 
@@ -279,7 +294,7 @@ function unsupportedState(data: Record<string, unknown>) {
 		unknownFields(data.updates, Object.keys(savedDefaults.updates)) ||
 		unknownFields(data.frame, ['x', 'y', 'width', 'height', 'maximized']) ||
 		unknownFields(data.session, ['workspace', 'view', 'project', 'descending', 'page']) ||
-		unknownFields(data.pendingInstall, ['version', 'stamp', 'directory', 'workspaceFormat'])
+		unknownFields(data.pendingInstall, ['version', 'stamp', 'directory', 'workspaceFormat', 'vaultFormat'])
 	);
 }
 const unavailable =
@@ -511,12 +526,12 @@ export class DesktopStore {
 				let staged: FileState | undefined;
 				await replaceFileAtomic(this.file, async temp => {
 					await writeFile(temp, data, {mode: 0o600, flag: 'wx'});
-					staged = await lstat(temp, {bigint: true});
+					staged = await nativeFileStat(temp);
 					await this.checkFile();
 				});
 				// A rename can change ctime. Never adopt an unrelated replacement
 				// as the file we may subsequently update or delete.
-				const saved = await lstat(this.file, {bigint: true});
+				const saved = await nativeFileStat(this.file);
 				if (
 					!staged ||
 					!saved.isFile() ||

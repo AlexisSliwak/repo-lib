@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import {mkdir, readdir, readFile, rename, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {expect, it, vi} from 'vitest';
-import {createSandbox, linkDirectory} from './helpers.js';
+import {createSandbox, linkDirectory, type Sandbox} from './helpers.js';
 import {
 	canUpdate,
 	latestRelease,
@@ -30,6 +30,8 @@ import {defaults} from '../desktop/preferences.js';
 
 const stable = '0.2.0',
 	nightly = '0.3.0-nightly-202612120922-gdddddddddd';
+const vaultCapabilities = {workspaceFormat: 'repo-lib-workspaces-1', vaultFormat: 'repo-lib-vaults-1'} as const;
+const vault = {id: 'a'.repeat(32), member: '1'.repeat(32)};
 const digest = (s: string | Buffer) => createHash('sha256').update(s).digest('hex');
 const sample = 'workspace-free archive';
 function fixture(version = stable, platform: NodeJS.Platform = 'linux', arch = 'x64', bytes: string | Buffer = sample) {
@@ -106,6 +108,7 @@ it('can look beyond the first page and reports no available builds without chang
 it.each(['0.3.0', nightly])('reads only the exact workspace marker from the selected %s release', async version => {
 	const {info} = fixture(version);
 	const marker = '<!-- repo-lib-workspaces-1 -->';
+	const vault = '<!-- repo-lib-vaults-1 -->';
 	const check = (body: unknown) =>
 		latestRelease(
 			releaseChannel(version),
@@ -115,7 +118,7 @@ it.each(['0.3.0', nightly])('reads only the exact workspace marker from the sele
 					info.prerelease
 						? [
 								{...info, body},
-								{...info, draft: true, body: marker},
+								{...info, draft: true, body: marker + '\n' + vault},
 							]
 						: {...info, body},
 				),
@@ -124,6 +127,18 @@ it.each(['0.3.0', nightly])('reads only the exact workspace marker from the sele
 		);
 	const release = await check(`## What’s new\r\n**Faster** updates\r\n${marker}\r\n## Desktop installers\r\nTable`);
 	expect(release.workspaceFormat).toBe('repo-lib-workspaces-1');
+	expect(release.vaultFormat).toBeUndefined();
+	const encrypted = await check(`## What’s new\r\nUpdates\r\n${marker}\r\n${vault}\r\n## Desktop installers\r\nTable`);
+	expect(encrypted).toMatchObject(vaultCapabilities);
+	expect(encrypted.notes).toBe('Updates');
+	for (const malformed of [
+		'repo-lib-vaults-1',
+		'<!-- repo-lib-vaults-10 -->',
+		'<!--repo-lib-vaults-1-->',
+		'<!-- repo-lib-vaults-1\u200b -->',
+	])
+		expect((await check(marker + '\n' + malformed)).vaultFormat).toBeUndefined();
+	expect((await check([marker, vault])).vaultFormat).toBeUndefined();
 	expect(release.notes).toBe('Faster updates');
 	expect((await check('Changes\n<!-- unfinished comment')).notes).toBe('Changes');
 	expect((await check(`${marker}\n## Desktop installers\nTable\n## In this nightly\nChanges`)).notes).toBe('Changes');
@@ -299,6 +314,34 @@ it('requires list support even for one workspace and protects active, inactive a
 		await expect(safeInstallParent(target, protectedRoots)).rejects.toThrow(/outside/);
 });
 
+it('requires both capabilities for a vault registry even with an archived vault and a plaintext active workspace', async () => {
+	await using box = await createSandbox();
+	const first = await createConfig({worktreeRoot: box.worktree, libraryRoot: box.library});
+	const registry = workspaceRegistry(first);
+	const config = {
+		...first,
+		worktreeRoot: path.join(box.root, 'other'),
+		libraryRoot: path.join(box.root, 'vault'),
+		vault,
+	};
+	const file = {
+		...registry,
+		format: vaultCapabilities.vaultFormat,
+		workspaces: [...registry.workspaces, {name: 'Archived', config, archived: true}],
+	};
+	expect(canOpenWorkspace(config, {version: nightly})).toBe(false);
+	for (const version of ['0.3.0', nightly]) {
+		expect(canOpenWorkspace(registry, {version, ...vaultCapabilities})).toBe(true);
+		expect(canOpenWorkspace(file, {version, ...vaultCapabilities})).toBe(true);
+		expect(canOpenWorkspace(file, {version, workspaceFormat: vaultCapabilities.workspaceFormat})).toBe(false);
+		expect(canOpenWorkspace(file, {version, vaultFormat: vaultCapabilities.vaultFormat})).toBe(false);
+		expect(canOpenWorkspace(file, {version, workspaceFormat: file.format})).toBe(false);
+		expect(canOpenWorkspace(file, {version, ...vaultCapabilities, vaultFormat: ['repo-lib-vaults-1']})).toBe(false);
+	}
+	expect(canUpdate(nightly, stable)).toBe(true);
+	expect(canOpenWorkspace(file, {version: stable, ...vaultCapabilities})).toBe(false);
+});
+
 it('protects all managed roots, links and Git projects, and cleans up a failed portable download', async () => {
 	await using box = await createSandbox();
 	await mkdir(box.library);
@@ -430,6 +473,32 @@ it('cancels and removes only its own partial download after writing bytes', asyn
 
 // The native packaging jobs exercise real signed bundles and Windows archives.
 // A disposable Linux archive lets us vary the manifest independently of the feed.
+async function installFixture(box: Sandbox, capabilities: Record<string, unknown>, body: string) {
+	const version = '0.3.0';
+	const base = 'Repo Lib-linux-' + process.arch;
+	const resources = path.join(box.worktree, base, 'resources', 'app');
+	await mkdir(path.join(resources, 'desktop'), {recursive: true});
+	await writeFile(path.join(box.worktree, base, 'Repo Lib'), 'fixture only', {mode: 0o700});
+	await writeFile(path.join(resources, 'desktop', 'main.js'), '// test');
+	await writeFile(
+		path.join(resources, 'package.json'),
+		JSON.stringify({name: 'repo-lib-desktop', version, main: 'desktop/main.js', ...capabilities}),
+	);
+	const bytes = execFileSync('/usr/bin/tar', ['-czf', '-', '-C', box.worktree, base]);
+	const {info, manifest} = fixture(version, process.platform, process.arch, bytes);
+	const signal = new AbortController().signal;
+	const release = await latestRelease('Stable', signal, async () => Response.json({...info, body}));
+	const installed = await installRelease(
+		release,
+		box.root,
+		[],
+		signal,
+		() => {},
+		async url => new Response(url === release.archive.url ? bytes : manifest),
+	);
+	return {installed, base, version};
+}
+
 it.runIf(process.platform === 'linux').each([
 	{format: 'repo-lib-workspaces-1', advertised: false, supported: true},
 	{format: undefined, advertised: true, supported: false},
@@ -439,30 +508,8 @@ it.runIf(process.platform === 'linux').each([
 	'verifies workspace support in the installed manifest and reopened receipt ($format)',
 	async ({format, advertised, supported}) => {
 		await using box = await createSandbox();
-		const version = '0.3.0';
-		const base = 'Repo Lib-linux-' + process.arch;
-		const resources = path.join(box.worktree, base, 'resources', 'app');
-		await mkdir(path.join(resources, 'desktop'), {recursive: true});
-		await writeFile(path.join(box.worktree, base, 'Repo Lib'), 'fixture only', {mode: 0o700});
-		await writeFile(path.join(resources, 'desktop', 'main.js'), '// test');
-		await writeFile(
-			path.join(resources, 'package.json'),
-			JSON.stringify({name: 'repo-lib-desktop', version, main: 'desktop/main.js', workspaceFormat: format}),
-		);
-		const bytes = execFileSync('/usr/bin/tar', ['-czf', '-', '-C', box.worktree, base]);
-		const {info, manifest} = fixture(version, process.platform, process.arch, bytes);
-		const signal = new AbortController().signal;
-		const release = await latestRelease('Stable', signal, async () =>
-			Response.json({...info, body: advertised ? '<!-- repo-lib-workspaces-1 -->' : ''}),
-		);
-		const installed = await installRelease(
-			release,
-			box.root,
-			[],
-			signal,
-			() => {},
-			async url => new Response(url === release.archive.url ? bytes : manifest),
-		);
+		const body = advertised ? '<!-- repo-lib-workspaces-1 -->' : '';
+		const {installed, base, version} = await installFixture(box, {workspaceFormat: format}, body);
 		const {directory, stamp} = installed;
 		const receipt = {
 			directory,
@@ -482,6 +529,33 @@ it.runIf(process.platform === 'linux').each([
 		}
 		await writeFile(path.join(directory, base, 'resources', 'app', 'package.json'), '{}');
 		await expect(reopened.executable()).rejects.toThrow(/installed files changed/);
+	},
+);
+
+it.runIf(process.platform === 'linux').each([
+	{workspace: true, vault: 'repo-lib-vaults-1', advertised: true, supported: true},
+	{workspace: true, vault: 'repo-lib-vaults-1', advertised: false, supported: false},
+	{workspace: true, vault: undefined, advertised: true, supported: false},
+	{workspace: true, vault: ['repo-lib-vaults-1'], advertised: true, supported: false},
+	{workspace: true, vault: 'repo-lib-vaults-2', advertised: true, supported: false},
+	{workspace: false, vault: 'repo-lib-vaults-1', advertised: true, supported: false},
+])(
+	'checks the vault capability in both release and app before a deferred restart ($workspace, $vault, $advertised)',
+	async ({workspace, vault, advertised, supported}) => {
+		await using box = await createSandbox();
+		const app = {
+			...(workspace && {workspaceFormat: vaultCapabilities.workspaceFormat}),
+			vaultFormat: vault,
+		};
+		const body = '<!-- repo-lib-workspaces-1 -->' + (advertised ? '\n<!-- repo-lib-vaults-1 -->' : '');
+		const {installed} = await installFixture(box, app, body);
+		expect(installed.vaultFormat).toBe(supported ? vaultCapabilities.vaultFormat : undefined);
+		const reopened = installation(installed);
+		await expect(reopened.executable()).resolves.toBe(await installed.executable());
+		if (!workspace || vault !== vaultCapabilities.vaultFormat) {
+			const claimed = installation({...installed, ...vaultCapabilities});
+			await expect(claimed.executable()).rejects.toThrow(/installed files changed/);
+		}
 	},
 );
 
@@ -695,6 +769,64 @@ it('updates live compatibility without fetching, cancels only automatic work and
 	}
 });
 
+it('stops an automatic download when a linked workspace requires vault support and retries on a supported offer', async () => {
+	await using box = await createSandbox();
+	const first = await createConfig({worktreeRoot: box.worktree, libraryRoot: box.library});
+	const registry = workspaceRegistry(first);
+	const file = workspaceRegistry({...first, vault});
+	let build: Release = {...(await valid(nightly)), workspaceFormat: vaultCapabilities.workspaceFormat};
+	const source = vi.fn(async () => ({...build, blocked: !canOpenWorkspace(file, build)}));
+	const {download, discard, finish} = heldDownload();
+	const updater = new Updater(stable, () => {}, source, download);
+	try {
+		updater.configure({...defaults(), channel: 'Nightly', automaticChecks: true, automaticDownloads: true});
+		updater.workspaceChanged(registry);
+		await vi.waitFor(() => expect(download).toHaveBeenCalledOnce());
+		updater.workspaceChanged(file);
+		expect(download.mock.calls[0]![1].aborted).toBe(true);
+		expect(updater.status.notify).toBe(false);
+		expect(updater.status.download).toBeUndefined();
+		finish();
+		await vi.waitFor(() => expect(discard).toHaveBeenCalledOnce());
+		build = {...build, ...vaultCapabilities};
+		await updater.check(true);
+		await vi.waitFor(() => expect(updater.status.download?.phase).toBe('ready'));
+		expect(updater.status).toMatchObject({...vaultCapabilities, notify: true});
+	} finally {
+		finish();
+		await updater.dispose();
+	}
+});
+
+it('rechecks the postponed build independently of the current offer when vault support becomes necessary', async () => {
+	await using box = await createSandbox();
+	const config = await createConfig({worktreeRoot: box.worktree, libraryRoot: box.library});
+	const registry = workspaceRegistry(config);
+	const encrypted = workspaceRegistry({...config, vault});
+	const latest = {...(await valid(nightly)), ...vaultCapabilities};
+	const send = vi.fn();
+	const updater = new Updater(stable, send, async () => latest);
+	try {
+		updater.configure({...defaults(), channel: 'Nightly'});
+		const version = nightly.replace('0922', '0915');
+		updater.installed({version, workspaceFormat: vaultCapabilities.workspaceFormat});
+		updater.workspaceChanged(encrypted);
+		expect(send).toHaveBeenLastCalledWith(expect.objectContaining({installed: version, installedBlocked: true}));
+		await updater.check();
+		expect(updater.status).toMatchObject({...vaultCapabilities, installed: version, installedBlocked: true});
+		updater.workspaceChanged(registry);
+		expect(updater.status.installedBlocked).toBeUndefined();
+		updater.installed({version, ...vaultCapabilities});
+		updater.workspaceChanged(encrypted);
+		expect(updater.status.installedBlocked).toBeUndefined();
+		expect(updater.status.installed).toBe(version);
+		updater.installed();
+		expect(updater.status.installed).toBeUndefined();
+	} finally {
+		await updater.dispose();
+	}
+});
+
 it.each(['single', 'registry'])(
 	'uses the %s configuration selected during a pending release check',
 	async selection => {
@@ -856,7 +988,7 @@ it('keeps manual checks and cancellation available during a download and can dis
 		updater.startDownload();
 		await vi.waitFor(() => expect(updater.status.download?.phase).toBe('ready'));
 		expect(download).toHaveBeenCalledTimes(2);
-		updater.installed(nightly);
+		updater.installed({version: nightly});
 		updater.installed();
 		expect(updater.status.installed).toBeUndefined();
 		expect(updater.available).toBe(build);
@@ -985,7 +1117,7 @@ it('invalidates late automatic downloads on opt-out and offers restart only for 
 		await updater.check(true);
 		expect(download).toHaveBeenCalledTimes(2);
 		expect(updater.cached?.release).toBe(build);
-		updater.installed(nightly);
+		updater.installed({version: nightly});
 		expect(updater.status.installed).toBe(nightly);
 		expect(updater.cached).toBeUndefined();
 		await updater.check(true);

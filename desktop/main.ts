@@ -1,17 +1,26 @@
 import {app, BrowserWindow, dialog, ipcMain, Menu, screen, session} from 'electron';
+import {unwatchFile, watchFile} from 'node:fs';
 import path from 'node:path';
 import {homedir} from 'node:os';
 import {fileURLToPath, pathToFileURL} from 'node:url';
-import {type ProjectProfile, activeConfig, assertCanonicalConfig, canonicalizePath} from '../src/core/config.js';
+import {
+	type ProjectProfile,
+	activeConfig,
+	assertCanonicalConfig,
+	canonicalizePath,
+	getConfigPath,
+} from '../src/core/config.js';
 import {CancelledError} from '../src/core/errors.js';
 import {assertSafePath} from '../src/core/filesystem.js';
-import {isProfileRequest, type WorkspaceRequest} from '../src/core/requests.js';
+import {isProfileRequest, isVaultRequest, type WorkspaceRequest} from '../src/core/requests.js';
+import {VaultKeyring} from '../src/core/vault-keyring.js';
 import {projectPaths} from '../src/core/projects.js';
 import {
 	addWorkflow,
 	checkProjectsWorkflow,
 	workspaceWorkflow,
 	transferWorkflow,
+	vaultWorkflow,
 	initWorkflow,
 	inspectProjectWorkflow,
 	profileWorkflow,
@@ -25,15 +34,17 @@ import {
 } from '../src/core/workflows.js';
 import {
 	commands,
+	lockedWorkspace,
 	projectCheck,
 	type Command,
 	type HandleRequest,
+	type Outcome,
 	type ProjectCheck,
 	type Progress,
 	type Workspace,
 } from './contracts.js';
 import type {FormDrafts} from './drafts.js';
-import {Operations} from './operations.js';
+import {Operations, sameBinding, vaultView} from './operations.js';
 import {DesktopStore, profileKey, windowFrame, workspaceWithKeys} from './state.js';
 import {readWorkspaceFile, reviewRemoval, startServices} from './services.js';
 
@@ -52,10 +63,83 @@ function send(event: Progress) {
 	if (window && !window.webContents.isDestroyed() && !window.webContents.isCrashed())
 		window.webContents.send('repo:progress', event);
 }
-const operations = new Operations(send);
+const vaultKeys = new VaultKeyring();
+const operations = new Operations(send, vaultKeys);
+const displayedProfiles = new Map<string, ProjectProfile[]>();
+let displayedFiles: {cwd: string; linked: Map<string, boolean>} | undefined;
+let changingWorkspace = false;
+let watching: string | undefined;
+
+function forgetView() {
+	if (watching) unwatchFile(watching, checkBinding);
+	watching = undefined;
+	operations.forgetComparison();
+	displayedProfiles.clear();
+	displayedFiles = undefined;
+	if (displayed?.vault) drafts.lock(displayed);
+}
+
+function forgetLibrary() {
+	forgetView();
+	vaultKeys.clear();
+	if (displayed?.vault) displayed = lockedWorkspace(displayed);
+}
+
+// Start watching as soon as unlock succeeds. The result dialog itself can
+// contain private filenames, before the renderer refreshes the catalog.
+async function loadWorkspace(opened?: Workspace['vault'], signal?: AbortSignal) {
+	if (!opened && operations.running) throw new Error('Finish the current operation first.');
+	operations.forgetComparison();
+	displayedFiles = undefined;
+	const previous = displayed;
+	const file = await readWorkspaceFile().catch(error => {
+		forgetLibrary();
+		if (opened) send({kind: 'locked'});
+		throw error;
+	});
+	signal?.throwIfAborted();
+	if ((!opened && operations.running) || displayed !== previous)
+		throw new Error('Reload the workspace before continuing.');
+	const changedMember = opened && (opened.id !== previous?.vault?.id || opened.member !== previous.vault.member);
+	const next = file && vaultView(workspaceWithKeys(file, previous), changedMember ? null : previous, vaultKeys, opened);
+	if (opened && (next?.vault?.id !== opened.id || next.vault.member !== opened.member || next.locked)) {
+		forgetLibrary();
+		send({kind: 'locked'});
+		throw new Error('The workspace changed. Reload the library before continuing.');
+	}
+	if (previous?.key !== next?.key || next?.locked) forgetView();
+	if (!next?.vault || next.locked) vaultKeys.clear();
+	else if (!watching) {
+		watching = getConfigPath();
+		watchFile(watching, {persistent: false, interval: 1000}, checkBinding);
+	}
+	displayed = next;
+	services.workspaceChanged(file);
+	return displayed;
+}
+
+// The CLI can replace the configuration while a comparison or a review is open.
+// Watch the path across atomic replacements, only while private files are visible.
+async function checkBinding() {
+	const previous = displayed;
+	// Ignore our own configuration write, but keep watching during setup questions.
+	const writing = () => changingWorkspace && !operations.awaitingAnswer;
+	if (writing() || !previous?.vault || previous.locked) return;
+	const file = await readWorkspaceFile().catch(() => null);
+	if (
+		writing() ||
+		displayed !== previous ||
+		(vaultKeys.has(previous.vault.id) && sameBinding(previous, file && activeConfig(file)))
+	)
+		return;
+	forgetLibrary();
+	void operations.cancel();
+	send({kind: 'locked'});
+}
 
 async function interruptWork(win: BrowserWindow) {
 	drafts.interrupt();
+	forgetLibrary();
 	const outcome = await operations.cancel();
 	// The renderer cannot show an unfinished private folder after it closes.
 	if (outcome?.reason === 'partial output' && !win.isDestroyed())
@@ -86,13 +170,23 @@ function workspaceRequest(value: unknown): WorkspaceRequest {
 	throw new Error('Invalid workspace request. Reload the workspace list.');
 }
 
-const displayedProfiles = new Map<string, ProjectProfile[]>();
-async function run(command: Command, project: unknown, request: unknown, recover: boolean) {
+async function run(command: Command, project: unknown, request: unknown, recover: boolean): Promise<Outcome> {
 	const owner = window!;
+	if (command === 'lock') {
+		forgetLibrary();
+		if (displayed?.vault) send({kind: 'locked'});
+		return {status: 'completed'};
+	}
 	if (command === 'checkProject') {
 		const checks: (ProjectCheck | null)[] = [];
 		const outcome = await operations.run(async ui => {
 			if (!displayed) throw new Error('Reload the library before checking projects.');
+			if (displayed.locked) throw new Error('Unlock the library before checking projects.');
+			if (displayed.vault) {
+				const file = await readWorkspaceFile();
+				if (!sameBinding(displayed, file && activeConfig(file)))
+					throw new Error('The workspace changed. Reload the library before checking projects.');
+			}
 			let selection: string[] | undefined;
 			if (request !== undefined) {
 				if (
@@ -121,15 +215,28 @@ async function run(command: Command, project: unknown, request: unknown, recover
 	const browsing = command === 'list' || command === 'compareAll';
 	return operations.run(
 		async ui => {
+			const vault = command === 'vault' && isVaultRequest(request) && !('name' in request) ? request : undefined;
+			if (command === 'vault' && !vault) throw new Error('Invalid encrypted library request.');
+			if (
+				displayed?.locked &&
+				command !== 'workspace' &&
+				command !== 'installUpdate' &&
+				(!vault || 'file' in vault || vault.action === 'backup')
+			)
+				throw new Error('Unlock the library before continuing.');
 			// A fresh listing may reflect a CLI profile switch since the library last loaded.
 			const projectForm = command === 'profile' || command === 'addRemote' || command === 'setUpstream';
 			const checkedFile = projectForm || recover ? await readWorkspaceFile() : undefined;
-			const fresh = checkedFile === undefined ? displayed : checkedFile && workspaceWithKeys(checkedFile, displayed);
+			const fresh =
+				checkedFile === undefined
+					? displayed
+					: checkedFile && vaultView(workspaceWithKeys(checkedFile, displayed), displayed, vaultKeys);
 			drafts.begin(command, recover ? displayed : fresh, project, request, recover);
 			if (recover) drafts.validateRecovery(fresh);
 			if (
 				!browsing &&
 				command !== 'repository' &&
+				vault?.action !== 'info' &&
 				!(command === 'profile' && isProfileRequest(request) && request.action === 'list')
 			) {
 				await services.store.begin(command);
@@ -138,29 +245,40 @@ async function run(command: Command, project: unknown, request: unknown, recover
 			if (command === 'installUpdate') return services.install(ui);
 			if (command === 'workspace') {
 				if (!displayed) throw new Error('Set up your first library before adding a workspace.');
-				await workspaceWorkflow(ui, workspaceRequest(request), {cwd: homedir()}, displayed.workspaces);
+				const choice = workspaceRequest(request);
+				const binding = await workspaceWorkflow(ui, choice, {cwd: homedir()}, displayed.workspaces);
+				ui.signal?.throwIfAborted();
+				if (binding) await loadWorkspace(binding, ui.signal);
+				else if (choice.action === 'switch' || choice.action === 'add') forgetLibrary();
 				displayedProfiles.clear();
+				displayedFiles = undefined;
 				return {};
 			}
 			if (command === 'exportWorkspace' || command === 'importWorkspace') {
+				if (displayed?.vault) throw new Error('Use encrypted backups for this library.');
 				await transferWorkflow(ui, command === 'exportWorkspace' ? 'export' : 'import', {cwd: homedir()}, displayed);
 				if (command === 'importWorkspace') displayedProfiles.clear();
 				return {};
 			}
 			const file = checkedFile === undefined ? await readWorkspaceFile() : checkedFile;
 			const current = file && activeConfig(file);
+			if (!sameBinding(current, displayed))
+				throw new Error('The workspace changed. Reload the library before continuing.');
+			if (vault && !('file' in vault)) {
+				const binding = await vaultWorkflow(ui, vault, {cwd: homedir()}, displayed);
+				ui.signal?.throwIfAborted();
+				if (binding && vault.action !== 'backup') await loadWorkspace(binding, ui.signal);
+				return {};
+			}
 			if (current) await assertCanonicalConfig(current);
 			if (command === 'init') {
 				if (current) throw new Error('A library is already configured. Reload the workspace.');
-				await initWorkflow(ui, {cwd: homedir(), reviewFolders: true});
+				const created = await initWorkflow(ui, {cwd: homedir(), reviewFolders: true});
+				ui.signal?.throwIfAborted();
+				if (created.vault) await loadWorkspace(created.vault, ui.signal);
 				return {};
 			}
-			if (
-				!current ||
-				!displayed ||
-				displayed.libraryRoot !== current.libraryRoot ||
-				displayed.worktreeRoot !== current.worktreeRoot
-			) {
+			if (!current || !displayed) {
 				throw new Error('The workspace changed. Reload the library before continuing.');
 			}
 			if (command === 'clone') return {project: await cloneRepositoryWorkflow(ui, current)};
@@ -192,16 +310,33 @@ async function run(command: Command, project: unknown, request: unknown, recover
 					root,
 					worktreeRoot: current.worktreeRoot,
 					libraryRoot: current.libraryRoot,
+					...(current.vault && {vault: current.vault}),
 					...(seen && {activeProfile: seen.find(item => item.active)?.id ?? ''}),
 					...(seen && command === 'profile' && {profiles: seen}),
 				},
 			};
 			ui.signal?.throwIfAborted();
 			switch (command) {
+				case 'vault':
+					if (
+						!current.vault ||
+						!vault ||
+						!('file' in vault) ||
+						displayedFiles?.cwd !== cwd ||
+						(vault.action === 'join'
+							? vault.file !== ''
+							: vault.action === 'sync' && !vault.file
+								? ![...displayedFiles.linked.values()].some(Boolean)
+								: displayedFiles.linked.get(vault.file) !== (vault.action !== 'share'))
+					)
+						throw new Error('Choose a saved file from the current project.');
+					await vaultWorkflow(ui, vault, options, displayed);
+					displayedFiles = undefined;
+					return {};
 				case 'register':
 					return {project: await registerWorkflow(ui, options)};
 				case 'repository':
-					return {repository: await repositoryInfoWorkflow(options, ui.signal)};
+					return {repository: await repositoryInfoWorkflow(options, ui.signal, ui)};
 				case 'addRemote':
 				case 'chooseRemote':
 				case 'setUpstream':
@@ -222,8 +357,18 @@ async function run(command: Command, project: unknown, request: unknown, recover
 					return {};
 				case 'list':
 				case 'compareAll': {
+					displayedFiles = undefined;
 					const {profile, rows, read} = await inspectProjectWorkflow(ui, options, command === 'compareAll');
+					ui.signal?.throwIfAborted();
 					displayedProfiles.set(cwd, profile.profiles);
+					if (current.vault) {
+						const overrides = new Set(profile.overrides);
+						const linked = new Map<string, boolean>();
+						for (const row of rows)
+							if (!overrides.has(row.file) && row.condition !== 'blocked' && row.condition !== 'tracked')
+								linked.set(row.file, !!row.linked);
+						displayedFiles = {cwd, linked};
+					}
 					return {
 						profile,
 						inspection: {
@@ -302,6 +447,7 @@ function createWindow() {
 		},
 	});
 	window = win;
+	win.on('focus', checkBinding);
 	win.webContents.setWindowOpenHandler(() => ({action: 'deny'}));
 	win.webContents.on('will-navigate', event => event.preventDefault());
 	win.webContents.on('will-attach-webview', event => event.preventDefault());
@@ -395,10 +541,9 @@ function createWindow() {
 		clearTimeout(timer);
 		screen.removeListener('display-removed', fit);
 		screen.removeListener('display-metrics-changed', fit);
+		forgetLibrary();
 		window = undefined;
 		displayed = null;
-		displayedProfiles.clear();
-		operations.forgetComparison();
 	});
 	win.once('ready-to-show', () => {
 		if (store.frame?.maximized) win.maximize();
@@ -413,6 +558,7 @@ if (!app.requestSingleInstanceLock()) {
 } else {
 	app.on('before-quit', () => {
 		quitting = true;
+		vaultKeys.clear();
 	});
 	app.on('second-instance', () => {
 		if (window?.isMinimized()) window.restore();
@@ -448,15 +594,7 @@ if (!app.requestSingleInstanceLock()) {
 				? Menu.buildFromTemplate([{role: 'appMenu'}, {role: 'editMenu'}, {role: 'windowMenu'}])
 				: null,
 		);
-		handle('workspace', async () => {
-			operations.forgetComparison();
-			const file = await readWorkspaceFile();
-			const next = file && workspaceWithKeys(file, displayed);
-			if (displayed?.key !== next?.key) displayedProfiles.clear();
-			displayed = next;
-			services.workspaceChanged(file);
-			return displayed;
-		});
+		handle('workspace', () => loadWorkspace());
 		handle('recovery', () => {
 			const {interrupted: command} = services.store;
 			const draft = drafts.summary(displayed);
@@ -483,27 +621,38 @@ if (!app.requestSingleInstanceLock()) {
 		handle('edit', (id, value) => {
 			drafts.edit(id, value);
 		});
-		handle('run', (command, project, request, recover) => {
+		handle('run', async (command, project, request, recover) => {
 			if (!commands.includes(command)) throw new Error('Unknown desktop command.');
 			if (operations.running) throw new Error('Finish the current operation first.');
-			return run(command, project, request, recover === true).then(result => {
+			changingWorkspace =
+				command === 'workspace' ||
+				(command === 'vault' &&
+					isVaultRequest(request) &&
+					!('file' in request) &&
+					request.action !== 'info' &&
+					request.action !== 'backup');
+			try {
+				const result = await run(command, project, request, recover === true);
 				drafts.finish(result);
+				if (result.status !== 'completed' && (!displayed?.vault || displayed.locked)) vaultKeys.clear();
 				// A library scan can visit hundreds of checkouts. Don't write a preference
 				// file or evict prior diagnostics for each row in that read-only scan.
 				if (command !== 'checkProject') void services.store.note(command, result.status, result.reason);
 				return result;
-			});
+			} finally {
+				changingWorkspace = false;
+				void checkBinding();
+			}
 		});
 		handle('answer', (id, value) => {
-			if (!operations.answer(id, value)) return false;
-			drafts.answered(id, value);
-			return true;
+			return operations.answer(id, value, text => drafts.answered(id, text));
 		});
 		handle('compare', (id, file) => {
 			return operations.compare(id, file);
 		});
 		handle('forgetComparison', () => {
 			operations.forgetComparison();
+			displayedFiles = undefined;
 		});
 		handle('preview', (id, file) => {
 			return operations.preview(id, file);

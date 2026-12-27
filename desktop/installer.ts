@@ -23,16 +23,27 @@ import {
 	needsOlderWorkspace,
 	platformAsset,
 	UpdateError,
+	vaultFormat,
 	workspaceFormat,
 	type Release,
 	type Request,
 } from './releases.js';
 
-// Nightlies sharing a base version may predate support for workspace lists.
-export function canOpenWorkspace(file: ConfigFile | null, build: {version: string; workspaceFormat?: unknown}) {
+export interface WorkspaceBuild {
+	version: string;
+	workspaceFormat?: unknown;
+	vaultFormat?: unknown;
+}
+
+// A plaintext active pair can still have encrypted siblings. Require explicit
+// capabilities for the entire registry, including on same-version Nightlies.
+export function canOpenWorkspace(file: ConfigFile | null, build: WorkspaceBuild) {
 	if (!file) return true;
-	if ('workspaces' in file) return !needsOlderWorkspace(build.version) && build.workspaceFormat === file.format;
-	return file.schemaVersion === 1 || !needsOlderWorkspace(build.version);
+	if ('workspaces' in file) {
+		if (needsOlderWorkspace(build.version) || build.workspaceFormat !== workspaceFormat) return false;
+		return file.format === workspaceFormat || (file.format === vaultFormat && build.vaultFormat === vaultFormat);
+	}
+	return !file.vault && (file.schemaVersion === 1 || !needsOlderWorkspace(build.version));
 }
 
 const execute = promisify(execFile);
@@ -98,19 +109,23 @@ export interface InstallReceipt {
 	version: string;
 	stamp: string;
 	workspaceFormat?: typeof workspaceFormat;
+	vaultFormat?: typeof vaultFormat;
 }
 
-async function installedFormat(directory: string, manifest: string, version: string) {
+async function installedFormats(directory: string, manifest: string, version: string) {
 	const {entry: metadata} = await checkedPath(directory, manifest, {allowMissing: false});
 	if (typeof metadata === 'string' || metadata.size > 16384n) invalid();
 	const pkg: unknown = JSON.parse((await readCapturedBytes(manifest, metadata)).toString());
 	if (!record(pkg) || pkg.name !== 'repo-lib-desktop' || pkg.version !== version || pkg.main !== 'desktop/main.js')
 		invalid();
-	return pkg.workspaceFormat === workspaceFormat ? workspaceFormat : undefined;
+	return {
+		workspaceFormat: pkg.workspaceFormat === workspaceFormat ? workspaceFormat : undefined,
+		vaultFormat: pkg.vaultFormat === vaultFormat ? vaultFormat : undefined,
+	};
 }
 
 export function installation(receipt: InstallReceipt) {
-	const {directory, stamp, version, workspaceFormat: expectedFormat} = receipt;
+	const {directory, stamp, version, workspaceFormat: expectedFormat, vaultFormat: expectedVault} = receipt;
 	const files = appPaths(process.platform, process.arch);
 	const root = path.join(directory, files.base);
 	const binary = path.join(directory, files.binary);
@@ -121,8 +136,9 @@ export function installation(receipt: InstallReceipt) {
 			try {
 				await assertSafePath(directory, binary, {allowMissing: false});
 				// A saved receipt cannot grant workspace support absent from the app itself.
-				const format = await installedFormat(directory, path.join(directory, files.manifest), version);
-				if (expectedFormat && expectedFormat !== format) throw changed();
+				const formats = await installedFormats(directory, path.join(directory, files.manifest), version);
+				if (expectedFormat && expectedFormat !== formats.workspaceFormat) throw changed();
+				if (expectedVault && (!expectedFormat || expectedVault !== formats.vaultFormat)) throw changed();
 				if ((await installationStamp(root)) !== stamp) throw changed();
 				return binary;
 			} catch {
@@ -132,13 +148,9 @@ export function installation(receipt: InstallReceipt) {
 	};
 }
 
-async function unpack(
-	directory: string,
-	archive: string,
-	version: string,
-	signal: AbortSignal,
-	checkDownload: () => Promise<void>,
-) {
+async function unpack(directory: string, release: Release, signal: AbortSignal, checkDownload: () => Promise<void>) {
+	const {version} = release;
+	const archive = release.archive.name;
 	const windows = process.platform === 'win32',
 		mac = process.platform === 'darwin';
 	const tar = windows ? path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : '/usr/bin/tar';
@@ -166,7 +178,7 @@ async function unpack(
 	await assertSafePath(directory, binary, {allowMissing: false});
 	const before = await fileState(binary, 'source');
 	if (!before?.size || (!windows && !(Number(before.mode) & 0o111))) invalid();
-	const format = await installedFormat(directory, manifest, version);
+	const formats = await installedFormats(directory, manifest, version);
 	const main = path.join(path.dirname(manifest), 'desktop/main.js');
 	await assertSafePath(directory, main, {allowMissing: false});
 	const script = await fileState(main, 'source');
@@ -176,7 +188,13 @@ async function unpack(
 		directory,
 		version,
 		stamp: await installationStamp(root),
-		...(format && {workspaceFormat: format}),
+		...(formats.workspaceFormat && {workspaceFormat}),
+		// A later conversion may require vault support even for an installation
+		// originally reviewed in a plaintext workspace.
+		...(formats.workspaceFormat &&
+			formats.vaultFormat &&
+			release.workspaceFormat === workspaceFormat &&
+			release.vaultFormat === vaultFormat && {vaultFormat}),
 	});
 }
 
@@ -344,7 +362,7 @@ export async function installRelease(
 	);
 	try {
 		progress('Checksums match. Unpacking the portable app…');
-		const installed = await unpack(stage.directory, release.archive.name, release.version, signal, stage.checkDownload);
+		const installed = await unpack(stage.directory, release, signal, stage.checkDownload);
 		await stage.ownedArchive();
 		signal.throwIfAborted();
 		await unlink(stage.archive);

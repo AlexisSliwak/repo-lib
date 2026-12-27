@@ -67,6 +67,23 @@ it('enables visible Ink prompts when both terminal streams are attached', async 
 	expect(process.exitCode).toBe(130);
 });
 
+it.each([
+	['create', 'Work'],
+	['encrypt'],
+	['link'],
+	['backup'],
+	['recover'],
+	['share', '.env'],
+	['join', '.env'],
+	['sync'],
+	['sync', '.env'],
+	['detach', '.env'],
+])('keeps interactive review available for vault %s', async (...args) => {
+	await run('vault', true, true, ...args);
+	expect(render).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({interactive: true}));
+	expect(process.exitCode).toBe(130);
+});
+
 it('uses plain JSON with no prompt or color even on an interactive terminal', async () => {
 	const output = await run('status', true, true, '--json');
 	expect(JSON.parse(output)).toMatchObject({profile: 'Shared', files: []});

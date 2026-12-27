@@ -3,7 +3,12 @@ import type {ProfileView} from '../src/core/profiles.js';
 import {button, group, icon, node, paginate, searchInput} from './elements.js';
 import {searchKey, searchTerms} from './catalog.js';
 
-export function profileBar(state: ProfileView, total: number, run: (request: ProfileRequest) => void) {
+export function profileBar(
+	state: ProfileView,
+	total: number,
+	run: (request: ProfileRequest) => void,
+	encrypted = false,
+) {
 	const manages = state.profiles.length > 0;
 	const current = state.profiles.find(item => item.active);
 	const lead = group(
@@ -14,7 +19,7 @@ export function profileBar(state: ProfileView, total: number, run: (request: Pro
 	const select = node('select', 'profile-select');
 	select.setAttribute('aria-label', 'Active profile');
 	for (const name of ['Shared', ...state.profiles.filter(item => !item.archived).map(item => item.name)]) {
-		const option = node('option', '', name);
+		const option = node('option', '', encrypted && name === 'Shared' ? 'Shared across profiles' : name);
 		option.value = name;
 		select.append(option);
 	}
@@ -50,14 +55,20 @@ export function profileBar(state: ProfileView, total: number, run: (request: Pro
 		button('New profile', () => run({action: 'create'}), 'small', 'plus'),
 	);
 	if (manages) actions.append(manage);
-	const hint = current
-		? 'New files go to ' + state.current + '. Shared files keep updating for every profile until you customize them.'
-		: manages
-			? 'Updates to Shared affect every profile without its own copy.'
-			: 'Use separate versions of .env and keep other files shared.';
-	const caption = current
-		? state.overrides.length + ' private · ' + (total - state.overrides.length) + ' shared'
-		: 'Shared by default';
+	const hint = encrypted
+		? 'Shared is the base for this worktree’s profiles. Only linked files sync across worktrees.'
+		: current
+			? 'New files go to ' + state.current + '. Shared files keep updating for every profile until you customize them.'
+			: manages
+				? 'Updates to Shared affect every profile without its own copy.'
+				: 'Use separate versions of .env and keep other files shared.';
+	const caption = encrypted
+		? current
+			? state.overrides.length + ' overrides · ' + (total - state.overrides.length) + ' base files'
+			: 'Base files for all profiles'
+		: current
+			? state.overrides.length + ' private · ' + (total - state.overrides.length) + ' shared'
+			: 'Shared by default';
 	const summary = node('span', 'profile-caption', manages ? caption : 'Keep a separate .env for each environment.');
 	summary.title = hint;
 	const bar = group('profile-bar', group('profile-top', controls, summary, actions), panel);

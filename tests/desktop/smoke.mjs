@@ -18,6 +18,8 @@ import {updateFixture} from './updates.mjs';
 const scratch = process.env.REPO_LIB_TEST_ROOT;
 if (!scratch || process.env.REPO_LIB_CONFIG !== path.join(scratch, 'config.json'))
 	throw new Error('A disposable test profile is required.');
+// A developer's automation credential never belongs in the synthetic desktop scenario.
+delete process.env.REPO_LIB_KEY_FILE;
 app.setName('Repo Lib');
 app.disableHardwareAcceleration();
 // Never access a developer’s personal OS keychain from the smoke suite.
@@ -120,23 +122,26 @@ async function smoke() {
 		await click('Help & logs');
 		const file = path.join(scratch, 'profile', 'repo-lib-desktop.json');
 		await writeFile(path.join(scratch, 'profile', 'other-installation'), 'untouched');
-		let response = 0,
-			reviewed = false;
+		let reviews = 0;
+		// Let the renderer acknowledge the click before the native decision can close its frame.
+		const deletion = Promise.withResolvers();
 		dialog.showMessageBox = async (_owner, options) => {
 			assert.equal(options.defaultId, 0);
 			assert.equal(options.cancelId, 0);
 			assert.deepEqual(options.buttons, ['Keep data', 'Delete data and quit']);
 			assert.match(options.detail, /preferences.*diagnostics.*backups/);
-			reviewed = true;
-			return {response};
+			reviews++;
+			assert.ok(reviews <= 2);
+			return reviews === 1 ? {response: 0} : deletion.promise;
 		};
 		const before = await readFile(file);
-		await click('Review deletion…');
-		for (let i = 0; i < 100 && !reviewed; i++) await delay(20);
-		assert.ok(reviewed);
-		assert.deepEqual(await readFile(file), before);
-		response = 1;
-		await click('Review deletion…');
+		for (const expected of [1, 2]) {
+			await click('Review deletion…');
+			for (let i = 0; i < 100 && reviews < expected; i++) await delay(20);
+			assert.equal(reviews, expected);
+			assert.deepEqual(await readFile(file), before);
+		}
+		deletion.resolve({response: 1});
 		return;
 	}
 	if (browsing) {
@@ -189,12 +194,12 @@ async function smoke() {
 		'The app name and release channel must fit at the smallest window size.',
 	);
 	assert.equal(
-		await run(`[...document.querySelectorAll('.setup-choice, .setup-warning')].every(el => {
+		await run(`[...document.querySelectorAll('.setup-choice, .setup-vault, .setup-warning')].every(el => {
 			const box = el.getBoundingClientRect();
 			return box.height > 0 && box.top >= 0 && box.bottom <= innerHeight && el.scrollWidth <= el.clientWidth;
 		})`),
 		true,
-		'Both setup choices and the plaintext warning must be visible together.',
+		'Setup, encrypted library options and the plaintext warning must be visible together.',
 	);
 	win.setSize(width, height);
 	await until(`Math.abs(window.innerWidth - ${originalViewport}) < 2`);
@@ -206,6 +211,10 @@ async function smoke() {
 	}
 	await click('Set up library');
 	await until("document.querySelector('#question-value')?.tagName === 'SELECT'");
+	assert.match(await run("document.querySelector('#question-value').selectedOptions[0].textContent"), /\bencrypted\b/i);
+	await run(
+		"{const mode=document.querySelector('#question-value');mode.value='empty';mode.dispatchEvent(new Event('change'));}",
+	);
 	assert.match(await run("document.querySelector('#question-hint').innerText"), /one project at a time/u);
 	await run(
 		"{const mode=document.querySelector('#question-value');mode.value='existing';mode.dispatchEvent(new Event('change'));}",

@@ -290,4 +290,277 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 	console.log(
 		'Verified workspace setup, cancellation, switching, archiving, restart, stale desktop actions and project isolation.',
 	);
+
+	// Reuse the two synthetic checkouts, starting from the original single pair.
+	await writeFile(configPath, original);
+	await click('Reload workspace');
+	await ready('Default');
+	await checkEncryptedLibraries({scratch, win, run, until, click, input, select, ready, personalSearch});
+}
+
+async function checkEncryptedLibraries({scratch, win, run, until, click, input, select, ready, personalSearch}) {
+	const configPath = path.join(scratch, 'config.json');
+	const folder = path.join(scratch, 'encrypted');
+	const original = path.join(scratch, 'personal-files', 'app', 'personal-only');
+	const local = path.join(scratch, 'personal', 'app');
+	const second = path.join(scratch, 'work');
+	const phrase = randomUUID();
+	const {workspaceWorkflow, vaultWorkflow} = await import(
+		pathToFileURL(path.join(process.env.REPO_LIB_TEST_APP, 'src/core/workflows.js')).href
+	);
+	const confirm = async pattern => {
+		await until("document.activeElement.closest('#operation-actions') && document.activeElement.textContent === 'No'");
+		assert.match(await run("document.querySelector('.prompt-title').innerText"), pattern);
+		await run("document.querySelector('#operation-actions .primary').click()");
+	};
+	const secret = async (value = phrase, cancel = false) => {
+		await until("document.activeElement.matches('#question-secret[type=password]')");
+		assert.ok(
+			await run(`{
+			const field = window.lastPassword = document.activeElement;
+			!field.value && field.autocomplete === 'off' && !field.spellcheck &&
+				!document.querySelector('#question-value, #operation-prompt button');
+		}`),
+		);
+		// Real text entry also exercises the field's input handler. Keep even the
+		// synthetic credential out of the harness's diagnostic expressions.
+		await win.webContents.insertText(value);
+		assert.ok(await run('window.repoLib.recovery().then(result => !result.draft)'));
+		await click(cancel ? 'Cancel operation' : 'Continue', '#operation button');
+		assert.ok(await run("window.lastPassword.value === '' && delete window.lastPassword"));
+	};
+	const done = async (name = 'Default', status = 'completed') => {
+		await until("!!document.querySelector('#operation-state ." + status + "')");
+		await click('Done', '#operation button');
+		await ready(name);
+	};
+	const locked = async name => {
+		await until("!!document.querySelector('.locked-library')");
+		await ready(name);
+		assert.equal(await run("document.body.textContent.includes('personal-only')"), false);
+		assert.equal(
+			await run("!!document.querySelector('#project-nav button, .comparison, .file-row, .review-panel')"),
+			false,
+		);
+		assert.equal(await personalSearch(), 0);
+	};
+	const unlock = async (name = 'Default') => {
+		await click('Unlock library');
+		await secret();
+		await done(name);
+		await until("document.querySelector('#vault-lock').textContent === 'Lock'");
+	};
+	const scope = text => until("document.querySelector('.file-row .scope')?.textContent === " + JSON.stringify(text));
+
+	await writeFile(original, 'private\n');
+	await writeFile(path.join(local, 'personal-only'), 'checkout edit\n');
+	await click('Encryption');
+	await click('Encrypt library…');
+	await input(folder);
+	await confirm(/encrypt/i);
+	await secret();
+	await secret();
+	await done();
+	assert.equal(await readFile(original, 'utf8'), 'private\n');
+	assert.equal(await readFile(path.join(local, 'personal-only'), 'utf8'), 'checkout edit\n');
+	await click('app', '#project-nav button');
+	await scope('Private');
+	assert.equal(await personalSearch(), 1);
+	assert.equal((await run("window.repoLib.run('vault', 'app', {action:'share', file:'new.env'})")).status, 'failed');
+	const listing = await run("window.repoLib.run('list', 'app')");
+	assert.equal(listing.status, 'completed');
+	const compare = () => run('window.repoLib.compare(' + listing.inspection.id + ", 'personal-only')");
+	assert.equal((await compare()).kind, 'text');
+	await click('Lock library');
+	await locked('Default');
+	assert.deepEqual(await compare(), {kind: 'unavailable'});
+	const snapshot = await run('window.repoLib.workspace()');
+	assert.ok(snapshot.locked);
+	assert.deepEqual(snapshot.projects, []);
+	for (const command of ['list', 'compareAll', 'repository', 'checkProject']) {
+		const result = await run('window.repoLib.run(' + JSON.stringify(command) + ", 'app')");
+		assert.equal(result.status, 'failed');
+		assert.match(result.message, /unlock/i);
+	}
+	await click('Unlock library');
+	await secret(phrase, true);
+	await done('Default', 'cancelled');
+	await locked('Default');
+	await click('Unlock library');
+	await secret(randomUUID());
+	await done('Default', 'failed');
+	await locked('Default');
+	await unlock();
+	await click('Backups');
+	assert.match(await run("document.querySelector('main').innerText"), /Encrypted workspace backup/);
+	await click('Export backup…');
+	await until("document.querySelector('#operation-title').textContent === 'Export encrypted backup'");
+	await click('Cancel operation', '#operation button');
+	await done('Default', 'cancelled');
+
+	// Changing a previously private file to a link after comparison must not
+	// preselect a new write that other worktrees would see.
+	await click('app', '#project-nav button');
+	await click('Compare personal-only');
+	await until("document.querySelector('.comparison .diff-line.add code')?.textContent === 'private'");
+	await vaultWorkflow(
+		{
+			secret: async () => phrase,
+			confirm: async () => true,
+			info() {},
+			warn() {},
+			success() {},
+			busy: (_, run) => run(),
+		},
+		{action: 'share', file: 'personal-only'},
+		{configPath, cwd: local},
+	);
+	await click('Review refresh', '.comparison button');
+	await until("document.querySelector('.selection-count')?.textContent === '0 of 1 selected'");
+	assert.ok(await run("document.querySelector('#operation-actions .primary').disabled"));
+	assert.match(await run("document.querySelector('.review-panel .profile-review').textContent"), /linked|worktree/i);
+	assert.equal(await run("document.querySelector('.review-paths .scope').textContent"), 'Linked');
+	await click('Cancel', '#operation button');
+	await done('Default', 'cancelled');
+	await scope('Linked');
+	await click('Details for personal-only');
+	await click('Detach personal-only');
+	await confirm(/personal-only/);
+	await done();
+	await scope('Private');
+	await click('Details for personal-only');
+	await click('Share with worktrees personal-only');
+	await confirm(/personal-only/);
+	await done();
+	await scope('Linked');
+
+	// This worktree never matched the saved file. Avoid a preselected overwrite
+	// and allow a deliberate per-file decision without committing to either side.
+	await until("document.querySelector('.file-condition')?.textContent === 'Choose a side'");
+	await click('Refresh stored');
+	await until("document.querySelector('.selection-count')?.textContent === '0 of 1 selected'");
+	await click('Cancel', '#operation button');
+	await done('Default', 'cancelled');
+	await scope('Linked');
+	await click('Details for personal-only');
+	await click('Resolve personal-only');
+	await until("document.querySelector('#question-value')?.value === 'skip'");
+	await click('Continue', '#operation button');
+	await done();
+	assert.equal(await readFile(path.join(local, 'personal-only'), 'utf8'), 'checkout edit\n');
+
+	await click('Encryption');
+	await click('Link worktree…');
+	await input('Linked work');
+	await input(folder);
+	await input(second);
+	await confirm(/link/i);
+	await done('Linked work');
+	select(path.join(second, 'app'));
+	await click('Add project');
+	await done('Linked work');
+	await until("document.querySelector('main').innerText.includes('No stored files yet')");
+	assert.equal(await personalSearch(), 0);
+	await click('Join shared file…');
+	await until("document.querySelector('#question-value')?.tagName === 'SELECT'");
+	assert.match(await run("document.querySelector('#question-value option:checked').textContent"), /personal-only/);
+	await click('Continue', '#operation button');
+	await confirm(/personal-only/);
+	await done('Linked work');
+	await scope('Linked');
+	await assert.rejects(readFile(path.join(second, 'app', 'personal-only')), {code: 'ENOENT'});
+	await click('Sync linked files');
+	await until("document.querySelector('.selection-count')?.textContent === '1 of 1 selected'");
+	await click('Apply 1 change', '#operation button');
+	await done('Linked work');
+	await scope('Linked');
+	const joined = path.join(second, 'app', 'personal-only');
+	assert.equal(await readFile(joined, 'utf8'), 'private\n');
+	await writeFile(joined, 'reviewed local edit\n');
+	await click('Details for personal-only');
+	await click('Sync file personal-only');
+	await click('Update library personal-only', '.review-panel button');
+	await until("document.querySelector('.review-panel .diff-line.add code')?.textContent === 'reviewed local edit'");
+	await writeFile(joined, 'edited during review\n');
+	await click('Apply 1 change', '#operation button');
+	await done('Linked work', 'failed');
+	await scope('Linked');
+	assert.equal(await readFile(joined, 'utf8'), 'edited during review\n');
+	assert.equal(await readFile(path.join(local, 'personal-only'), 'utf8'), 'checkout edit\n');
+	await click('Compare personal-only');
+	await until("document.querySelector('.comparison .diff-line.add code')?.textContent === 'private'");
+
+	await click('Review linked sync', '.comparison button');
+	await until("document.querySelector('.selection-count')?.textContent === '0 of 1 selected'");
+	assert.ok(await run("document.querySelector('#operation-actions .primary').disabled"));
+	await click('Cancel', '#operation button');
+	await done('Linked work', 'cancelled');
+	await scope('Linked');
+	await click('Compare personal-only');
+	await until("document.querySelector('.comparison .diff-line.add code')?.textContent === 'private'");
+
+	// A change of member within the same library must revoke the comparison
+	// and cached key without waiting for a user-initiated reload.
+	await workspaceWorkflow({success() {}}, {action: 'switch', target: 'Default'}, {configPath});
+	await locked('Default');
+	// Unlock can display private filenames in the result dialog. The key and
+	// result must be revocable before the user clicks Done.
+	await click('Unlock library');
+	await secret();
+	await until("!!document.querySelector('#operation-state .completed')");
+	await workspaceWorkflow({success() {}}, {action: 'switch', target: 'Linked work'}, {configPath});
+	await locked('Linked work');
+	await click('Switch workspace');
+	await click('Switch to Default');
+	await locked('Default');
+	await unlock();
+	await click('app', '#project-nav button');
+	await scope('Linked');
+
+	// Recovery uses new credentials and an independent copy. The matching
+	// checkout has an existing edit that the import must leave alone.
+	const backupPhrase = randomUUID();
+	const backup = path.join(scratch, 'encrypted-backup');
+	const copy = path.join(scratch, 'copy');
+	await click('Backups');
+	await click('Export backup…');
+	await input(backup);
+	await confirm(/linked files become independent/i);
+	await secret(backupPhrase);
+	await secret(backupPhrase);
+	await done();
+	await click('Import backup…');
+	await input('Recovered');
+	await input(backup);
+	await input(path.join(scratch, 'recovered-files'));
+	await input(copy);
+	await secret(backupPhrase);
+	await confirm(/recover encrypted backup/i);
+	await secret();
+	await secret();
+	await done('Recovered');
+	await click('app', '#project-nav button');
+	await scope('Private');
+	await click('Compare personal-only');
+	await until("document.querySelector('.comparison .diff-line.add code')?.textContent === 'private'");
+	assert.equal(await readFile(path.join(copy, 'app', 'personal-only'), 'utf8'), 'local edit');
+	assert.equal(await readFile(original, 'utf8'), 'private\n');
+
+	const renderer = win.webContents.getOSProcessId();
+	assert.ok(renderer > 1 && renderer !== process.pid);
+	const restarted = Promise.all([
+		once(win.webContents, 'render-process-gone'),
+		once(win.webContents, 'did-finish-load'),
+	]);
+	process.kill(renderer, 'SIGKILL');
+	await restarted;
+	await locked('Recovered');
+	assert.ok(await run("document.querySelector('#recover-draft').hidden && !document.querySelector('dialog[open]')"));
+	assert.ok(await run('window.repoLib.recovery().then(result => !result.draft)'));
+	const diagnostics = await run("window.repoLib.diagnostics('read')");
+	const state = await readFile(path.join(scratch, 'profile', 'repo-lib-desktop.json'), 'utf8');
+	assert.doesNotMatch(diagnostics + state, /personal-only|checkout edit/);
+	const recorded = diagnostics + state + (await readFile(configPath, 'utf8'));
+	assert.equal(recorded.includes(phrase) || recorded.includes(backupPhrase), false);
+	console.log('Verified masked setup, lock, unlock, file linking, stale reviews, CLI switches and crash isolation.');
 }

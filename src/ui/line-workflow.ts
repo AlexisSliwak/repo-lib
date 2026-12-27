@@ -1,8 +1,58 @@
+import {on} from 'node:events';
 import {stripVTControlCharacters, styleText} from 'node:util';
 import {CancelledError} from '../core/errors.js';
 import type {WorkflowUi} from '../core/workflows.js';
 import {workflowFailure} from './workflow-failure.js';
 import {messageStyle, terminalJson, type MessageKind} from './message-style.js';
+
+// Keep input out of readline history, terminal output and rendered UI state.
+export function editSecret(characters: string[], input: string) {
+	const text = input.replace(/\r\n?$|\n$/u, '');
+	for (const character of text) {
+		if (character === '\u007f' || character === '\b') characters.pop();
+		else if (/\p{Cc}/u.test(character)) return 'cancel';
+		else characters.push(character);
+	}
+	return text === input ? 'pending' : 'submit';
+}
+
+async function readSecret(message: string, signal: AbortSignal, interrupt: () => void): Promise<string> {
+	signal.throwIfAborted();
+	const {stdin, stdout, stderr} = process;
+	if (!stdin.isTTY || !stdout.isTTY || !stderr.isTTY || typeof stdin.setRawMode !== 'function') {
+		throw new Error('Unlocking requires an interactive terminal or REPO_LIB_KEY_FILE set to a protected file path.');
+	}
+	const wasRaw = stdin.isRaw;
+	const wasFlowing = stdin.readableFlowing;
+	const decoder = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
+	const characters: string[] = [];
+	try {
+		stdin.setRawMode(true);
+		if (!stdin.isRaw || !stdin.readable) throw new Error();
+		stderr.write(`${stripVTControlCharacters(message)} (input hidden, Esc to cancel): `);
+		stdin.resume();
+		for await (const [chunk] of on(stdin, 'data', {signal, close: ['end', 'close']})) {
+			signal.throwIfAborted();
+			if (typeof chunk !== 'string' && !Buffer.isBuffer(chunk)) break;
+			const input = typeof chunk === 'string' ? chunk : decoder.decode(chunk, {stream: true});
+			const result = editSecret(characters, input);
+			if (result === 'submit') return characters.join('');
+			if (result === 'cancel') {
+				interrupt();
+				signal.throwIfAborted();
+			}
+		}
+	} catch {
+		// Preserve cancellation, but never include terminal data or raw stream errors in diagnostics.
+		signal.throwIfAborted();
+	} finally {
+		characters.length = 0;
+		if (!wasFlowing) stdin.pause();
+		if (stdin.isRaw !== wasRaw) stdin.setRawMode(wasRaw);
+		stderr.write('\n');
+	}
+	throw new Error('Could not read hidden input from the terminal.');
+}
 
 /** Write complete lines directly for listings and commands with redirected streams. */
 export async function runLineWorkflow(
@@ -36,6 +86,7 @@ export async function runLineWorkflow(
 			process.stdout.write(`${format === 'color' ? styleText(['bold', 'cyan'], 'repo-lib') : 'repo-lib'}\n`);
 		const result = await workflow({
 			signal,
+			secret: message => readSecret(message, signal, interrupt),
 			text: requireTerminal,
 			select: requireTerminal,
 			confirm: requireTerminal,
