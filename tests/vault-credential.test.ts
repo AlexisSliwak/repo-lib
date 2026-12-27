@@ -16,7 +16,7 @@ import path from 'node:path';
 import {promisify} from 'node:util';
 import {afterEach, expect, it, vi} from 'vitest';
 import {RepoLibError} from '../src/core/errors.js';
-import {readVaultCredential} from '../src/core/vault-credential.js';
+import {assertWindowsCredentialAcl, readVaultCredential} from '../src/core/vault-credential.js';
 import {vaultKey} from '../src/core/vault-keyring.js';
 import {createBareRemote, createSandbox, initRepository, linkDirectory} from './helpers.js';
 
@@ -355,6 +355,33 @@ it.runIf(!windows)('detects a new parent even when the same file is moved back u
 	});
 	await rejected(file);
 	await expect(probe.afterRead.mock.results[0]?.value).resolves.toBeUndefined();
+});
+
+it('accepts the local Administrator alias only for the matching local account', () => {
+	const sid = 'S-1-5-21-123-456-789-500';
+	const groups = '"Other","Group","S-1-5-32-544","Enabled"\r\n"Local","Group","S-1-5-113","Enabled"\r\n';
+	const local = {sid, groups};
+	const owner = 'D:PAI(A;;RC;;;OW)';
+	const alias = '(A;;FR;;;LA)';
+	const check = (account: typeof local, entries: string) => assertWindowsCredentialAcl(owner + entries, account);
+
+	check(local, alias);
+	check(local, '(A;;FA;;;LA)(A;;FR;;;SY)(A;;FA;;;BA)');
+	check({sid, groups: ''}, '(A;;FR;;;' + sid + ')');
+	for (const account of [
+		{sid, groups: ''},
+		{sid, groups: '"Admin","Group","S-1-5-32-544","Enabled"'},
+		{sid, groups: '"S-1-5-113","Group","S-1-5-32-544","Enabled"'},
+		{sid, groups: '"Local","Group","S-1-5-1130","Enabled"'},
+		{sid: 'S-1-5-21-123-456-789-1001', groups},
+		{sid: 'S-1-5-32-500', groups},
+	]) {
+		expect(() => check(account, alias)).toThrow(RepoLibError);
+		expect(() => check(account, '(A;;FR;;;' + account.sid + ')' + alias)).toThrow(RepoLibError);
+	}
+	expect(() => check(local, alias + '(A;;FR;;;WD)')).toThrow(RepoLibError);
+	expect(() => check(local, '(A;;FW;;;LA)')).toThrow(RepoLibError);
+	expect(() => assertWindowsCredentialAcl('D:P' + alias, local)).toThrow(RepoLibError);
 });
 
 it.runIf(windows)('requires a protected Windows DACL with an owner restriction and no other data readers', async () => {

@@ -298,7 +298,11 @@ file handle. This avoids opening private files just to obtain metadata.
 wrong volume. On Windows, [credential checks](../src/core/vault-credential.ts)
 compare each registered root and its resolved location before opening the
 file, before reading and after reading. This also covers a junction that
-reports a different device ID from its target.
+reports a different device ID from its target. Windows can encode the
+built-in local Administrator as [`LA`](https://learn.microsoft.com/en-us/windows/win32/secauthz/sid-strings).
+The reader accepts that spelling only for the current user with account
+RID 500 and the [local account SID](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dtyp/81d92bba-d22b-4a8c-908a-554ab29148ab)
+in its access token. A domain administrator can also have RID 500.
 
 The passphrase unlocks one entire library. Member boundaries govern sync
 behavior. They do not isolate users who have the key. The separate config,

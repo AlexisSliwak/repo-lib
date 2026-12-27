@@ -105,18 +105,28 @@ async function windowsDescriptor(file: string) {
 	return lines[1];
 }
 
+const administratorSid = /^S-1-5-21-\d+-\d+-\d+-500$/u;
+
 async function windowsUser() {
 	const {stdout} = await windowsTool('whoami', ['/user', '/fo', 'csv', '/nh']);
 	const sid = /^"[^"\r\n]+","(S-1-\d+(?:-\d+)+)"\r?\n?$/u.exec(stdout)?.[1];
 	if (!sid) invalid();
-	return sid;
+	const groups = administratorSid.test(sid)
+		? (await windowsTool('whoami', ['/groups', '/fo', 'csv', '/nh'])).stdout
+		: '';
+	return {sid, groups};
 }
 
-async function checkWindowsAccess(file: string, sid: string) {
-	const dacl = await windowsDescriptor(file);
+type WindowsAccount = {sid: string; groups: string};
+
+export function assertWindowsCredentialAcl(dacl: string, {sid, groups}: WindowsAccount) {
 	const entries = dacl.match(/\([^()]+\)/gu);
 	const owner = '(A;;RC;;;OW)';
 	const user = ['(A;;FA;;;' + sid + ')', '(A;;FR;;;' + sid + ')'];
+	// icacls spells the built-in local Administrator LA. A domain Administrator
+	// also has RID 500, so require the local-account SID in the token's SID column.
+	if (administratorSid.test(sid) && /^"[^"\r\n]*","[^"\r\n]*","S-1-5-113","[^"\r\n]*"$/mu.test(groups))
+		user.push('(A;;FA;;;LA)', '(A;;FR;;;LA)');
 	// /save omits ownership. OWNER RIGHTS with READ_CONTROL only removes
 	// implicit owner WRITE_DAC. All data access must be explicitly granted.
 	if (
@@ -149,7 +159,7 @@ function checkFile(entry: BigIntStats, expected?: BigIntStats) {
 	}
 }
 
-async function inspect(file: string, roots: readonly string[], sid: string | undefined) {
+async function inspect(file: string, roots: readonly string[], account: WindowsAccount | undefined) {
 	const managed = new Set<string>();
 	for (const root of roots) {
 		if (!path.isAbsolute(root) || !isWellFormedUnicode(root) || isPathInside(root, file)) invalid();
@@ -191,7 +201,7 @@ async function inspect(file: string, roots: readonly string[], sid: string | und
 	checkFile(entry);
 	const canonical = decodePathBytes(await realpath(file, {encoding: 'buffer'}));
 	if (managed.has(identity(entry)) || payloadPathIdentity(canonical) !== payloadPathIdentity(file)) invalid();
-	if (sid) await checkWindowsAccess(file, sid);
+	if (account) assertWindowsCredentialAcl(await windowsDescriptor(file), account);
 	return {entry: await nativeFileStat(file, entry), parents};
 }
 
@@ -245,8 +255,8 @@ export async function readVaultCredential(
 	let bytes: Buffer | undefined;
 	try {
 		const file = credentialPath(input);
-		const sid = windows ? await windowsUser() : undefined;
-		const inspectPath = () => nativeStorage(() => inspect(file, roots, sid));
+		const account = windows ? await windowsUser() : undefined;
+		const inspectPath = () => nativeStorage(() => inspect(file, roots, account));
 		const before = await inspectPath();
 		await using handle = await open(file, readFlags);
 		const recheck = async () => {

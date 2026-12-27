@@ -21,6 +21,9 @@ either checkout? Check rejection even if the bytes change back.
   inherited `REPO_LIB_KEY_FILE` and set a disposable `REPO_LIB_CONFIG`.
   Verify rejected permissions, stdout on locked JSON requests, and that
   diagnostics, drafts, child Git environments and settings omit secrets.
+  On Windows, exercise both numeric and local Administrator (`LA`) ACL
+  entries. Verify that another local user and a domain administrator with
+  the same account RID cannot claim the local Administrator entry.
 - Trace each logical read and write through `src/core/vault-io.ts` and
   `src/core/vault-tree.ts`. Use `tests/vault-io.test.ts`,
   `tests/vault-tree.test.ts` and `tests/vault-profiles.test.ts`. Compare
