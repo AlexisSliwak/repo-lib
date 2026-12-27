@@ -11,6 +11,7 @@ import {VaultKeyring} from '../src/core/vault-keyring.js';
 import {maxChunk, VaultDatabase, vaultDatabaseName} from '../src/core/vault-database.js';
 import {libraryRead} from '../src/core/vault-io.js';
 import {withVault} from '../src/core/vault-session.js';
+import {activeVault} from '../src/core/vault-context.js';
 import {VAULT_DIRECTORY} from '../src/core/path-policy.js';
 import {
 	addWorkflow,
@@ -19,6 +20,7 @@ import {
 	initWorkflow,
 	inspectProjectWorkflow,
 	listWorkflow,
+	profileWorkflow,
 	pullWorkflow,
 	pushWorkflow,
 	registerWorkflow,
@@ -148,6 +150,48 @@ it('rechecks the vault after a Git update review before fast-forwarding and rest
 	const db = await readFile(database(box.library));
 	for (const value of [url, name, 'saved for the clone', 'concurrent change']) expect(db.includes(value)).toBe(false);
 }, 60_000);
+
+it('leaves an unregistered project untouched until a shared file and registration are approved', async () => {
+	await using box = await createSandbox();
+	const {a, b, ui, keys, action} = await fixture(box);
+	await initRepository(b.cwd);
+	const address = 'https://example.invalid/peer.git';
+	await git(b.cwd, 'remote', 'add', 'origin', address);
+	await vaultWorkflow(new Client(keys, [box.library, path.dirname(b.cwd)]), {action: 'link'}, b);
+	const before = await readFile(b.configPath);
+	const version = () => withVault(ui, b, async () => activeVault()!.revision);
+	const unchanged = async (revision: string) => {
+		expect(await readFile(b.configPath)).toEqual(before);
+		expect(await version()).toBe(revision);
+		expect(await readdir(b.cwd)).not.toContain(name);
+	};
+	const first = await version();
+	await expect(action('join', b, '')).rejects.toThrow(/no new shared files/iu);
+	await unchanged(first);
+	await action('share', a);
+	const available = await version();
+	for (const failure of ['Selection cancelled', 'Redirected input']) {
+		const client = new Client(keys);
+		client.select = async () => {
+			throw new Error(failure);
+		};
+		await expect(action('join', b, '', client)).rejects.toThrow(failure);
+		await unchanged(available);
+	}
+	const decline = new Client(keys);
+	decline.confirm = async () => false;
+	await expect(action('join', b, '', decline)).rejects.toThrow(/cancel/i);
+	await unchanged(available);
+	const accept = new Client(keys);
+	await action('join', b, '', accept);
+	const approvals = accept.messagesOf('prompt:confirm');
+	expect(approvals.join(' ')).toMatch(/register/i);
+	expect(approvals.join(' ')).toContain(address);
+	expect(approvals.join(' ')).toContain(name);
+	expect(await listWorkflow(ui, b)).toEqual([name]);
+	expect((await repositoryInfoWorkflow(b, undefined, ui)).source).toBe(address);
+	expect(await readdir(b.cwd)).not.toContain(name);
+});
 
 it('requires explicit sharing in both directions and keeps a detached copy after overwrite and tracked cleanup', async () => {
 	await using box = await createSandbox();
@@ -374,6 +418,87 @@ it('publishes exactly one of two simultaneous linked updates and leaves the losi
 			expect(rows[0]?.linkChange).toBe('conflict');
 		}
 	}
+});
+
+it('reports ordinary restores already on disk when the encrypted match cannot be committed', async () => {
+	await using box = await createSandbox();
+	const {a, ui, action} = await fixture(box);
+	await action('share', a);
+	await rm(path.join(a.cwd, name));
+	const publish = vi.spyOn(VaultDatabase.prototype, 'publish').mockRejectedValueOnce(new Error('failed commit'));
+	try {
+		await expect(pullWorkflow(ui, a)).rejects.toThrow('failed commit');
+	} finally {
+		publish.mockRestore();
+	}
+	expect(await readText(a.cwd, name)).toBe(original);
+	expect(ui.messagesOf('warning').some(line => line.includes('Already copied') && line.includes(name))).toBe(true);
+	expect((await pullWorkflow(ui, a)).copied).toEqual([]);
+});
+
+it('redacts private override paths that become unsafe while a linked sync is open', async () => {
+	await using box = await createSandbox();
+	const {a, ui, keys, action} = await fixture(box);
+	await action('share', a);
+	await profileWorkflow(ui, {action: 'create', name: 'Local'}, a);
+	const hidden = path.join(a.cwd, 'hidden-folder');
+	await mkdir(hidden);
+	await writeFile(path.join(hidden, 'hidden-name'), 'private');
+	await addWorkflow(ui, ['hidden-folder/hidden-name'], a);
+	await writeFile(path.join(a.cwd, name), 'edited');
+	const client = Object.assign(new Client(keys), {
+		reviewSync: async () => {
+			await initRepository(hidden);
+			return true;
+		},
+	});
+	await expect(action('sync', a, '', client)).rejects.toThrow(/^Cannot safely check linked files/);
+	expect(JSON.stringify(client.messages)).not.toMatch(/hidden-folder|hidden-name/);
+	expect(await readText(a.cwd, name)).toBe('edited');
+});
+
+it('yields between encrypted chunks so pending cancellation can interrupt an in-memory copy', async () => {
+	await using box = await createSandbox();
+	const {a, ui} = await fixture(box);
+	await writeFile(path.join(a.cwd, name), Buffer.alloc(maxChunk * 4, 42));
+	await addWorkflow(ui, [name], a);
+	const controller = new AbortController();
+	const cancelled = new Error('stop during copy');
+	let read = 0;
+	const stream = withVault(ui, a, async () => {
+		for await (const part of libraryRead(path.join(box.library, 'app', name), controller.signal)) {
+			read += part.length;
+			if (read === maxChunk) setImmediate(() => controller.abort(cancelled));
+		}
+	});
+	await expect(stream).rejects.toBe(cancelled);
+	expect(read).toBe(maxChunk);
+});
+
+it('reports encrypted byte progress before a large backup file finishes and cancels before publication', async () => {
+	await using box = await createSandbox();
+	const {a, ui, keys} = await fixture(box);
+	await writeFile(path.join(a.cwd, name), Buffer.alloc(maxChunk * 4, 17));
+	await addWorkflow(ui, [name], a);
+	const controller = new AbortController();
+	const backup = path.join(box.root, 'partial-backup');
+	const client = Object.assign(new Client(keys, [backup], 'synthetic backup secret'), {
+		signal: controller.signal,
+		progress: (label: string) => {
+			if (/^Copying.*0 of 1 file.*256\.0 KiB/.test(label)) controller.abort(new Error('stopped mid-file'));
+		},
+	});
+	await expect(vaultWorkflow(client, {action: 'backup'}, a)).rejects.toThrow('stopped mid-file');
+	expect(client.messagesOf('success')).toEqual([]);
+	expect(client.messagesOf('warning').join(' ')).toContain(backup);
+	const incomplete = new DatabaseSync(database(backup), {readOnly: true});
+	try {
+		expect(incomplete.prepare('SELECT count(*) AS remaining FROM chunks').get()).toMatchObject({remaining: 0});
+	} finally {
+		incomplete.close();
+	}
+	expect(await listWorkflow(ui, a)).toEqual([name]);
+	expect((await loadConfig(a)).libraryRoot).toBe(box.library);
 });
 
 it('reports completed local replacements if the encrypted batch rolls back, then recovers without another overwrite', async () => {
@@ -726,15 +851,25 @@ it('publishes a checked snapshot into an independent encrypted backup, omitting 
 	const recovery = box.options(path.join(worktree, 'app'));
 	await initRepository(recovery.cwd);
 	await writeFile(path.join(recovery.cwd, name), 'preexisting local bytes');
-	await vaultWorkflow(new Client(keys, [backup], 'synthetic backup secret'), {action: 'backup'}, a);
+	const backupProgress: string[] = [];
+	const exporting = Object.assign(new Client(keys, [backup], 'synthetic backup secret'), {
+		progress: (text: string) => backupProgress.push(text),
+	});
+	await vaultWorkflow(exporting, {action: 'backup'}, a);
+	expect(backupProgress.join(' ')).toMatch(/Verifying encrypted copy.*2 of 2 files.*Rechecking source.*2 of 2 files/u);
 	await expect(vaultWorkflow(new Client(keys, [backup, worktree]), {action: 'link', name: 'Wrong'}, a)).rejects.toThrow(
 		/authenticate/,
 	);
+	const recoveryProgress: string[] = [];
 	const restore = Object.assign(new Client(keys, [backup, destination, worktree]), {
+		progress: (text: string) => recoveryProgress.push(text),
 		secret: async (message: string) =>
 			message.startsWith('Unlock') ? 'synthetic backup secret' : 'new independent library secret',
 	});
 	await vaultWorkflow(restore, {action: 'recover', name: 'Recovered'}, recovery);
+	expect(recoveryProgress.join(' ')).toMatch(
+		/Verifying encrypted copy.*2 of 2 files.*Rechecking source.*2 of 2 files/u,
+	);
 	const registry = workspaceRegistry(await loadConfigFile(a));
 	expect(registry.workspaces).toHaveLength(2);
 	expect(activeConfig(registry).vault?.id).not.toBe(registry.workspaces[0]!.config.vault?.id);
@@ -942,6 +1077,54 @@ it('rejects noncanonical physical storage, unexpected files, database links and 
 	expect(await readText(a.cwd, name)).toBe('new work');
 });
 
+it('verifies just the active member without touching Git, worktree bytes or the saved revision', async () => {
+	await using box = await createSandbox();
+	const {a, ui, peer, keys, action} = await fixture(box, ['empty']);
+	const b = await peer();
+	await action('share', a);
+	await action('join', b);
+	await writeFile(path.join(a.cwd, 'empty'), '');
+	await writeFile(path.join(a.cwd, 'binary'), Buffer.alloc(maxChunk * 2 + 1, 37));
+	await addWorkflow(ui, ['empty', 'binary'], a);
+	const version = () => withVault(ui, a, async () => activeVault()!.revision);
+	const before = await version();
+	await writeFile(path.join(a.cwd, name), 'unsaved local edit');
+	await git(a.cwd, 'add', '--', name);
+	const primary = new Client(keys);
+	await vaultWorkflow(primary, {action: 'verify'}, a);
+	const other = new Client(keys);
+	await vaultWorkflow(other, {action: 'verify'}, b);
+	expect(primary.messagesOf('success').join(' ')).toMatch(/Verified 3 saved files/);
+	expect(other.messagesOf('success').join(' ')).toMatch(/Verified 1 saved file\b/);
+	expect(JSON.stringify([primary.messages, other.messages])).not.toContain(name);
+	expect(primary.messagesOf('prompt:confirm')).toEqual([]);
+	expect(await version()).toBe(before);
+	expect(await readText(a.cwd, name)).toBe('unsaved local edit');
+	expect(await git(a.cwd, 'diff', '--cached', '--name-only')).toBe(name);
+	await expect(readFile(path.join(b.cwd, name))).rejects.toMatchObject({code: 'ENOENT'});
+});
+
+it('cancels a vault check and rejects a peer publication during verification without claiming success', async () => {
+	await using box = await createSandbox();
+	const {a, peer, keys, action} = await fixture(box);
+	const b = await peer();
+	await action('share', a);
+	await action('join', b);
+	const abort = new AbortController();
+	const cancelled = Object.assign(new Client(keys), {signal: abort.signal, progress: () => abort.abort()});
+	await expect(vaultWorkflow(cancelled, {action: 'verify'}, a)).rejects.toMatchObject({name: 'AbortError'});
+	expect(cancelled.messagesOf('success')).toEqual([]);
+	const reader = new Client(keys);
+	reader.busy = async (_, operation) => {
+		const result = await operation();
+		await writeFile(path.join(b.cwd, 'peer-only'), 'another client');
+		await addWorkflow(new Client(keys), ['peer-only'], b);
+		return result;
+	};
+	await expect(vaultWorkflow(reader, {action: 'verify'}, a)).rejects.toThrow(/changed since this review/u);
+	expect(reader.messagesOf('success')).toEqual([]);
+});
+
 it('fails authentication on missing, substituted or damaged ciphertext and preserves the checkout', async () => {
 	await using box = await createSandbox();
 	const {a, ui} = await fixture(box);
@@ -956,10 +1139,12 @@ it('fails authentication on missing, substituted or damaged ciphertext and prese
 		}
 	};
 	damage('UPDATE chunks SET sealed=zeroblob(length(sealed))');
+	await expect(vaultWorkflow(ui, {action: 'verify'}, a)).rejects.toThrow(/authenticate/);
 	await expect(pullWorkflow(ui, a)).rejects.toThrow(/authenticate/);
 	await expect(pushWorkflow(ui, false, a)).rejects.toThrow(/authenticate/);
 	expect(await readText(a.cwd, name)).toBe('new local bytes');
 	damage('DELETE FROM chunks');
+	await expect(vaultWorkflow(ui, {action: 'verify'}, a)).rejects.toThrow(/authenticate/);
 	await expect(pullWorkflow(ui, a)).rejects.toThrow(/authenticate/);
 	damage('UPDATE head SET sealed=zeroblob(length(sealed))');
 	await expect(listWorkflow(ui, a)).rejects.toThrow(/authenticate/);

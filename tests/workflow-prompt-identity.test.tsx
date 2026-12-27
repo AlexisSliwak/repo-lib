@@ -1,7 +1,8 @@
 import {mkdir} from 'node:fs/promises';
 import path from 'node:path';
-import {cleanup, render} from 'ink-testing-library';
+import {cleanup} from 'ink-testing-library';
 import {afterEach, expect, it} from 'vitest';
+import {render} from './workflow-terminal.js';
 import {WorkflowApp} from '../src/ui/workflow-app.js';
 import {loadConfig, saveConfig} from '../src/core/config.js';
 import {initWorkflow, workspaceWorkflow} from '../src/core/workflows.js';
@@ -13,7 +14,7 @@ it('starts interactive setup on encrypted storage and cancels before creating a 
 	await using box = await createSandbox();
 	const instance = render(<WorkflowApp interactive workflow={ui => initWorkflow(ui, box.options(box.root))} />);
 	await expect.poll(() => instance.lastFrame(), {timeout: 5000}).toMatch(/[❯>] Create an encrypted library/u);
-	await new Promise<void>(resolve => setImmediate(resolve));
+	await instance.waitUntilRenderFlush();
 	instance.stdin.write('\r');
 	await expect.poll(() => instance.lastFrame()).toContain('Encrypted library folder');
 	instance.stdin.write('\u001b');
@@ -49,7 +50,7 @@ it('takes the two typed workspace paths without prepending the first library or 
 	);
 	const waitFor = async (text: string) => {
 		await expect.poll(() => instance.lastFrame(), {timeout: 5000}).toContain(text);
-		await new Promise<void>(resolve => setImmediate(resolve));
+		await instance.waitUntilRenderFlush();
 	};
 	await waitFor('How should the library be created?');
 	for (const selected of [
@@ -110,12 +111,12 @@ it.each([false, true])(
 			/>,
 		);
 		await expect.poll(() => instance.lastFrame()).toContain('First project remote');
-		await new Promise<void>(resolve => setImmediate(resolve));
+		await instance.waitUntilRenderFlush();
 		instance.stdin.write('\u001B[B');
 		await expect.poll(() => instance.lastFrame()).toMatch(/[❯>] Remote B/u);
 		instance.stdin.write('\r');
 		await expect.poll(() => instance.lastFrame()).toContain('Second project remote');
-		await new Promise<void>(resolve => setImmediate(resolve));
+		await instance.waitUntilRenderFlush();
 		expect(answers).toEqual(['b']);
 		expect(instance.lastFrame()).toMatch(sameOptions ? /[❯>] Remote A/u : /[❯>] Remote C/u);
 		instance.stdin.write('\r');
@@ -160,12 +161,12 @@ it('initialization collects separate remote choices for projects sharing the sam
 		// Repository discovery starts several real Git processes; allow contention
 		// from the full suite while remaining below the repository's 20-second limit.
 		await expect.poll(() => instance?.lastFrame(), {timeout: 10_000}).toContain('Project 1:');
-		await new Promise<void>(resolve => setImmediate(resolve));
+		await instance.waitUntilRenderFlush();
 		instance.stdin.write('\u001B[B');
 		await expect.poll(() => instance?.lastFrame()).toMatch(/[❯>] b/u);
 		instance.stdin.write('\r');
 		await expect.poll(() => instance?.lastFrame()).toContain('Project 2:');
-		await new Promise<void>(resolve => setImmediate(resolve));
+		await instance.waitUntilRenderFlush();
 		expect(completed).toBe(false);
 		expect(instance.lastFrame()).toMatch(/[❯>] a/u);
 		instance.stdin.write('\r');

@@ -12,7 +12,7 @@ import {AtomicCleanupError} from '../src/core/atomic-file.js';
 import {loadConfig, loadConfigFile, saveConfig, saveWorkspaceRegistry, workspaceRegistry} from '../src/core/config.js';
 import {readRemoteMarker, writeRemoteMarker} from '../src/core/markers.js';
 import {profileRoot} from '../src/core/profiles.js';
-import {transferWorkflow} from '../src/core/workflows.js';
+import {transferWorkflow, type TransferReview} from '../src/core/workflows.js';
 import {applyTransfer, prepareTransfer} from '../src/core/backups.js';
 
 const profiles = ['Development', 'Production', 'Archived'].map((name, i) => ({
@@ -51,6 +51,35 @@ async function fixture(box: Sandbox) {
 		transferWorkflow(new FakeUi({text: [from, box.worktree, box.root], confirm: [yes]}), 'import', options);
 	return {config, options, shared, project, make, receive};
 }
+it('reviews only display metadata for every scope and leaves no transfer folder on cancellation', async () => {
+	await using box = await createSandbox();
+	const {options} = await fixture(box);
+	const before = await readdir(box.root);
+	const reviewTransfer = vi.fn(async (_message: string, _label: string, plan: TransferReview) => {
+		expect(plan.files).toHaveLength(6);
+		expect(plan.files).toEqual(
+			expect.arrayContaining([
+				{project: 'app', file: 'common.bin', scope: 'Shared', size: '6 B'},
+				{project: 'app', file: 'empty', scope: 'Shared', size: '0 B'},
+				{project: 'app/nested', file: 'only-authorized-child', scope: 'Shared', size: '5 B'},
+				...profiles.map(profile => ({
+					project: 'app',
+					file: '.env',
+					scope: `${profile.active ? 'active' : profile.archived ? 'archived' : 'inactive'} profile “${profile.name}”`,
+					size: profile.name.length + ' B',
+				})),
+			]),
+		);
+		expect(JSON.stringify(plan)).not.toMatch(/remote-repo\.txt|https:|unsaved|repo-lib-profiles|00000000/u);
+		return false;
+	});
+	const ui = Object.assign(new FakeUi({text: [box.root]}), {reviewTransfer});
+	await expect(transferWorkflow(ui, 'export', options)).rejects.toMatchObject({exitCode: 130});
+	expect(reviewTransfer).toHaveBeenCalledOnce();
+	expect(ui.messagesOf('prompt:confirm')).toEqual([]);
+	expect(await readdir(box.root)).toEqual(before);
+});
+
 it('round trips exact binary, empty and nested payload, registered restore sources, shared and archived profiles into a fresh library', async () => {
 	await using box = await createSandbox();
 	const {config, options, project, make, receive} = await fixture(box);

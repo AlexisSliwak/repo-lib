@@ -65,6 +65,8 @@ export async function stageDesktop(target) {
 		'desktop/catalog.js',
 		'desktop/switcher.js',
 		'desktop/review.js',
+		'desktop/transfer-review.js',
+		'desktop/prompt-inputs.js',
 		'desktop/renderer.js',
 	];
 	for (const [base, files] of [

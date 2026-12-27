@@ -167,12 +167,15 @@ export class Operations {
 		const ui: WorkflowUi = {
 			signal,
 			...(this.vaultKeys && {vaultKeys: this.vaultKeys}),
-			secret: async message => String(await ask({kind: 'secret', message})),
+			secret: async (message, minimumCharacters) =>
+				String(await ask({kind: 'secret', message, ...(minimumCharacters && {minimumCharacters})})),
 			text: async (message, placeholder = '', field) =>
 				String(await ask({kind: 'text', message, placeholder, ...field})),
 			select: async (message, options) => String(await ask({kind: 'select', message, options})),
 			confirm: async (message, acceptLabel = 'Yes, continue') =>
 				(await ask({kind: 'confirm', message, acceptLabel})) === true,
+			reviewTransfer: async (message, acceptLabel, transfer) =>
+				(await ask({kind: 'confirm', message, acceptLabel, transfer})) === true,
 			reviewSync: async (plan, preview) => {
 				const approved = await ask({kind: 'review', plan}, preview);
 				await this.previewFinished;

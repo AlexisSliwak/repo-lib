@@ -121,6 +121,10 @@ try {
    await vaultWorkflow(ui,{action:'encrypt'});
    assert.deepEqual(await listWorkflow(ui),['.env']);
    assert.equal((await vaultWorkflow(ui,{action:'info'})).id.length,32);
+   const messages = [];
+   await vaultWorkflow({...ui,success: message=>messages.push(message)},{action:'verify'});
+   assert.match(messages.join(' '),/Verified 1 saved file/);
+   assert.doesNotMatch(messages.join(' '),/PACKAGED_|\\.env/);
   `,
 			name + '/package.json',
 			vaultRoot,
@@ -211,13 +215,27 @@ try {
 		throw new Error('Packaged CLI did not list the expected shared and private file names.');
 	const vaultHelp = cli('vault', '--help');
 	if (
-		!['create', 'encrypt', 'link', 'backup', 'recover', 'share', 'join', 'detach', 'info'].every(action =>
-			vaultHelp.includes('repo-lib vault ' + action),
-		)
+		![
+			'create',
+			'encrypt',
+			'link',
+			'backup',
+			'recover',
+			'share',
+			'join',
+			'join --pick',
+			'sync',
+			'detach',
+			'info',
+			'verify',
+		].every(action => vaultHelp.includes('repo-lib vault ' + action))
 	)
 		throw new Error('Packaged CLI is missing vault help.');
 	const help = cli('status', '--help');
-	if (!help.includes('status [--full] [--json]') || cli('help', 'status') !== help)
+	if (
+		!['status [--full] [--json]', '--changed', '--linked', '--check'].every(flag => help.includes(flag)) ||
+		cli('help', 'status') !== help
+	)
 		throw new Error('Packaged CLI status help is missing or inconsistent.');
 	const status = cli('status', '--full', '--json');
 	const {profile: nameInReport, counts, files} = JSON.parse(status);
@@ -234,6 +252,18 @@ try {
 		(await readFile(privateCopy, 'utf8')) !== 'private library copy'
 	)
 		throw new Error('Packaged CLI status must report local differences without changing or exposing file contents.');
+	const differences = run(
+		pnpmCommand(),
+		['exec', 'repo-lib', 'status', '--changed', '--json', '--full', '--check'],
+		projectRoot,
+		{...smokeEnv, REPO_LIB_CONFIG: configPath},
+		3,
+	);
+	if (
+		differences.stdout.trim() !== status ||
+		JSON.parse(cli('status', '--linked', '--check', '--json')).files.length !== 0
+	)
+		throw new Error('Packaged CLI returned an inconsistent filtered status or exit code.');
 	if (!cli('workspace', 'list').includes('Default (active)')) throw new Error('Missing original workspace.');
 	const second = {
 		schemaVersion: 1,

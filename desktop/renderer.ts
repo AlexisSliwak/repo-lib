@@ -6,15 +6,21 @@ import {
 	iconButton,
 	syncButton,
 	errorText,
+	searchInput,
 	transientDialog,
 	visiblePath,
 	type Icon,
 } from './elements.js';
 import {activityPanel, counts, messageLine, type Receipt} from './activity.js';
 import {profileBar} from './profile-controls.js';
+import {transferReview} from './transfer-review.js';
+import {choiceField, passphraseFeedback} from './prompt-inputs.js';
 import {reviewPanel, openComparison, type ReviewTarget} from './review.js';
 import {
 	fileBrowser,
+	hasListFilters,
+	searchKey,
+	searchTerms,
 	filterTabs,
 	initialPage,
 	listView,
@@ -80,6 +86,7 @@ const vaultTitles: Record<VaultRequest['action'], string> = {
 	encrypt: 'Encrypt library',
 	link: 'Link worktree',
 	info: 'Encrypted library details',
+	verify: 'Verify saved files',
 	backup: 'Export encrypted backup',
 	recover: 'Recover encrypted backup',
 	share: 'Share with worktrees',
@@ -114,6 +121,8 @@ const settings = new Settings(
 	preferencesChanged,
 );
 let lastSession = '';
+// Only a locked startup can defer a position. Switching or an ordinary lock never replays it.
+let pendingResume: string | undefined;
 function saveSession() {
 	// Checking updates or activity must not replace the last workspace position.
 	if (view === 'settings' || view === 'activity') {
@@ -138,10 +147,7 @@ function saveSession() {
 		view,
 		project: key,
 		descending: browserPage.descending,
-		page:
-			browserPage.query || browserPage.filter !== 'all' || browserPage.scope !== 'all' || browserPage.sort !== 'name'
-				? 0
-				: browserPage.page,
+		page: hasListFilters(browserPage) || browserPage.sort !== 'name' ? 0 : browserPage.page,
 	};
 	const identity = JSON.stringify(session);
 	if (identity === lastSession) return;
@@ -307,10 +313,10 @@ async function reload(resume = false) {
 		workspace = next;
 		workspaceError = '';
 		loadError = '';
-		const saved =
-			resume && !workspace?.locked && settings.preferences.restoreSession
-				? resumeProject(workspace, settings.state.session)
-				: undefined;
+		const restore = resume || (pendingResume !== undefined && pendingResume === next?.key);
+		const position = restore && settings.preferences.restoreSession ? settings.state.session : null;
+		pendingResume = next?.locked && position?.workspace === next.key ? next.key : undefined;
+		const saved = next?.locked ? undefined : resumeProject(next, position);
 		if (saved) {
 			view = saved.view;
 			project = saved.project;
@@ -318,7 +324,7 @@ async function reload(resume = false) {
 			browserPage.descending = saved.descending;
 		}
 		if (view === 'project' || view === 'remotes') {
-			if (switched || !next?.projects.includes(project))
+			if ((switched && !saved) || !next?.projects.includes(project))
 				route('library', {view: 'library', id: '', page: initialPage(), scroll: 0});
 			else await openProject(project, view);
 		} else render();
@@ -326,6 +332,7 @@ async function reload(resume = false) {
 		if (ticket !== generation) return;
 		if (revoked) return void reload();
 		workspace = null;
+		pendingResume = undefined;
 		clearPrivateViews(true);
 		showRecovery(undefined, false);
 		workspaceError = errorText(error);
@@ -382,9 +389,14 @@ async function openProject(
 			repository = result.repository;
 		}
 	} catch (error) {
-		if (view === page) {
+		if (ticket === listVersion && view === page && project === id) {
 			loadError = errorText(error);
-			if (page === 'project') checks.set(id, null);
+			if (page === 'project') {
+				// The next listing cannot establish continuity with a failed inspection.
+				checks.set(id, null);
+				browserPage = initialPage();
+				feedback = undefined;
+			}
 		}
 	} finally {
 		listing = false;
@@ -516,6 +528,20 @@ function openEncryption() {
 			{action: 'info'},
 			'hide',
 		);
+		if (!workspace.locked) {
+			add(
+				'Verify saved files',
+				'Check encrypted data for all profiles in this workspace. No files are restored or changed.',
+				{action: 'verify'},
+				'scan',
+			);
+			add(
+				'Back up this workspace…',
+				'Create an independent encrypted copy of all its saved files.',
+				{action: 'backup'},
+				'archive',
+			);
+		}
 	} else if (workspace) {
 		add(
 			'Encrypt library…',
@@ -632,8 +658,17 @@ function libraryView() {
 	}
 	filters.push(['pinned', 'Pinned', pinned.size]);
 	if (!filters.some(([id]) => id === browserPage.filter)) browserPage.filter = 'all';
+	let matches: readonly string[] = [];
+	const filtered = button('', () => void checkProjects(new Set(matches)), 'small link');
+	filtered.title = 'Check every matching project across all pages. Other results stay in place.';
+	checkStatus.append(filtered);
 	const browse = listView({
 		files: false,
+		onResults: results => {
+			matches = results;
+			filtered.hidden = results.length === 0 || results.length === projects.length;
+			filtered.textContent = 'Check matches (' + results.length + ')';
+		},
 		state: browserPage,
 		hint: searchHint(),
 		items: projects,
@@ -731,11 +766,15 @@ function libraryView() {
 	);
 }
 
-async function checkProjects(scope: 'all' | 'remaining' | 'unavailable' = 'all') {
+async function checkProjects(scope: 'all' | 'remaining' | 'unavailable' | ReadonlySet<string> = 'all') {
 	if (!workspace || listing || syncing || document.querySelector('dialog[open]')) return;
-	const selected = workspace.projects.filter(
-		id => scope === 'all' || (scope === 'remaining' ? !checks.has(id) : checks.get(id) === null),
-	);
+	// The underlying scan reports in workspace order even when the list is sorted differently.
+	const selected = workspace.projects.filter(id => {
+		if (scope === 'all') return true;
+		if (scope === 'remaining') return !checks.has(id);
+		if (scope === 'unavailable') return checks.get(id) === null;
+		return scope.has(id);
+	});
 	if (!selected.length) return;
 	listing = true;
 	++generation;
@@ -781,7 +820,13 @@ async function checkProjects(scope: 'all' | 'remaining' | 'unavailable' = 'all')
 		if (result.status === 'failed') throw new Error(result.message);
 		result.checks?.forEach((check, index) => checks.set(selected[index]!, indexCheck(check)));
 		stopped ||= result.status === 'cancelled';
-		lastScan = (stopped ? 'Stopped at ' : scope === 'all' ? 'Last scan at ' : 'Updated at ') + localTime(new Date());
+		const scanned = result.checks?.length ?? 0;
+		lastScan =
+			(stopped
+				? `Stopped after ${scanned} of ${selected.length} at `
+				: scope === 'all'
+					? 'Last scan at '
+					: `Updated ${scanned} at `) + localTime(new Date());
 		if (stopped)
 			announce(
 				checks.size
@@ -993,12 +1038,25 @@ function repositoryView() {
 	}
 	const info = repository;
 	const upstream = button('Set upstream', () => launch('setUpstream'));
-	const selected = info.remotes.some(remote => remote.selected && remote.selectable);
-	upstream.disabled = !info.branch || !selected;
-	if (upstream.disabled)
-		upstream.title = !info.branch ? 'Check out a local Git branch first.' : 'Choose a restore source first.';
+	upstream.disabled = !!info.upstreamHint;
+	if (info.upstreamHint) upstream.title = info.upstreamHint;
 	const source = button('Choose restore source', () => launch('chooseRemote'));
 	source.disabled = !info.remotes.some(remote => remote.selectable && !remote.selected);
+	const tracking = node('p', 'message muted branch-distance');
+	if (info.upstream) {
+		const counts = info.distance;
+		if (!counts) tracking.textContent = 'Commit counts unavailable from local history.';
+		else {
+			const {ahead, behind} = counts;
+			const state =
+				!ahead && !behind
+					? 'Up to date'
+					: [ahead && ahead + ' ahead', behind && behind + ' behind'].filter(Boolean).join(' · ');
+			tracking.textContent =
+				(ahead && behind ? 'Diverged · ' : '') + state + ' · Based on local Git refs. No fetch performed.';
+			if (ahead && behind) tracking.classList.add('warn');
+		}
+	}
 	const row = (label: string, value: string) =>
 		group('detail-line', node('strong', '', label), node('span', 'path', value));
 	content.append(
@@ -1007,9 +1065,11 @@ function repositoryView() {
 			'panel',
 			row('Local branch', info.branch ?? 'Detached HEAD'),
 			row('Upstream branch', info.upstream ?? 'No resolved upstream'),
+			...(info.upstream ? [tracking] : []),
 			row('Restore source', info.source ?? 'None selected'),
 			node('p', 'message ' + (info.ready ? 'success' : 'info'), info.status),
 			group('tool-actions', source, upstream),
+			...(info.upstreamHint ? [node('p', 'muted help-copy upstream-hint', info.upstreamHint)] : []),
 		),
 	);
 	const remoteList = group('panel');
@@ -1033,7 +1093,34 @@ function repositoryView() {
 	if (!info.remotes.length) remoteList.append(node('p', 'muted', 'No Git remotes configured.'));
 	const remoteHeading = headerBar('Fetch URLs', info.remotes.length);
 	remoteHeading.append(button('Add remote', () => launch('addRemote'), '', 'plus'));
-	content.append(remoteHeading, remoteList);
+	content.append(remoteHeading);
+	if (info.remotes.length >= 5) {
+		const search = searchInput('Filter remote names and URLs', 'Filter remote names and URLs', 'text-input');
+		const count = node('span', 'muted');
+		count.setAttribute('role', 'status');
+		const rows = Array.from(remoteList.querySelectorAll<HTMLElement>('.fetch-url'));
+		const keys = info.remotes.map(remote => searchKey(remote.name + ' ' + remote.address));
+		const update = () => {
+			const terms = searchTerms(search.value);
+			let matches = 0;
+			rows.forEach((item, index) => {
+				item.hidden = !terms.every(term => keys[index]!.includes(term));
+				if (!item.hidden) matches++;
+			});
+			count.textContent = matches ? matches + ' of ' + rows.length : 'No matching remotes.';
+			remoteList.hidden = !matches;
+		};
+		search.oninput = update;
+		search.onkeydown = event => {
+			if (event.key !== 'Escape' || event.isComposing || !search.value) return;
+			event.preventDefault();
+			search.value = '';
+			update();
+		};
+		update();
+		content.append(group('remote-filter', search, count));
+	}
+	content.append(remoteList);
 }
 
 function settingsView() {
@@ -1076,6 +1163,7 @@ function applyAppearance() {
 }
 lightMode.onchange = applyAppearance;
 function preferencesChanged() {
+	if (!settings.preferences.restoreSession || !settings.state.session) pendingResume = undefined;
 	applyAppearance();
 	$('sidebar').hidden = settings.preferences.sidebarHidden;
 	$('toggle-sidebar').setAttribute('aria-expanded', String(!$('sidebar').hidden));
@@ -1185,8 +1273,15 @@ function openQuick() {
 		action('Add workspace', 'plus', () => launch('workspace', {workspace: 'add'}));
 		if (workspace.locked) action('Unlock library', 'hide', () => launch('vault', {action: 'info'}));
 		else {
-			if (workspace.vault) action('Lock library', 'hide', () => launch('lock'));
-			else action('Encrypt library', 'store', () => launch('vault', {action: 'encrypt'}));
+			if (workspace.vault) {
+				action('Lock library', 'hide', () => launch('lock'));
+				action(
+					'Verify saved files',
+					'scan',
+					() => launch('vault', {action: 'verify'}),
+					'Check encrypted data for this workspace',
+				);
+			} else action('Encrypt library', 'store', () => launch('vault', {action: 'encrypt'}));
 			action('Add project', 'plus', fromLibrary('register'));
 			action('Clone repository', 'restore', fromLibrary('clone'));
 		}
@@ -1232,6 +1327,7 @@ function openQuick() {
 		actions,
 		projectLabel: id => (id === '.' ? projectName(id) : id),
 		open: (id, query) => void openProject(id, 'project', {query}),
+		reviewProject: id => void openProject(id, 'project', {attention: true}),
 		settings: term => settings.search(term),
 		workspaces: workspace?.workspaces ?? [],
 		switchWorkspace: target => launch('workspace', {workspace: 'switch', target}),
@@ -1453,6 +1549,7 @@ async function execute(command: Command, request: CommandRequest | undefined, re
 		isVaultRequest(request) &&
 		!('file' in request) &&
 		request.action !== 'backup' &&
+		request.action !== 'verify' &&
 		(request.action !== 'info' || workspace?.locked)
 	)
 		view = 'library';
@@ -1495,7 +1592,13 @@ async function execute(command: Command, request: CommandRequest | undefined, re
 	);
 	$('operation-prompt').replaceChildren(counts(outcome));
 	if (outcome.message) $('operation-prompt').append(node('p', 'message', outcome.message));
-	if (outcome.status === 'failed' && !outcome.retryRemote) {
+	const failedUnlock =
+		outcome.status === 'failed' &&
+		command === 'vault' &&
+		isVaultRequest(request) &&
+		request.action === 'info' &&
+		workspace?.locked;
+	if (outcome.status === 'failed' && !outcome.retryRemote && !failedUnlock) {
 		const step =
 			command === 'installUpdate'
 				? 'Return to Updates to check again or download the installer from GitHub Releases.'
@@ -1516,7 +1619,13 @@ async function execute(command: Command, request: CommandRequest | undefined, re
 			workspace?.key === original && !workspaceError && !loadError && (!running.project || project === running.project)
 		);
 	};
-	if (outcome.draftAvailable) {
+	if (failedUnlock) {
+		const retry = button('Try unlocking again', async () => {
+			retry.disabled = true;
+			if ((await inCurrentProject()) && workspace?.locked) launch('vault', {action: 'info'});
+		});
+		actions.prepend(retry);
+	} else if (outcome.draftAvailable) {
 		const retry = button('Edit and retry', async () => {
 			retry.disabled = true;
 			if (await inCurrentProject()) launch(command, request, undefined, true);
@@ -1652,9 +1761,11 @@ function showQuestion(prompt: Prompt) {
 		return;
 	}
 	const title = node('label', 'prompt-title', prompt.message);
+	title.id = 'question-title';
 	title.htmlFor = 'question-value';
 	field.append(title);
 	if (prompt.kind === 'confirm') {
+		if (prompt.transfer) field.append(transferReview(prompt.transfer));
 		const no = button('No', () => void respond(false));
 		actions.replaceChildren(
 			stopButton(),
@@ -1667,6 +1778,7 @@ function showQuestion(prompt: Prompt) {
 	const help = node('p', 'question-hint muted');
 	help.id = 'question-hint';
 	let control: HTMLInputElement | HTMLSelectElement;
+	let validSecret: (() => boolean) | undefined;
 	if (prompt.kind === 'secret') {
 		const input = node('input', 'text-input');
 		input.type = 'password';
@@ -1677,23 +1789,10 @@ function showQuestion(prompt: Prompt) {
 		input.spellcheck = false;
 		help.textContent = 'Repo Lib never saves the passphrase. Keep a private copy so you can unlock the library again.';
 		field.append(input);
+		validSecret = passphraseFeedback(field, input, prompt.minimumCharacters);
 		control = input;
 	} else if (prompt.kind === 'select') {
-		const select = node('select');
-		select.id = 'question-value';
-		for (const option of prompt.options) {
-			const item = node('option', '', option.label);
-			item.value = option.value;
-			select.append(item);
-		}
-		const detail = () => {
-			const option = prompt.options[select.selectedIndex];
-			help.textContent = option?.detail ?? (option && select.scrollWidth > select.clientWidth ? option.label : '');
-		};
-		field.append(select);
-		select.onchange = detail;
-		detail();
-		control = select;
+		control = choiceField(field, help, prompt.options);
 	} else {
 		const input = node('input', 'text-input');
 		input.id = 'question-value';
@@ -1723,7 +1822,7 @@ function showQuestion(prompt: Prompt) {
 		control = input;
 	}
 	field.append(help);
-	control.setAttribute('aria-describedby', help.id);
+	if (!validSecret) control.setAttribute('aria-describedby', help.id);
 	const next = button(
 		'Continue',
 		() => {
@@ -1733,10 +1832,10 @@ function showQuestion(prompt: Prompt) {
 		},
 		'primary',
 	);
-	next.disabled = !control.value.trim();
+	next.disabled = validSecret ? !validSecret() : !control.value.trim();
 	control.oninput = () => {
 		if (prompt.kind === 'text' && question?.id === prompt.id) void api.edit(prompt.id, control.value);
-		next.disabled = !control.value.trim();
+		next.disabled = validSecret ? !validSecret() : !control.value.trim();
 	};
 	control.onkeydown = e => {
 		if (e.key === 'Enter' && !e.repeat && !e.isComposing && !next.disabled) {
@@ -1745,7 +1844,7 @@ function showQuestion(prompt: Prompt) {
 		}
 	};
 	actions.replaceChildren(stopButton(), next);
-	control.focus();
+	(field.querySelector<HTMLInputElement>('#question-filter') ?? control).focus();
 	if (control instanceof HTMLInputElement && prompt.kind === 'text' && prompt.initial && !prompt.draft)
 		control.select();
 }

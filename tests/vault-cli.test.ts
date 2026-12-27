@@ -12,7 +12,7 @@ describe('vault commands', () => {
 		expect(() => parse(action, 'Work', 'extra')).toThrow(UsageError);
 	});
 
-	it.each(['encrypt', 'info', 'backup', 'recover'])('accepts no additional input for %s', action => {
+	it.each(['encrypt', 'info', 'verify', 'backup', 'recover'])('accepts no additional input for %s', action => {
 		expect(parse(action)).toEqual({name: 'vault', request: {action}});
 		expect(() => parse(action, 'extra')).toThrow(UsageError);
 	});
@@ -55,7 +55,18 @@ describe('vault commands', () => {
 		expect(helpText()).toContain('repo-lib vault');
 		expect(helpText('init')).toMatch(/encrypted/iu);
 		const help = helpText('vault');
-		for (const action of ['create', 'encrypt', 'link', 'info', 'backup', 'recover', 'share', 'join', 'detach'])
+		for (const action of [
+			'create',
+			'encrypt',
+			'link',
+			'info',
+			'verify',
+			'backup',
+			'recover',
+			'share',
+			'join',
+			'detach',
+		])
 			expect(help).toContain('repo-lib vault ' + action);
 		expect(help).toMatch(/private by default/iu);
 		expect(help).toMatch(/REPO_LIB_KEY_FILE.*path/iu);

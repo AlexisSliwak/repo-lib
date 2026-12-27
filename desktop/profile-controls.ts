@@ -1,6 +1,7 @@
 import type {ProfileRequest} from '../src/core/requests.js';
 import type {ProfileView} from '../src/core/profiles.js';
-import {button, group, icon, node, paginate, searchInput} from './elements.js';
+import {button, group, icon, node} from './elements.js';
+import {managerRows, managerSearch} from './switcher.js';
 import {searchKey, searchTerms} from './catalog.js';
 
 export function profileBar(
@@ -39,15 +40,24 @@ export function profileBar(
 		() => {
 			panel.hidden = !panel.hidden;
 			manage.setAttribute('aria-expanded', String(!panel.hidden));
-			if (!panel.hidden) {
-				if (!panel.childElementCount) renderManager();
-				panel.querySelector('input')?.focus();
+			if (panel.hidden) {
+				panel.replaceChildren();
+				manage.focus();
+			} else {
+				renderManager();
+				panel.querySelector<HTMLElement>('input, button')?.focus();
 			}
 		},
 		'small',
 		'settings',
 	);
 	panel.id = 'profile-manager';
+	panel.onkeydown = event => {
+		if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing && !event.repeat) {
+			event.preventDefault();
+			manage.click();
+		}
+	};
 	manage.setAttribute('aria-controls', panel.id);
 	manage.setAttribute('aria-expanded', 'false');
 	const actions = group(
@@ -77,7 +87,7 @@ export function profileBar(
 		const tools = group('profile-actions');
 		if (item.archived) tools.append(button('Unarchive', () => run({action: 'unarchive', target}), 'small'));
 		else {
-			if (!item.active) tools.append(button('Switch', () => run({action: 'switch', target}), 'small'));
+			if (!item.active) tools.append(button('Switch', () => run({action: 'switch', target}), 'small switch-target'));
 			tools.append(button('Rename', () => run({action: 'rename', target}), 'small'));
 			if (item.active) tools.append(button('Duplicate', () => run({action: 'duplicate'}), 'small'));
 			else tools.append(button('Archive', () => run({action: 'archive', target}), 'small'));
@@ -94,10 +104,8 @@ export function profileBar(
 			(a, b) => Number(b.active) - Number(a.active) || Number(a.archived) - Number(b.archived),
 		);
 		const limit = 5;
-		const list = group('profile-list');
-		const pager = group('pager');
+		const rows = group('');
 		panel.append(node('p', 'muted', hint));
-		const input = searchInput('Find a profile', 'Find a profile by name or status');
 		const count = node('p', 'profile-count muted');
 		count.setAttribute('role', 'status');
 		const large = sorted.length > limit;
@@ -106,36 +114,48 @@ export function profileBar(
 					searchKey(item.name + ' ' + (item.archived ? 'archived' : item.active ? 'active' : 'available')),
 				)
 			: [];
+		const {input, filter} = managerSearch(
+			'Find a profile',
+			'Show profiles',
+			[
+				['all', 'All profiles'],
+				['available', 'Available'],
+				['archived', 'Archived'],
+			],
+			'Find a profile by name or status',
+		);
 		const update = () => {
 			const terms = searchTerms(input.value);
-			const items = terms.length ? sorted.filter((_, i) => terms.every(term => keys[i]!.includes(term))) : sorted;
+			const items = sorted.filter(
+				(item, i) =>
+					(filter.value === 'all' || item.archived === (filter.value === 'archived')) &&
+					terms.every(term => keys[i]!.includes(term)),
+			);
 			count.textContent =
 				items.length === 0 ? 'No matching profiles' : items.length + ' of ' + sorted.length + ' profiles';
-			const draw = (page: number) => {
-				list.replaceChildren(...items.slice(page * limit, (page + 1) * limit).map(row));
-				paginate(pager, page, Math.ceil(items.length / limit), step => {
-					draw(page + step);
-					list.querySelector('button')?.focus();
-				});
+			const {list, pager, navigate} = managerRows(items, limit, row, large ? input : undefined);
+			list.className = 'profile-list';
+			rows.replaceChildren(list, pager);
+			input.onkeydown = event => {
+				if (event.isComposing) return;
+				if (event.key === 'Escape' && (input.value || filter.value !== 'all')) {
+					event.preventDefault();
+					input.value = '';
+					filter.value = 'all';
+					update();
+				} else navigate(event);
 			};
-			draw(0);
 		};
 		if (large) {
 			input.oninput = update;
-			input.onkeydown = event => {
-				if (event.isComposing) return;
-				if (event.key === 'ArrowDown') {
-					event.preventDefault();
-					list.querySelector('button')?.focus();
-				} else if (event.key === 'Escape' && input.value) {
-					event.preventDefault();
-					input.value = '';
-					update();
-				}
-			};
-			panel.append(input, count);
+			panel.append(input);
+			if (sorted.some(item => item.archived)) {
+				filter.onchange = update;
+				panel.append(filter);
+			}
+			panel.append(count);
 		}
-		panel.append(list, pager);
+		panel.append(rows);
 		update();
 	}
 	return bar;

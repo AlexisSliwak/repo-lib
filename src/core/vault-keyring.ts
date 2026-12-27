@@ -37,9 +37,11 @@ export class VaultKeyring {
 	}
 }
 
-async function phrase(ui: Pick<WorkflowUi, 'signal' | 'vaultKeys' | 'secret'>, message: string) {
+const minimumCharacters = 12;
+
+async function phrase(ui: Pick<WorkflowUi, 'signal' | 'vaultKeys' | 'secret'>, message: string, creating = false) {
 	if (!ui.secret) throw new RepoLibError('Unlock requires a private terminal prompt or a protected REPO_LIB_KEY_FILE.');
-	const text = await ui.secret(message);
+	const text = creating ? await ui.secret(message, minimumCharacters) : await ui.secret(message);
 	if (!isWellFormedUnicode(text) || !text.trim() || /[\r\n\0]/u.test(text) || Buffer.byteLength(text) > 4096)
 		throw new RepoLibError('Enter a nonempty, single-line passphrase up to 4096 UTF-8 bytes.');
 	return Buffer.from(text);
@@ -63,19 +65,20 @@ export async function vaultKey(
 		(await phrase(
 			ui,
 			create
-				? 'Choose a library passphrase (at least 12 characters)'
+				? `Choose a library passphrase (at least ${minimumCharacters} characters)`
 				: purpose === 'backup'
 					? 'Unlock encrypted backup'
 					: 'Unlock encrypted library',
+			create,
 		));
 	try {
 		if (create) {
-			if ([...password.toString('utf8')].length < 12)
+			if ([...password.toString('utf8')].length < minimumCharacters)
 				throw new RepoLibError(
-					'Choose a longer passphrase of at least 12 characters. Use a unique, hard-to-guess phrase.',
+					`Choose a longer passphrase of at least ${minimumCharacters} characters. Use a unique, hard-to-guess phrase.`,
 				);
 			if (!input) {
-				const repeated = await phrase(ui, 'Repeat the new library passphrase');
+				const repeated = await phrase(ui, 'Repeat the new library passphrase', true);
 				try {
 					if (password.length !== repeated.length || !timingSafeEqual(password, repeated))
 						throw new RepoLibError('The two passphrases did not match. No key was saved.');

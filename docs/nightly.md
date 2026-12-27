@@ -1,11 +1,18 @@
 ## In this nightly
 
+- Run `repo-lib vault verify` or choose **Encryption → Verify saved files** to check an encrypted workspace, including inactive profiles. In a backup review, expand **Included files** to see names, scopes and sizes before confirming.
+- Focus `repo-lib status` with `--linked` or `--changed`. Add `--check` to return exit code 3 for differences or incomplete comparisons. Type to filter terminal choices, including `repo-lib vault join --pick`. For back-to-back confirmations, press Space then Y to approve the next review.
+- Filter projects and choose **Check matches** to check that group across pages. Browse folders, search just filenames and use **Needs review** in the quick switcher.
+- In a review, use **F8** and **Shift+F8** to move between matching previews. Shift-click or Shift+Space extends a selection within one group and page. Group and range selection leave linked overwrites with a warning for individual review.
+- **Resume the last view** can return to an encrypted project after you unlock it at startup. Private previews and searches stay closed.
+- Find a result in **Session activity** by project, warning or file outcome. Use **Changed** to find customized settings and search the running and offered release notes separately.
+- **Repository settings** shows commits ahead or behind the locally known upstream without fetching. Filter long remote lists by name or URL.
+
 - Choose **Encryption** or run `repo-lib vault --help` to create or link an encrypted library. **Encrypt library…** verifies a new copy of an existing plaintext workspace. Protect the original, which stays unencrypted.
 - **Share with worktrees** offers one saved base file. Use **Join shared file…** in each project that needs it. **Detach** keeps an independent copy. Linking a worktree alone shares no files. Anyone with the library passphrase can decrypt the entire library.
 - Use **Sync linked files** or `repo-lib vault sync` to review changes in both directions. Git and other checkouts stay unchanged. If both copies changed, compare them and review one file at a time.
 - A concurrent library change invalidates pending approvals. Reload and review again. Use one local disk with reliable locking and keep the live library off network and cloud sync folders.
 - **Backups** saves one encrypted workspace at a time, including all its profiles. Recovery makes a new private copy. Keep your passphrase safe. A protected file containing it can unlock scripts through `REPO_LIB_KEY_FILE`. There is no password reset.
-
 
 - Choose **Switch workspace** or run `repo-lib workspace` to manage independent worktrees and libraries. Switching changes the active pair for the desktop and CLI without moving files.
 - Run `repo-lib status` to check saved files without fetching or writing. Add `--full` for large files and `--json` for scripts. Use `repo-lib help <command>` for examples and `repo-lib whats-new` for offline highlights.

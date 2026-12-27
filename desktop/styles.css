@@ -412,6 +412,20 @@ kbd {
 #workspaces i:last-child {
 	transform: rotate(90deg);
 }
+.workspace-switcher .manager-filter {
+	flex: none;
+	width: auto;
+	font-size: 13px;
+	color: var(--text);
+	background: var(--panel);
+	border: 1px solid var(--border);
+	border-radius: 6px;
+	padding: 6px 8px;
+}
+.profile-manager .manager-filter {
+	width: 100%;
+	margin-top: 7px;
+}
 .workspace-switcher .dialog-head button {
 	margin-left: auto;
 }
@@ -616,6 +630,19 @@ main > * {
 	padding: 12px 0;
 	gap: 12px;
 	border-bottom: 1px solid var(--subtle);
+}
+.branch-distance {
+	font-size: 13px;
+}
+.remote-filter {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	margin-bottom: 10px;
+	font-size: 13px;
+}
+.remote-filter .muted {
+	flex: none;
 }
 .detail-line.fetch-url {
 	grid-template-columns: minmax(72px, 140px) minmax(0, 1fr) auto;
@@ -856,6 +883,62 @@ dialog::backdrop {
 }
 .profile-review strong {
 	font-weight: 500;
+}
+.transfer-review {
+	margin: 14px 0 0;
+	padding-top: 12px;
+	border-top: 1px solid var(--border);
+	font-size: 13px;
+}
+.transfer-review summary {
+	cursor: pointer;
+	font-weight: 600;
+}
+.transfer-hint,
+.transfer-count,
+.question-status {
+	margin: 8px 0;
+	font-size: 13px;
+}
+.question-status:empty {
+	display: none;
+}
+.secret-warning {
+	color: var(--amber);
+}
+.transfer-files {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	max-height: 24vh;
+	overflow: auto;
+	overscroll-behavior: contain;
+}
+.transfer-files li {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 10px;
+	padding: 7px 4px;
+	border-top: 1px solid var(--subtle);
+}
+.transfer-files li > div {
+	min-width: 0;
+}
+.transfer-files code,
+.transfer-owner {
+	display: block;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	unicode-bidi: isolate;
+}
+.transfer-owner,
+.transfer-size {
+	font-size: 12px;
+}
+.transfer-size {
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
 }
 .question-hint {
 	margin-top: 9px;
@@ -1309,6 +1392,25 @@ main[tabindex='-1']:focus {
 	border-radius: 3px;
 }
 /* Workspace details */
+.setting-finder {
+	flex: 1 1 245px;
+	justify-content: flex-end;
+	margin: 0 0 7px auto;
+}
+.setting-finder .setting-search,
+.release-filter .setting-search {
+	margin: 0;
+}
+.release-notes summary .scope {
+	vertical-align: middle;
+	max-width: none;
+}
+.setting .reset-setting,
+.setting .shortcut-conflict {
+	color: var(--accent);
+	white-space: normal;
+	text-align: left;
+}
 .setting-search {
 	display: flex;
 	align-items: center;
@@ -1418,6 +1520,21 @@ main[tabindex='-1']:focus {
 }
 .summary-counts summary {
 	cursor: pointer;
+}
+.activity-match {
+	font-size: 12px;
+	color: var(--accent);
+	unicode-bidi: isolate;
+	overflow-wrap: anywhere;
+}
+.result-paths .tools .search {
+	flex: 1 1 130px;
+}
+.result-paths .search input {
+	width: 100%;
+}
+.summary-counts details:has(.result-paths)[open] {
+	flex-basis: 100%;
 }
 .summary-counts pre {
 	max-height: 200px;
@@ -2040,7 +2157,9 @@ input.switch:checked::after {
 	width: 25px;
 	height: 26px;
 }
-.diff-hunk[aria-current='true'] {
+.diff-hunk[aria-current='true'],
+.diff-line[aria-current='true'],
+.diff-pair[aria-current='true'] > .diff-line:not(.blank) {
 	box-shadow: inset 3px 0 var(--blue);
 }
 .wide-line-numbers .diff-line {

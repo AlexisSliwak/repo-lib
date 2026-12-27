@@ -29,12 +29,17 @@ publish real library payload. See [README.md](README.md) for command semantics.
   changes. A passphrase unlocks the entire vault. A worktree starts private.
   Only a reviewed share and join link a saved base file. Never auto-join,
   overwrite a private slot or link profile overrides and restore addresses.
-  Detach keeps the current bytes. Tracked cleanup removes only that binding.
+  Choose a shared file before registering a new checkout. Review registration
+  and its restore address separately from the link. Canceling a picker never
+  registers a project. Detach keeps the current bytes. Tracked cleanup removes only that binding.
   Keep ordinary files in checkouts. Linked sync reviews both directions
   against the member's own encrypted last match. Never infer a winner from
   timestamps, propagate deletion, update Git or write to another checkout.
   Leave conflicts and unknown differences for a single-file choice and
   fresh approval. Report native restores even if vault publication fails.
+  Keep `vault verify` read-only. Check this member’s files, profiles and
+  restore addresses, and reject stale results before announcing success.
+  Never include filenames, credentials or contents in verification totals.
 - Use `src/core/vault-io.ts` for logical library operations. Keep physical
   checks outside the virtual view. Do not read a live SQLite database via
   unrelated file descriptors. Scope each session to its async operation.
@@ -70,9 +75,12 @@ publish real library payload. See [README.md](README.md) for command semantics.
   Review tracked cleanup by scope, including inactive and archived copies.
 - Use encrypted backups for encrypted workspaces. Include only the active
   member and turn links into independent copies. Never silently export
-  plaintext. Legacy backups contain plaintext. Review the projects, restore addresses and
+  plaintext. Service cancellation between encrypted chunks and report staged
+  bytes separately from completed files. Legacy backups contain plaintext. Review the projects, restore addresses and
   destination. Include shared, inactive and archived copies. Check the matching
   Git indexes and verify contents before activating a separate imported library.
+  Filtering the transfer preview only narrows the displayed inventory.
+  Keep preview metadata separate from the manifest and transfer every reviewed file.
   Preserve the former configuration and library. Never restore into a checkout
   as a side effect of import. Report private folders left by interrupted work.
 - Remote-backed `pull` requires clean tracked state, an attached branch, and a
@@ -91,14 +99,24 @@ publish real library payload. See [README.md](README.md) for command semantics.
   project's approved restore URL independent of its named Git remotes. Changing
   a branch upstream requires a separate confirmation and must preserve HEAD.
   Recheck the exact selected remote name and fetch URL after approval.
+  Repository settings must stay offline even for partial clones. Local
+  ahead and behind counts never replace Restore’s live branch check.
 - Desktop browsing and `repo-lib status` compare only the effective saved files
   with a registered checkout. Never fetch, register, discover additions or
   modify payload during a check. Keep `status --json` machine-readable on
   stdout, with errors on stderr. Never include contents in the status report.
+  Select linked files before spending the comparison budget. JSON counts
+  must match the emitted rows. Only `status --check` returns 3 for differences
+  or incomplete comparisons. Keep private paths out of linked-only errors.
+  Preserve operational errors and cancellation. Refuse incomplete sparse
+  indexes without fetching. Never fetch just to check a local commit.
   Keep search results in memory. Revalidate both copies, scope and Git index
   before showing private contents. A comparison never grants approval. A new
   review may preselect only the same file, scope and action when launched from
   a comparison. Count selections hidden by filters and pagination.
+  Keep range selection within a group and page. Never bulk-select a linked
+  overwrite that requires individual approval. Gate terminal answers on the
+  visible review and require a fresh gesture for consecutive approvals.
   Share only in-flight directory checks. Preserve the order of reviewed
   changes and recheck live boundaries before each write. Discard stale scan
   results and search keys when the workspace or profile changes. A reused
@@ -106,7 +124,8 @@ publish real library payload. See [README.md](README.md) for command semantics.
 - Keep desktop preferences separate from workspace data. Reset must preserve
   projects, profiles and payload. Scope overrides to the workspace and project.
   Remember the last project or library position through settings and activity.
-  Clear it when resume is disabled. Reopen only an existing view within the
+  Clear it when resume is disabled. Defer an encrypted startup view until
+  successful unlock of the same member. Reopen only an existing view within the
   available displays. Preserve layout without saving search results. Store
   unfinished form text only with secure OS encryption and in the matching
   workspace, project and applicable profile IDs. Keep invalid repository

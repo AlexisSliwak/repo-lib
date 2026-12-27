@@ -10,6 +10,7 @@ import type {
 	SelectOption,
 	TextField,
 	SyncReview,
+	TransferReview,
 	SyncSummary,
 } from '../src/core/workflows.js';
 
@@ -81,9 +82,9 @@ export interface Draft {
 }
 export type Question =
 	| ({kind: 'text'; message: string; placeholder: string; draft?: string} & TextField)
-	| {kind: 'secret'; message: string}
+	| {kind: 'secret'; message: string; minimumCharacters?: number}
 	| {kind: 'select'; message: string; options: readonly SelectOption[]}
-	| {kind: 'confirm'; message: string; acceptLabel?: string}
+	| {kind: 'confirm'; message: string; acceptLabel?: string; transfer?: TransferReview}
 	| {kind: 'review'; plan: SyncReview};
 export type Prompt = Question & {id: number};
 export type Answer = string | boolean | string[];

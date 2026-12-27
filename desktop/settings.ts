@@ -25,11 +25,20 @@ const sections = {
 	help: 'Help & logs',
 };
 type Section = keyof typeof sections;
+const switches = ['notifications', 'automaticChecks', 'automaticDownloads', 'restoreSession', 'sidebarHidden'] as const;
+type Toggle = (typeof switches)[number];
+const standard = defaults();
+const layoutLabel = (layout: ReviewPreferences['layout']) => (layout === 'Split' ? 'Side by side' : 'Unified');
+const selectionLabel = (all: boolean) => (all ? 'All files' : 'None');
+const switchLabel = (enabled: boolean) => (enabled ? 'On' : 'Off');
 
-// Index only fixed controls and shortcut labels. Rendering other tabs to search
+// Index fixed controls, shortcuts and version labels only. Rendering other tabs to search
 // their contents would read diagnostics, dismiss offers and expose local paths.
 const destinations: [Section, string, string, string][] = [
 	['general', 'appearance', 'Appearance', 'theme light dark system'],
+	['general', 'project-layout', 'Project layout', 'library grid list cards view'],
+	['general', 'sidebarHidden', 'Hide the sidebar', 'show collapse expand navigation sidebar'],
+	['general', 'review-scope', 'Review preferences for a project', 'all projects customized overrides inherit defaults'],
 	['general', 'review-layout', 'Diff layout', 'review comparison unified side by side split project overrides'],
 	['general', 'review-selection', 'Initial selection', 'review checked files select all none project overrides'],
 	['general', 'restoreSession', 'Resume the last view', 'startup session open last project library page'],
@@ -41,8 +50,19 @@ const destinations: [Section, string, string, string][] = [
 	],
 	['general', 'preference-reset', 'Restore default preferences', 'reset pins shortcuts overrides'],
 	['updates', 'update-channel', 'Update channel', 'stable nightly release'],
-	['updates', 'release-check', 'Check for updates', 'manual installers checksum portable restart release'],
-	['updates', 'automaticChecks', 'Check automatically', 'background automatic checks startup'],
+	[
+		'updates',
+		'release-check',
+		'Check for updates',
+		'manual installers checksum portable restart release github check now retry',
+	],
+	['updates', 'releases-page', 'GitHub releases', 'browser external installers repository'],
+	[
+		'updates',
+		'automaticChecks',
+		'Check automatically',
+		'background automatic checks startup consent github permissions',
+	],
 	['updates', 'automaticDownloads', 'Download portable updates automatically', 'background automatic downloads'],
 	['updates', 'notifications', 'Show update notices', 'alerts notifications'],
 	['backup', 'backup-export', 'Export backup', 'save workspace encrypted vault'],
@@ -68,19 +88,30 @@ export function bindingFor(event: KeyboardEvent, mac: boolean) {
 	if (event.isComposing || event.altKey || event.getModifierState('AltGraph')) return;
 	if (event.key === '/' && !event.shiftKey && !event.ctrlKey && !event.metaKey) return '/';
 	if (!event.key || (mac ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey)) return;
-	const key = event.code === 'Comma' ? ',' : event.key.toUpperCase();
+	// Shift changes the reported character on number keys (for example, 1 to !).
+	const digit = /^Digit([0-9])$/u.exec(event.code)?.[1];
+	const key = event.code === 'Comma' ? ',' : (digit ?? event.key.toUpperCase());
 	if (!/^[A-Z0-9,]$/u.test(key)) return;
 	return 'Mod+' + (event.shiftKey ? 'Shift+' : '') + key;
 }
 
+function plainKey(event: KeyboardEvent) {
+	return !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+}
+
 function control(label: string, description: string, action: HTMLElement, extra?: HTMLElement) {
 	const name = node('label', '', label);
+	const copy = group('setting-copy', name);
 	if (action.id) name.htmlFor = action.id;
-	return group(
-		'setting',
-		group('setting-copy', name, ...(description ? [node('p', 'muted', description)] : [])),
-		extra ? group('tool-actions', action, extra) : action,
-	);
+	if (description) {
+		const help = node('p', 'muted', description);
+		if (action.id) {
+			help.id = action.id + '-help';
+			action.setAttribute('aria-describedby', help.id);
+		}
+		copy.append(help);
+	}
+	return group('setting', copy, extra ? group('tool-actions', action, extra) : action);
 }
 
 function destination(id: string, el: HTMLElement) {
@@ -119,6 +150,8 @@ export class Settings {
 	private setup: HTMLElement | undefined;
 	private host: HTMLElement | undefined;
 	private saveStatus = node('p', 'preference-status');
+	private refreshControls: (() => void)[] = [];
+	private searchBox: {clear: () => void; refresh: () => void} | undefined;
 	constructor(
 		private readonly version: string,
 		private readonly launch: (command: Command) => void,
@@ -156,14 +189,15 @@ export class Settings {
 						next.automaticChecks = allowed;
 					}, true);
 					if (!ok) this.updateNotice();
-					const toggle = document.querySelector<HTMLInputElement>('#automaticChecks');
-					if (toggle) toggle.checked = this.preferences.automaticChecks;
 				};
 			}
-			document.getElementById('ready-update')!.onclick = document.getElementById('review-update')!.onclick = () => {
-				this.go('updates');
-				this.open();
-			};
+			for (const id of ['ready-update', 'review-update']) {
+				document.getElementById(id)!.onclick = () => {
+					this.go('updates');
+					this.open();
+					this.focusSetting(id === 'ready-update' ? 'pending-install' : 'release-check');
+				};
+			}
 			document.getElementById('dismiss-update')!.onclick = () => void api.dismissUpdate();
 			let received = false;
 			api.onUpdate(value => {
@@ -185,7 +219,10 @@ export class Settings {
 					previous.cleanupWarning === value.cleanupWarning
 				)
 					this.downloadStatus(value);
-				else this.updateResult();
+				else {
+					this.updateResult();
+					this.searchBox?.refresh();
+				}
 			});
 			const initial = await api.updateStatus();
 			if (!received) this.status = initial;
@@ -218,8 +255,6 @@ export class Settings {
 		const label = document.getElementById('update-label')!;
 		const text = notice.hidden ? '' : `Repo Lib ${this.status.channel} ${this.status.version} available`;
 		if (label.textContent !== text) label.textContent = text;
-		const paused = this.host?.querySelector<HTMLElement>('.download-paused');
-		if (paused) paused.hidden = !this.preferences.automaticDownloads || this.preferences.automaticChecks;
 		if (this.section === 'updates' && this.host?.isConnected && this.status.notify) void api.dismissUpdate();
 	}
 	get preferences() {
@@ -253,6 +288,7 @@ export class Settings {
 			if (revision === this.revision) {
 				this.state = state;
 				this.changed();
+				if (this.host?.isConnected) for (const refresh of this.refreshControls) refresh();
 				this.say(state.warning || 'Saved on this device', !!state.warning);
 				this.updateNotice();
 			}
@@ -261,7 +297,11 @@ export class Settings {
 			if (revision === this.revision) {
 				this.state.preferences = previous;
 				this.changed();
-				this.draw();
+				if (this.host?.isConnected) {
+					const focus = this.host.contains(document.activeElement) ? document.activeElement?.id : undefined;
+					this.draw();
+					if (focus) document.getElementById(focus)?.focus({preventScroll: true});
+				}
 				this.say(errorText(error), true);
 			}
 			return false;
@@ -281,11 +321,39 @@ export class Settings {
 			glyph,
 		);
 	}
-	private toggle(
-		id: 'notifications' | 'automaticChecks' | 'automaticDownloads' | 'restoreSession',
+	private preference(
 		label: string,
 		help: string,
+		input: HTMLInputElement | HTMLSelectElement,
+		initial: boolean | string,
 	) {
+		const row = control(label, help, input);
+		const value =
+			typeof initial === 'boolean'
+				? switchLabel(initial)
+				: Array.from(input.querySelectorAll('option')).find(option => option.value === initial)!.text;
+		const reset = button(
+			initial === '' ? 'Use global ' + value.replace('Default', 'default') : 'Reset to ' + value,
+			() => {
+				input.focus({preventScroll: true});
+				if (input instanceof HTMLInputElement) input.checked = initial === true;
+				else input.value = String(initial);
+				input.dispatchEvent(new Event('change'));
+			},
+			'small link reset-setting',
+		);
+		reset.setAttribute('aria-label', 'Reset ' + label + ' to ' + value);
+		reset.setAttribute('aria-describedby', input.id + '-help');
+		reset.id = 'reset-' + input.id;
+		row.querySelector('.setting-copy')!.append(reset);
+		const refresh = () => {
+			reset.hidden = (input instanceof HTMLInputElement ? input.checked : input.value) === initial;
+		};
+		refresh();
+		this.refreshControls.push(refresh);
+		return row;
+	}
+	private toggle(id: Toggle, label: string, help: string) {
 		const input = node('input', 'switch');
 		input.type = 'checkbox';
 		input.id = id;
@@ -295,14 +363,24 @@ export class Settings {
 			void this.save(next => {
 				next[id] = input.checked;
 			});
-		const row = control(label, help, input);
+		// Startup consent and the toolbar can also change these switches.
+		this.refreshControls.push(() => {
+			input.checked = this.preferences[id];
+		});
+		const row = this.preference(label, help, input, standard[id]);
 		if (id === 'automaticDownloads') {
 			const paused = node(
 				'p',
 				'download-paused',
 				'Automatic downloads are paused until you turn on Check automatically.',
 			);
-			paused.hidden = !this.preferences.automaticDownloads || this.preferences.automaticChecks;
+			paused.id = 'downloads-paused';
+			const updatePaused = () => {
+				paused.hidden = !this.preferences.automaticDownloads || this.preferences.automaticChecks;
+				input.setAttribute('aria-describedby', input.id + '-help' + (paused.hidden ? '' : ' ' + paused.id));
+			};
+			updatePaused();
+			this.refreshControls.push(updatePaused);
 			row.querySelector('.setting-copy')!.append(paused);
 		}
 		return row;
@@ -318,6 +396,8 @@ export class Settings {
 		// The detached settings page can still contain project names and form text.
 		this.host?.replaceChildren();
 		this.host = undefined;
+		this.refreshControls = [];
+		this.searchBox = undefined;
 		this.setup = undefined;
 		this.workspace = null;
 		this.target = '';
@@ -327,35 +407,109 @@ export class Settings {
 		field?.focus();
 		field?.select();
 	}
-	search(term: string): Choice[] {
-		const words = term.trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean);
+	private focusSetting(id: string) {
+		const target =
+			this.host?.querySelector<HTMLElement>('#' + id) ??
+			this.host?.querySelector<HTMLElement>(this.section === 'updates' ? '#release-check' : '#review-layout');
+		if (target?.parentElement instanceof HTMLDetailsElement) target.parentElement.open = true;
+		target?.focus({preventScroll: true});
+		(target?.closest('.setting') ?? target)?.scrollIntoView({block: 'center'});
+	}
+	private modified(project: string) {
+		const changed = new Map<string, string>();
+		const prefs = this.preferences;
+		if (prefs.theme !== standard.theme) changed.set('appearance', prefs.theme);
+		if (prefs.projectLayout !== standard.projectLayout)
+			changed.set('project-layout', prefs.projectLayout === 'list' ? 'List' : 'Grid');
+		if (prefs.channel !== standard.channel) changed.set('update-channel', prefs.channel);
+		for (const id of switches) if (prefs[id] !== standard[id]) changed.set(id, switchLabel(prefs[id]));
+		const current = projectKey(this.workspace, project);
+		const review = current ? prefs.overrides[current] : prefs.review;
+		// Explicit project overrides count even when they happen to match today's global defaults.
+		if (review?.layout !== undefined && (current || review.layout !== standard.review.layout))
+			changed.set('review-layout', layoutLabel(review.layout));
+		if (review?.selectAll !== undefined && (current || review.selectAll !== standard.review.selectAll))
+			changed.set('review-selection', selectionLabel(review.selectAll));
+		for (const action of shortcuts)
+			if (prefs.shortcuts[action] !== standard.shortcuts[action]) changed.set('key-' + action, this.keyLabel(action));
+		return changed;
+	}
+	search(term: string, changedOnly = false): Choice[] {
+		const normalize = (text: string) =>
+			text
+				.toLowerCase()
+				.replace(/['’]/gu, '')
+				.replace(/\bcontrol\b/gu, 'ctrl')
+				.replace(/\b(?:command|cmd)\b/gu, '⌘')
+				.replace(/⌘(?=[a-z0-9,])/gu, '⌘+')
+				.replace(/\s*\+\s*/gu, '+');
+		const words = normalize(term.trim()).split(/\s+/u).filter(Boolean);
+		const project = this.host?.isConnected ? this.target : '';
+		const modified = this.modified(project);
+		const {version, channel, phase, installed} = this.status;
 		const choices: Choice[] = [];
 		const add = (section: Section, id: string, label: string, keywords: string, hint = sections[section]) => {
-			const text = [label, keywords, hint].join(' ').toLocaleLowerCase();
+			const value = modified.get(id);
+			if (changedOnly && !value) return;
+			if (value) {
+				keywords += ' changed customized modified reset default';
+				if (section !== 'keys') hint = sections[section] + ' · ' + value;
+			}
+			const text = normalize([label, keywords, hint].join(' '));
 			if (!words.every(word => text.includes(word))) return;
 			choices.push({
 				label,
 				hint,
 				glyph: section === 'keys' ? 'keys' : 'settings',
 				run: () => {
-					const project = section === 'general' && this.host?.isConnected ? this.target : '';
-					this.go(section, project);
-					this.open();
-					const target = this.host?.querySelector<HTMLElement>('#' + id);
-					target?.focus({preventScroll: true});
-					(target?.closest('.setting') ?? target)?.scrollIntoView({block: 'center'});
+					if (this.host?.isConnected && section === this.section) this.searchBox?.clear();
+					else {
+						this.go(section);
+						this.open();
+					}
+					// A focused search result can outlive a background check.
+					const stale =
+						(id === 'offered-notes' && version !== this.status.version) ||
+						(id === 'pending-install' && installed !== this.status.installed);
+					this.focusSetting(stale ? 'release-check' : id);
 				},
 			});
 		};
-		for (const entry of destinations) add(...entry);
+		for (const entry of destinations) {
+			if (entry[1] === 'review-scope' && this.host?.isConnected && !this.workspace?.projects.length) continue;
+			add(...entry);
+		}
+		const notes = (version: string, channel: string, offer: boolean) =>
+			add(
+				'updates',
+				offer ? 'offered-notes' : 'running-notes',
+				'What’s New · ' + version,
+				'release notes changelog changes version build ' +
+					(offer ? 'offered available' : 'running current installed offline'),
+				'Updates · ' + (offer ? 'Offered ' : 'Running ') + channel,
+			);
+		notes(this.version, this.running, false);
+		if (channel === this.preferences.channel) {
+			if (phase === 'available' && version) notes(version, channel, true);
+			if (installed)
+				add(
+					'updates',
+					'pending-install',
+					'Installed update · ' + installed,
+					'pending restart later reminder show in folder',
+				);
+		}
+		// Once a key has been reassigned, its default and current owners can differ.
+		const original = words.includes('default');
+		const bindings = original ? standard.shortcuts : this.preferences.shortcuts;
 		for (const action of shortcuts) {
-			const binding = this.keyLabel(action);
+			const alias = action === 'find' && bindings.find === standard.shortcuts.find ? ' /' : '';
 			add(
 				'keys',
 				'key-' + action,
 				shortcutLabels[action],
-				'keyboard ' + binding.replaceAll(' ', ''),
-				'Shortcuts · ' + binding,
+				'keyboard rebind' + alias,
+				'Shortcuts · ' + (original ? 'Default ' : '') + this.bindingLabel(bindings[action]),
 			);
 		}
 		return choices;
@@ -364,19 +518,41 @@ export class Settings {
 		const input = searchInput('Find a setting');
 		input.id = 'find-setting';
 		input.setAttribute('aria-controls', 'setting-matches');
-		bar.append(group('setting-search', icon('search'), input));
+		let changedOnly = false;
+		const filter = button(
+			'Changed',
+			() => {
+				changedOnly = !changedOnly;
+				draw();
+				input.focus();
+			},
+			'small setting-filter',
+		);
+		filter.id = 'changed-settings';
+		filter.title = 'Show customized preferences and shortcuts for the selected review scope';
+		filter.setAttribute('aria-label', 'Show changed settings');
+		filter.setAttribute('aria-controls', 'setting-matches');
+		bar.append(group('tool-actions setting-finder', group('setting-search', icon('search'), input), filter));
 		const results = group('setting-matches');
 		results.id = 'setting-matches';
 		results.hidden = true;
 		const count = node('p', 'muted');
 		count.setAttribute('role', 'status');
 		const draw = () => {
-			results.hidden = !input.value.trim();
+			filter.setAttribute('aria-pressed', String(changedOnly));
+			filter.classList.toggle('primary', changedOnly);
+			results.hidden = !changedOnly && !input.value.trim();
 			if (results.hidden) return results.replaceChildren();
-			const matches = this.search(input.value);
+			const matches = this.search(input.value, changedOnly);
 			count.textContent = matches.length
 				? `${matches.length} ${matches.length === 1 ? 'setting' : 'settings'} · Enter opens the first match`
-				: 'No matching settings. Try “theme”, “shortcuts” or “downloads”.';
+				: changedOnly
+					? 'No changed settings match. Turn off Changed to search all settings.'
+					: 'No matching settings. Try “theme”, “shortcuts” or “downloads”.';
+			if (changedOnly)
+				count.textContent += this.target
+					? ' · Review settings for the selected project'
+					: ' · All projects’ review defaults';
 			results.replaceChildren(count);
 			for (const match of matches) {
 				const el = button(match.label, match.run, 'setting-match', match.glyph);
@@ -385,25 +561,43 @@ export class Settings {
 			}
 			results.scrollTop = 0;
 		};
+		const clear = () => {
+			input.value = '';
+			changedOnly = false;
+			draw();
+		};
+		const refresh = () => {
+			input.title = 'Find a setting · ' + this.keyLabel('find');
+			if (input.isConnected && !results.hidden && !results.contains(document.activeElement)) draw();
+		};
+		this.searchBox = {clear, refresh};
+		this.refreshControls.push(refresh);
+		refresh();
+		draw();
 		input.oninput = draw;
-		input.onkeydown = results.onkeydown = event => {
-			if (results.hidden || event.isComposing || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey)
-				return;
+		const navigate = (event: KeyboardEvent) => {
+			if (results.hidden || !plainKey(event)) return;
 			if (event.key === 'Escape') {
 				event.preventDefault();
-				input.value = '';
-				draw();
+				clear();
 				input.focus();
-			} else if (event.key === 'Enter' && event.target === input) {
+			} else if (event.key === 'Enter' && event.target !== filter) {
 				event.preventDefault();
-				if (!event.repeat) results.querySelector('button')?.click();
+				if (!event.repeat) {
+					if (event.target instanceof HTMLButtonElement) event.target.click();
+					else results.querySelector('button')?.click();
+				}
+			} else if ((event.key === 'Home' || event.key === 'End') && event.target instanceof HTMLButtonElement) {
+				event.preventDefault();
+				results.querySelector<HTMLButtonElement>(event.key === 'Home' ? 'button' : 'button:last-child')?.focus();
 			} else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
 				const items = [input, ...results.querySelectorAll('button')];
-				const index = items.findIndex(el => el === event.target);
+				const index = event.target === filter ? 0 : items.findIndex(el => el === event.target);
 				event.preventDefault();
 				items[(index + items.length + (event.key === 'ArrowDown' ? 1 : -1)) % items.length]?.focus();
 			}
 		};
+		input.onkeydown = filter.onkeydown = results.onkeydown = navigate;
 		return results;
 	}
 	render(workspace: Workspace | null, setup?: HTMLElement) {
@@ -415,22 +609,43 @@ export class Settings {
 	}
 	private draw() {
 		if (!this.host) return;
+		this.refreshControls = [];
 		const bar = group('settings-tabs');
 		bar.setAttribute('role', 'group');
 		bar.setAttribute('aria-label', 'Settings sections');
+		bar.setAttribute('aria-description', 'Use Left and Right to browse headings. Press Enter to open a section.');
 		for (const id of Object.keys(sections) as Section[]) {
 			const tab = button(
 				sections[id],
 				() => {
-					this.go(id);
-					this.open();
-					this.host?.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus({preventScroll: true});
+					if (id !== this.section) {
+						this.go(id);
+						this.open();
+					}
+					this.host
+						?.querySelector<HTMLButtonElement>('.settings-tab[aria-pressed="true"]')
+						?.focus({preventScroll: true});
 				},
 				'settings-tab',
 			);
 			tab.setAttribute('aria-pressed', String(id === this.section));
 			bar.append(tab);
 		}
+		// Moving between headings must not load diagnostics or dismiss an update.
+		bar.onkeydown = event => {
+			if (!plainKey(event) || !(event.target instanceof HTMLButtonElement) || !event.target.matches('.settings-tab'))
+				return;
+			const tabs = Array.from(bar.querySelectorAll<HTMLButtonElement>('.settings-tab'));
+			const index = tabs.indexOf(event.target);
+			let next: number;
+			if (event.key === 'Home') next = 0;
+			else if (event.key === 'End') next = tabs.length - 1;
+			else if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
+			else if (event.key === 'ArrowLeft') next = (index + tabs.length - 1) % tabs.length;
+			else return;
+			event.preventDefault();
+			tabs[next]?.focus();
+		};
 		this.saveStatus = node('p', 'preference-status');
 		this.saveStatus.setAttribute('role', 'status');
 		this.host.replaceChildren(bar, this.finder(bar), this.saveStatus);
@@ -503,7 +718,7 @@ export class Settings {
 			),
 			group(
 				'panel settings-panel',
-				control(
+				this.preference(
 					'Diff layout',
 					current ? 'Choose a layout for this project.' : 'Used unless a project has an override.',
 					select(
@@ -514,14 +729,15 @@ export class Settings {
 								['Unified', 'Unified'],
 								['Split', 'Side by side'],
 							],
-							prefs.review.layout === 'Split' ? 'Side by side' : 'Unified',
+							layoutLabel(prefs.review.layout),
 						),
 						change('layout'),
 					),
+					current ? '' : standard.review.layout,
 				),
-				control(
+				this.preference(
 					'Initial selection',
-					'Profile changes are always reviewed together.',
+					'Choose which files start checked. Profile changes are always reviewed together.',
 					select(
 						'review-selection',
 						selectAll,
@@ -530,17 +746,18 @@ export class Settings {
 								['all', 'All files checked'],
 								['none', 'Choose files individually'],
 							],
-							prefs.review.selectAll ? 'All files' : 'None',
+							selectionLabel(prefs.review.selectAll),
 						),
 						change('selectAll'),
 					),
+					current ? '' : standard.review.selectAll ? 'all' : 'none',
 				),
 			),
 			...(current ? [reset] : []),
-			destination('workspace-locations', title('Workspace', 'folder')),
+			title('Display & startup', 'settings'),
 			group(
 				'panel settings-panel',
-				control(
+				this.preference(
 					'Appearance',
 					'Use a light or dark theme, or follow your device.',
 					select('appearance', prefs.theme, ['Dark', 'Light', 'System'], value => {
@@ -548,14 +765,36 @@ export class Settings {
 							next.theme = value === 'System' || value === 'Light' ? value : 'Dark';
 						});
 					}),
+					standard.theme,
 				),
+				this.preference(
+					'Project layout',
+					'Show projects as cards or as a compact list in the library.',
+					select(
+						'project-layout',
+						prefs.projectLayout,
+						[
+							['grid', 'Grid'],
+							['list', 'List'],
+						],
+						value => {
+							void this.layout({projectLayout: value === 'list' ? 'list' : 'grid'});
+						},
+					),
+					standard.projectLayout,
+				),
+				this.toggle('sidebarHidden', 'Hide the sidebar', 'Use the toolbar to show it again from any page.'),
 				this.toggle(
 					'restoreSession',
 					'Resume the last view',
-					'Return to your last project or library page, even after visiting settings. Searches and previews stay private.',
+					'Return to your last project or library page. Turning this off clears the saved position. Searches and previews stay private.',
 				),
-				...(workspace
-					? [
+			),
+			destination('workspace-locations', title('Workspace', 'folder')),
+			...(workspace
+				? [
+						group(
+							'panel settings-panel',
 							control(
 								'Active workspace',
 								visiblePath(workspace.name),
@@ -574,14 +813,14 @@ export class Settings {
 								'',
 								node('span', 'count', workspace.locked ? 'Locked' : String(workspace.projects.length)),
 							),
-						]
-					: []),
-			),
+						),
+					]
+				: []),
 			destination(
 				'preference-reset',
 				control(
 					'Restore default preferences',
-					'Reset preferences, shortcuts, pinned projects and overrides. Keep all workspace files.',
+					'Clear pins, saved position and all project overrides. Reset appearance, layout, shortcuts and update choices on this device. Workspace files stay intact.',
 					this.action('Restore defaults', async () => {
 						const state = await api.resetPreferences();
 						if (!state) return;
@@ -604,37 +843,63 @@ export class Settings {
 			node(
 				'p',
 				'muted help-copy',
-				'Select a shortcut, then press a new combination. Esc cancels. Project actions open their usual review.',
+				'Select a shortcut, then press ' +
+					(this.state.mac ? 'Command' : 'Ctrl') +
+					' with a letter, digit or comma. Shift is optional. Esc cancels. Project actions open their usual review.',
 			),
 		);
 		const panel = group('panel settings-panel shortcuts');
-		const standard = defaults().shortcuts;
+		const clearConflict = () => panel.querySelector('.shortcut-conflict')?.remove();
+		const bindings = standard.shortcuts;
 		for (const action of shortcuts) {
 			const key = button(
 				this.keyLabel(action),
 				() => {
+					clearConflict();
 					key.dataset.listening = 'true';
 					key.textContent = 'Press keys…';
+					key.setAttribute('aria-label', 'Press keys for ' + shortcutLabels[action] + ', Escape cancels');
 					key.focus();
 					this.say('');
 				},
 				'small keycap',
 			);
 			key.id = 'key-' + action;
-			const reset = button('Reset', () => void assign(standard[action]), 'small');
-			reset.title = 'Restore ' + this.bindingLabel(standard[action]);
+			key.title = 'Change ' + shortcutLabels[action] + ' shortcut';
+			const reset = button('Reset', () => void assign(bindings[action]), 'small');
+			reset.title = 'Restore ' + this.bindingLabel(bindings[action]);
+			reset.setAttribute('aria-description', reset.title);
 			reset.setAttribute('aria-label', 'Reset ' + shortcutLabels[action] + ' shortcut');
 			const row = control(shortcutLabels[action], action === 'find' ? 'Also available with /' : '', key, reset);
+			const help = row.querySelector('p');
+			const original = node('p', 'muted shortcut-default', 'Default · ' + this.bindingLabel(bindings[action]));
+			row.querySelector('.setting-copy')!.append(original);
 			const refresh = () => {
 				delete key.dataset.listening;
 				key.textContent = this.keyLabel(action);
-				reset.hidden = this.preferences.shortcuts[action] === standard[action];
-				const alias = row.querySelector('p');
-				if (alias) alias.hidden = this.preferences.shortcuts.find !== standard.find;
+				key.setAttribute('aria-label', shortcutLabels[action] + ' shortcut, ' + this.keyLabel(action));
+				reset.hidden = this.preferences.shortcuts[action] === bindings[action];
+				original.hidden = reset.hidden;
+				if (help) {
+					help.hidden = !reset.hidden;
+					if (help.hidden) key.removeAttribute('aria-describedby');
+					else key.setAttribute('aria-describedby', help.id);
+				}
 			};
 			const assign = async (binding: string) => {
+				clearConflict();
 				const conflict = shortcuts.find(k => k !== action && this.preferences.shortcuts[k] === binding);
 				if (conflict) {
+					const jump = button(
+						'Show ' + shortcutLabels[conflict] + ' shortcut',
+						() => {
+							clearConflict();
+							this.say(this.state.warning, !!this.state.warning);
+							this.focusSetting('key-' + conflict);
+						},
+						'small link shortcut-conflict',
+					);
+					row.querySelector('.setting-copy')!.append(jump);
 					this.say(
 						'Already assigned to ' + shortcutLabels[conflict] + '. Change that shortcut first or choose another key.',
 						true,
@@ -646,7 +911,7 @@ export class Settings {
 				await this.save(next => {
 					next.shortcuts[action] = binding;
 				});
-				if (!key.dataset.listening) refresh();
+				if (!key.dataset.listening && key.isConnected) refresh();
 			};
 			refresh();
 			key.onblur = refresh;
@@ -656,6 +921,7 @@ export class Settings {
 				if (event.key === 'Tab') return;
 				event.preventDefault();
 				if (event.key === 'Escape') {
+					clearConflict();
 					refresh();
 					this.say(this.state.warning, !!this.state.warning);
 					return;
@@ -663,6 +929,7 @@ export class Settings {
 				if (['Control', 'Shift', 'Meta', 'Alt'].includes(event.key) || event.repeat) return;
 				const binding = bindingFor(event, this.state.mac);
 				if (!binding || !validShortcut(binding) || (binding === '/' && action !== 'find')) {
+					clearConflict();
 					this.say('Use Ctrl or Command with a letter, digit or comma. Editing and system keys are reserved.', true);
 					return;
 				}
@@ -673,25 +940,75 @@ export class Settings {
 		host.append(panel);
 	}
 	private notes(version: string, notes: string | readonly string[]) {
+		const offered = typeof notes === 'string';
 		const details = node('details', 'release-notes');
-		details.append(node('summary', '', 'What’s New · ' + version));
-		if (typeof notes === 'string')
-			details.append(node('p', '', notes || 'The publisher did not include release notes for this build.'));
-		else {
-			const list = node('ul');
-			for (const highlight of notes) list.append(node('li', '', highlight));
-			details.append(list);
+		details.dataset.version = version;
+		details.dataset.channel = offered ? this.status.channel : this.running;
+		const label = 'What’s New · ' + version;
+		const source = offered ? 'Offered · ' + this.status.channel : 'Running · ' + this.running;
+		const summary = node('summary', '', label);
+		summary.id = offered ? 'offered-notes' : 'running-notes';
+		summary.setAttribute('aria-label', label);
+		summary.setAttribute('aria-description', source);
+		summary.append(' ', badge(source));
+		details.append(summary);
+		if (!notes.length) {
+			details.append(node('p', '', 'The publisher did not include release notes for this build.'));
+			return details;
 		}
+		const lines = offered ? notes.split('\n').filter(line => line.trim()) : notes;
+		const filter = searchInput(
+			'Filter release notes',
+			'Filter ' + (offered ? 'offered' : 'running') + ' release notes',
+		);
+		filter.id = summary.id + '-filter';
+		const count = node('span', 'muted');
+		count.setAttribute('role', 'status');
+		const content = offered ? node('p') : node('ul');
+		content.id = summary.id + '-content';
+		if (offered) content.tabIndex = 0;
+		filter.setAttribute('aria-controls', content.id);
+		const draw = () => {
+			const terms = filter.value.trim().toLowerCase().split(/\s+/u).filter(Boolean);
+			const matches = terms.length
+				? lines.filter(line => {
+						const text = line.toLowerCase();
+						return terms.every(term => text.includes(term));
+					})
+				: lines;
+			count.textContent = matches.length ? matches.length + ' / ' + lines.length : 'No matching notes';
+			content.hidden = !matches.length;
+			if (offered) content.textContent = terms.length ? matches.join('\n') : notes;
+			else content.replaceChildren(...matches.map(line => node('li', '', line)));
+			content.scrollTop = 0;
+		};
+		filter.oninput = draw;
+		filter.onkeydown = event => {
+			if (event.key !== 'Escape' || !plainKey(event)) return;
+			event.preventDefault();
+			if (event.repeat) return;
+			if (filter.value) {
+				filter.value = '';
+				draw();
+			} else {
+				details.open = false;
+				summary.focus();
+			}
+		};
+		draw();
+		details.append(
+			group('tool-actions release-filter', group('setting-search', icon('search'), filter), count),
+			content,
+		);
 		return details;
 	}
 	private updates(host: HTMLElement) {
-		const header = group(
-			'settings-titlebar',
-			title('App updates', 'refresh'),
-			this.support('GitHub releases', 'releases'),
-		);
+		const releases = this.support('GitHub releases', 'releases');
+		releases.id = 'releases-page';
+		const header = group('settings-titlebar', title('App updates', 'refresh'), releases);
 		const result = destination('release-check', group('release-check'));
-		result.setAttribute('role', 'status');
+		result.setAttribute('role', 'region');
+		result.setAttribute('aria-label', 'Update check');
 		const selected = select('update-channel', this.preferences.channel, ['Stable', 'Nightly'], async v => {
 			await this.save(next => {
 				next.channel = v === 'Nightly' ? 'Nightly' : 'Stable';
@@ -703,7 +1020,12 @@ export class Settings {
 			this.notes(this.version, highlights),
 			group(
 				'panel settings-panel',
-				control('Update channel', 'Stable is the default. Nightly includes changes still being tested.', selected),
+				this.preference(
+					'Update channel',
+					'Stable is the default. Nightly includes changes still being tested. Switching channels clears the portable download and starts a check if automatic checks are on.',
+					selected,
+					standard.channel,
+				),
 				result,
 			),
 			title('Update preferences', 'settings'),
@@ -712,17 +1034,17 @@ export class Settings {
 				this.toggle(
 					'automaticChecks',
 					'Check automatically',
-					'Contact GitHub when Repo Lib opens and every six hours. No automatic installs.',
+					'Check GitHub now, at launch and every six hours. Turning this off stops automatic checks and discards automatic downloads.',
 				),
 				this.toggle(
 					'automaticDownloads',
 					'Download portable updates automatically',
-					'With automatic checks on, download and verify the selected build in the background. Turn this off to stop automatic downloads. Installation always needs your approval.',
+					'With automatic checks on, a compatible offer can start downloading immediately. Turning this off discards automatic downloads. Installation always needs your approval.',
 				),
 				this.toggle(
 					'notifications',
 					'Show update notices',
-					'Show an in-app notice when a background check finds a new build.',
+					'Show an in-app notice after a background check. Hiding notices leaves checks and downloads unchanged.',
 				),
 			),
 			node(
@@ -765,7 +1087,7 @@ export class Settings {
 						]),
 			),
 		);
-		return actions;
+		return destination('pending-install', actions);
 	}
 	private downloadStatus(status: UpdateStatus) {
 		const panel = this.host?.querySelector<HTMLElement>('.portable-update');
@@ -808,6 +1130,7 @@ export class Settings {
 		progress.setAttribute('aria-label', 'Portable update download');
 		const message = node('p', 'muted download-status');
 		message.tabIndex = -1;
+		message.setAttribute('role', 'status');
 		return group(
 			'portable-update',
 			node('strong', '', `Portable copy · ${Math.ceil(size / 1048576)} MiB`),
@@ -831,6 +1154,17 @@ export class Settings {
 				? this.status
 				: ({channel: selected, phase: 'idle', notify: false} as UpdateStatus);
 		const switching = selected !== this.running;
+		const previous = result.querySelector<HTMLDetailsElement>('details[data-version]');
+		const scroll = previous?.querySelector('p')?.scrollTop ?? 0;
+		const sameVersion = previous?.dataset.channel === selected && previous.dataset.version === status.version;
+		const focused =
+			result.contains(document.activeElement) && document.activeElement instanceof HTMLElement
+				? document.activeElement
+				: undefined;
+		const expanded = Array.from(
+			result.querySelectorAll('details[open]'),
+			el => el.querySelector('summary')?.textContent,
+		);
 		const check = button(
 			status.phase === 'checking' || status.refreshing
 				? 'Checking…'
@@ -850,6 +1184,7 @@ export class Settings {
 		check.disabled = status.phase === 'checking' || !!status.refreshing;
 		const actions = group('tool-actions', check);
 		const description = group('setting-copy');
+		description.setAttribute('role', 'status');
 		if (switching)
 			description.append(
 				node('p', 'pending', `Switch pending · Running ${this.running} until you open a ${selected} build.`),
@@ -867,13 +1202,25 @@ export class Settings {
 		description.append(node('strong', '', headline));
 		const offer = group('release-offer');
 		if (status.installed) offer.append(this.restartActions(status.installed, status.installedBlocked));
+		// Keep an open note readable during a recheck, but remove every stale delivery action.
+		if (status.phase === 'checking' && previous?.open && previous.dataset.channel === selected) offer.append(previous);
 		if (status.phase === 'available' && status.version) {
 			const version = status.version;
 			const registryBlocked =
 				this.workspace?.multiWorkspace && (status.legacy || status.workspaceFormat !== 'repo-lib-workspaces-1');
 			const vaultBlocked =
 				this.workspace?.vaultRegistry && (registryBlocked || status.vaultFormat !== 'repo-lib-vaults-1');
-			offer.append(this.notes(version, status.notes ?? ''));
+			const notes = this.notes(version, status.notes ?? '');
+			if (sameVersion) {
+				const before = previous.querySelector('input');
+				const after = notes.querySelector('input');
+				if (before && after) {
+					after.value = before.value;
+					after.dispatchEvent(new Event('input'));
+					after.setSelectionRange(before.selectionStart, before.selectionEnd, before.selectionDirection ?? 'none');
+				}
+			}
+			offer.append(notes);
 			const installers = status.installers ?? [];
 			const choices = group('tool-actions installer-actions');
 			const formats = {
@@ -944,22 +1291,20 @@ export class Settings {
 		if (status.message) description.append(node('p', 'muted', status.message));
 		if (status.checkedAt)
 			description.append(node('p', 'muted', 'Checked ' + new Date(status.checkedAt).toLocaleString()));
-		const expanded = Array.from(
-			result.querySelectorAll('details[open]'),
-			el => el.querySelector('summary')?.textContent,
-		);
-		const focused =
-			document.activeElement !== result && result.contains(document.activeElement)
-				? document.activeElement?.textContent
-				: null;
 		result.replaceChildren(description, actions, offer);
 		this.downloadStatus(status);
 		for (const el of result.querySelectorAll('details'))
 			el.open = expanded.includes(el.querySelector('summary')?.textContent);
-		if (focused) {
-			const replacement = Array.from(result.querySelectorAll<HTMLElement>('button:enabled:not([hidden]),summary')).find(
-				el => el.textContent === focused,
-			);
+		const content = result.querySelector<HTMLElement>('#offered-notes-content');
+		if (content && (sameVersion || previous?.isConnected)) content.scrollTop = scroll;
+		if (focused && focused !== result) {
+			// Never transfer the caret or keyboard focus to a different offer's controls.
+			const changedOffer = previous && !sameVersion && !previous.isConnected;
+			const replacement = changedOffer
+				? undefined
+				: Array.from(
+						result.querySelectorAll<HTMLElement>('button:enabled:not([hidden]),summary,input,[tabindex]'),
+					).find(el => (focused.id ? el.id === focused.id : el.textContent === focused.textContent));
 			(replacement ?? result).focus({preventScroll: true});
 		}
 	}

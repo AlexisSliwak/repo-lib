@@ -162,6 +162,7 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 	await click('Export backup…');
 	await input(backups);
 	await until("document.querySelector('.prompt-title')?.innerText.includes('only the active workspace')");
+	await inspectTransfer({run, until});
 	await click('Export backup', '#operation button');
 	await until("!!document.querySelector('#operation-state .completed')");
 	await click('Done', '#operation button');
@@ -223,6 +224,40 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 			field.dispatchEvent(new Event('input'));
 			field === document.activeElement;
 		}`);
+	const managerKey = (key, modifiers = {}) =>
+		run(
+			`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',${JSON.stringify({
+				key,
+				bubbles: true,
+				cancelable: true,
+				...modifiers,
+			})}))`,
+		);
+	const focusedLabel = () => run("document.activeElement.getAttribute('aria-label')");
+	const showArchived = manager =>
+		run(`{
+			const filter = document.querySelector('${manager} .manager-filter');
+			filter.value = 'archived';
+			filter.dispatchEvent(new Event('change'));
+		}`);
+	assert.ok(await filterWorkspace('example'));
+	await managerKey('ArrowDown', {isComposing: true});
+	assert.equal(await run("document.activeElement.matches('.workspace-switcher input')"), true);
+	await managerKey('ArrowDown');
+	assert.equal(await focusedLabel(), 'Switch to Example 0');
+	await managerKey('PageDown');
+	assert.equal(await focusedLabel(), 'Switch to Example 8');
+	await managerKey('ArrowUp');
+	assert.equal(await focusedLabel(), 'Switch to Example 7');
+	await managerKey('Escape');
+	assert.equal(await run('document.activeElement.value'), 'example');
+	await showArchived('.workspace-switcher');
+	assert.equal(await run("document.querySelectorAll('.workspace-entry').length"), 8);
+	await managerKey('ArrowDown');
+	assert.equal(await focusedLabel(), 'Unarchive Example 20');
+	await managerKey('Escape');
+	await managerKey('Escape');
+	assert.equal(await run("document.querySelector('.workspace-switcher .manager-filter').value"), 'all');
 	assert.ok(await filterWorkspace('No such pair'));
 	assert.match(await run("document.querySelector('.workspace-switcher').innerText"), /No matching workspaces/);
 	await filterWorkspace('VAuLT-19');
@@ -254,6 +289,20 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 	await click('Manage');
 	await until("document.activeElement.matches('.profile-manager input')");
 	assert.equal(await run("document.querySelectorAll('.profile-entry').length"), 5);
+	await managerKey('ArrowDown');
+	assert.equal(await focusedLabel(), 'Switch Build 0');
+	await managerKey('PageDown');
+	assert.equal(await focusedLabel(), 'Switch Build 5');
+	await managerKey('ArrowUp');
+	assert.equal(await focusedLabel(), 'Switch Build 4');
+	await managerKey('Escape');
+	await showArchived('.profile-manager');
+	assert.equal(await run("document.querySelectorAll('.profile-entry').length"), 3);
+	await managerKey('ArrowDown');
+	assert.equal(await focusedLabel(), 'Unarchive Build 9');
+	await managerKey('Escape');
+	await managerKey('Escape');
+	assert.equal(await run("document.querySelector('.profile-manager .manager-filter').value"), 'all');
 	await click('Next', '.profile-manager .pager button');
 	assert.equal(await run("document.querySelector('.profile-entry strong').textContent"), 'Build 5');
 	await run(
@@ -274,13 +323,41 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 		),
 		true,
 	);
+	await run(
+		"{const e=document.querySelector('.profile-manager input');e.value='Build 11';e.dispatchEvent(new Event('input'));}",
+	);
 	await click('Manage');
+	assert.equal(await run("document.querySelectorAll('.profile-entry,.profile-manager input').length"), 0);
+	await click('Manage');
+	assert.equal(await run('document.activeElement.value'), '');
+	await managerKey('Escape');
+	assert.equal(await run("document.activeElement.getAttribute('aria-controls')"), 'profile-manager');
+	assert.equal(await run("document.activeElement.getAttribute('aria-expanded')"), 'false');
 	await run("document.querySelector('#quick').click()");
 	await run(
 		"{const e=document.querySelector('.switcher input');e.value='switch profile build';e.dispatchEvent(new Event('input'));}",
 	);
 	assert.equal(await run("document.querySelectorAll('.quick-option').length"), 9);
 	assert.doesNotMatch(await run("document.querySelector('.switcher').innerText"), /Build 11/);
+	await managerKey('PageDown', {ctrlKey: true});
+	assert.equal(await run("document.querySelector('.quick-scope[aria-pressed=true]').textContent"), 'Projects');
+	assert.equal(await run('document.activeElement.value'), 'switch profile build');
+	await managerKey('PageDown', {ctrlKey: true});
+	assert.equal(await run("document.querySelector('.quick-scope[aria-pressed=true]').textContent"), 'Needs review');
+	await run("{const e=document.querySelector('.switcher input');e.value='app';e.dispatchEvent(new Event('input'));}");
+	assert.equal(await run("document.querySelector('.quick-count').textContent"), '1 result');
+	await managerKey('Enter');
+	await until(
+		"!document.querySelector('dialog[open]') && document.querySelector('.condition-tab.attention')?.getAttribute('aria-pressed')==='true'",
+	);
+	await run("document.querySelector('#quick').click()");
+	await managerKey('PageUp', {ctrlKey: true});
+	assert.equal(await run("document.querySelector('.quick-scope[aria-pressed=true]').textContent"), 'Settings');
+	await click('Workspaces', '.quick-scopes button');
+	await run(
+		"{const e=document.querySelector('.switcher input');e.value='VAULT-19';e.dispatchEvent(new Event('input'));}",
+	);
+	assert.equal(await run("document.querySelector('.quick-option .option-title').textContent"), 'Switch to Example 19');
 	await click('Close quick switcher');
 	assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')), edited);
 	assert.doesNotMatch(
@@ -296,6 +373,21 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 	await click('Reload workspace');
 	await ready('Default');
 	await checkEncryptedLibraries({scratch, win, run, until, click, input, select, ready, personalSearch});
+}
+
+async function inspectTransfer({run, until}) {
+	await until("!!document.querySelector('#operation-prompt .transfer-review summary')");
+	await run("document.querySelector('.transfer-review summary').click()");
+	await until("!!document.querySelector('.transfer-files li')");
+	assert.deepEqual(
+		await run("Array.from(document.querySelectorAll('.transfer-files code'), item => item.textContent)"),
+		['personal-only'],
+	);
+	assert.doesNotMatch(
+		await run("document.querySelector('.transfer-files').innerText"),
+		/new\.env|checkout edit|private\n/i,
+	);
+	await run("document.querySelector('.transfer-review summary').click()");
 }
 
 async function checkEncryptedLibraries({scratch, win, run, until, click, input, select, ready, personalSearch}) {
@@ -322,6 +414,25 @@ async function checkEncryptedLibraries({scratch, win, run, until, click, input, 
 				!document.querySelector('#question-value, #operation-prompt button');
 		}`),
 		);
+		const creating = await run("document.querySelector('.prompt-title').textContent.includes('passphrase')");
+		await run(`{
+			const field = document.activeElement;
+			field.dispatchEvent(new KeyboardEvent('keydown',{key:'a',modifierCapsLock:true}));
+			field.value = '😀'.repeat(11);
+			field.dispatchEvent(new Event('input'));
+		}`);
+		assert.match(await run("document.querySelector('#caps-warning').textContent"), /Caps Lock/);
+		assert.equal(await run("document.querySelector('#operation-actions .primary').disabled"), creating);
+		await run(`{
+			const field = document.activeElement;
+			field.dispatchEvent(new KeyboardEvent('keyup',{key:'a'}));
+			field.value = '€'.repeat(1366);
+			field.dispatchEvent(new Event('input'));
+		}`);
+		assert.equal(await run("document.querySelector('#caps-warning').textContent"), '');
+		assert.match(await run("document.querySelector('#phrase-warning').textContent"), /4096/);
+		assert.ok(await run("document.querySelector('#operation-actions .primary').disabled"));
+		await run("document.activeElement.value = ''");
 		// Real text entry also exercises the field's input handler. Keep even the
 		// synthetic credential out of the harness's diagnostic expressions.
 		await win.webContents.insertText(value);
@@ -357,12 +468,18 @@ async function checkEncryptedLibraries({scratch, win, run, until, click, input, 
 	await click('Encryption');
 	await click('Encrypt library…');
 	await input(folder);
+	await inspectTransfer({run, until});
 	await confirm(/encrypt/i);
 	await secret();
 	await secret();
 	await done();
 	assert.equal(await readFile(original, 'utf8'), 'private\n');
 	assert.equal(await readFile(path.join(local, 'personal-only'), 'utf8'), 'checkout edit\n');
+	await click('Encryption');
+	await click('Verify saved files');
+	await until("document.querySelector('#operation-messages').textContent.includes('Verified 1 saved file')");
+	assert.doesNotMatch(await run("document.querySelector('#operation-messages').textContent"), /personal-only/);
+	await done();
 	await click('app', '#project-nav button');
 	await scope('Private');
 	assert.equal(await personalSearch(), 1);
@@ -374,9 +491,18 @@ async function checkEncryptedLibraries({scratch, win, run, until, click, input, 
 	await click('Lock library');
 	await locked('Default');
 	assert.deepEqual(await compare(), {kind: 'unavailable'});
+	// Restart with an encrypted last view. It must stay hidden until a successful unlock.
+	await until("window.repoLib.settings().then(state => state.session?.view === 'project')");
+	const reloaded = once(win.webContents, 'did-finish-load');
+	win.reload();
+	await reloaded;
+	await locked('Default');
 	const snapshot = await run('window.repoLib.workspace()');
 	assert.ok(snapshot.locked);
 	assert.deepEqual(snapshot.projects, []);
+	const verification = await run("window.repoLib.run('vault', undefined, {action:'verify'})");
+	assert.equal(verification.status, 'failed');
+	assert.match(verification.message, /unlock/i);
 	for (const command of ['list', 'compareAll', 'repository', 'checkProject']) {
 		const result = await run('window.repoLib.run(' + JSON.stringify(command) + ", 'app')");
 		assert.equal(result.status, 'failed');
@@ -388,9 +514,15 @@ async function checkEncryptedLibraries({scratch, win, run, until, click, input, 
 	await locked('Default');
 	await click('Unlock library');
 	await secret(randomUUID());
-	await done('Default', 'failed');
-	await locked('Default');
-	await unlock();
+	await until("!!document.querySelector('#operation-state .failed')");
+	assert.equal(await run("document.body.textContent.includes('personal-only')"), false);
+	await click('Try unlocking again', '#operation button');
+	await secret();
+	await done();
+	await until("document.querySelector('#vault-lock').textContent === 'Lock'");
+	assert.equal(await run("document.querySelector('.file-row .scope')?.textContent"), 'Private');
+	assert.equal(await run("!!document.querySelector('.comparison, .review-panel')"), false);
+	assert.equal(await run("document.querySelector('main input[type=search]').value"), '');
 	await click('Backups');
 	assert.match(await run("document.querySelector('main').innerText"), /Encrypted workspace backup/);
 	await click('Export backup…');
@@ -525,6 +657,7 @@ async function checkEncryptedLibraries({scratch, win, run, until, click, input, 
 	await click('Backups');
 	await click('Export backup…');
 	await input(backup);
+	await inspectTransfer({run, until});
 	await confirm(/linked files become independent/i);
 	await secret(backupPhrase);
 	await secret(backupPhrase);
@@ -535,6 +668,7 @@ async function checkEncryptedLibraries({scratch, win, run, until, click, input, 
 	await input(path.join(scratch, 'recovered-files'));
 	await input(copy);
 	await secret(backupPhrase);
+	await inspectTransfer({run, until});
 	await confirm(/recover encrypted backup/i);
 	await secret();
 	await secret();

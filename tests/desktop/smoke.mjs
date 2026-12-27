@@ -10,6 +10,7 @@ import {checkDesktopControls} from './controls.mjs';
 import {checkWorkspaces} from './workspaces.mjs';
 import {checkCatalog} from './catalog.mjs';
 import {checkReview} from './review.mjs';
+import {checkTransferReview} from './transfer-review.mjs';
 import {checkActivity} from './activity.mjs';
 import {checkRecovery} from './recovery.mjs';
 import {updateFixture} from './updates.mjs';
@@ -146,6 +147,7 @@ async function smoke() {
 	}
 	if (browsing) {
 		await checkBrowsing({scratch, win, run, until, click});
+		await checkTransferReview({run});
 		await checkCatalog({scratch, win, run, until, click});
 		await checkReview({scratch, win, run, until, click});
 		app.quit();
@@ -520,11 +522,29 @@ async function smoke() {
 	await until("document.querySelector('main h1')?.textContent === 'remote-project'");
 	await click('Repository settings');
 	await until("document.querySelector('main').innerText.includes('origin/main')");
+	assert.match(await run("document.querySelector('.branch-distance').textContent"), /Up to date.*No fetch/);
+	const cloned = path.join(worktree, 'remote-project');
+	for (let i = 0; i < 6; i++)
+		fixtureGit(cloned, 'remote', 'add', 'team-' + i, pathToFileURL(path.join(scratch, 'team-' + i + '.git')).href);
 	await click('Add remote');
 	await input('backup');
 	await input(pathToFileURL(backup).href);
 	await click('Add remote', 'dialog button');
 	await click('Done', 'dialog button');
+	await until("!!document.querySelector('.remote-filter input')");
+	await run(`{
+		const search = document.querySelector('.remote-filter input');
+		search.value='TEAM-5 .git';
+		search.dispatchEvent(new Event('input'));
+	}`);
+	assert.deepEqual(
+		await run("Array.from(document.querySelectorAll('.fetch-url:not([hidden]) strong'), e=>e.textContent)"),
+		['team-5'],
+	);
+	await run(
+		"document.querySelector('.remote-filter input').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))",
+	);
+	assert.equal(await run("document.querySelectorAll('.fetch-url:not([hidden])').length"), 8);
 	await click('Use as source', '.fetch-url button');
 	await until("document.querySelector('#operation-prompt')?.innerText.includes('backup')");
 	await click('No', 'dialog button');
@@ -535,10 +555,44 @@ async function smoke() {
 	);
 	await click('Choose restore source');
 	await until("document.querySelector('#question-value')?.tagName === 'SELECT'");
-	await run(
-		"document.querySelector('#question-value').value = Array.from(document.querySelector('#question-value').options).find(o=>o.textContent.startsWith('backup —')).value",
+	assert.equal(await run('document.activeElement.id'), 'question-filter');
+	assert.ok(
+		await run(`document.activeElement.getAttribute('aria-describedby').split(' ').some(id =>
+		document.getElementById(id)?.matches('.prompt-title'))`),
 	);
+	await run(`{
+		const field = document.querySelector('#question-filter');
+		field.value = 'unmatched';
+		field.dispatchEvent(new Event('input'));
+	}`);
+	assert.ok(
+		await run(
+			"document.querySelector('#question-value').disabled && document.querySelector('#operation-actions .primary').disabled",
+		),
+	);
+	await run(`{
+		const field = document.querySelector('#question-filter');
+		field.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));
+	}`);
+	assert.equal(await run("document.querySelector('#question-value').options.length"), 8);
+	await run(`{
+		const field = document.querySelector('#question-filter');
+		field.value = 'BACKUP mirror';
+		field.dispatchEvent(new Event('input'));
+		field.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown'}));
+	}`);
+	assert.equal(await run('document.activeElement.id'), 'question-value');
+	assert.equal(await run("document.querySelector('#question-value').selectedIndex"), -1);
+	assert.ok(await run("document.querySelector('#operation-actions .primary').disabled"));
+	assert.equal(await run("document.querySelector('#question-value').options.length"), 1);
+	await run(`{
+		const select = document.querySelector('#question-value');
+		select.selectedIndex=0;
+		select.dispatchEvent(new Event('input'));
+		select.dispatchEvent(new Event('change'));
+	}`);
 	await click('Continue', 'dialog button');
+	await until("document.querySelector('.prompt-title')?.textContent.includes('backup')");
 	await click('Use this source', 'dialog button');
 	await click('Done', 'dialog button');
 	await until("document.querySelector('main').innerText.includes('does not match')");

@@ -90,7 +90,7 @@ it('reads branch and remote information once per view and checks fresh settings 
 	await writeFile(path.join(box.library, 'remote-repo.txt'), url + '\n');
 	measured.total = 0;
 	expect((await repositoryInfoWorkflow(box.options(box.worktree))).ready).toBe(true);
-	expect(measured.total).toBeLessThanOrEqual(11);
+	expect(measured.total).toBeLessThanOrEqual(10);
 	await git(box.worktree, 'config', 'remote.origin.url', url + '/changed');
 	expect((await repositoryInfoWorkflow(box.options(box.worktree))).ready).toBe(false);
 });

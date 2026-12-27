@@ -65,6 +65,9 @@ export const transferText = (value: string) =>
 
 interface Entry {
 	name: string;
+	project: string;
+	file: string;
+	scope: string;
 	state: FileState;
 }
 const scopeTotals = () => ({profiles: 0, files: 0, bytes: 0n});
@@ -249,13 +252,13 @@ export async function snapshot(config: RepoLibConfig, signal?: AbortSignal, scan
 				if (typeof state === 'string') throw changed();
 				const name = toPortablePath(path.relative(libraryRoot, source));
 				const bytes = state.size <= maxReviewBytes ? await readCapturedBytes(source, state, signal) : undefined;
-				return {name, source, state, bytes};
+				return {file, name, source, state, bytes};
 			};
 			// Keep the original checksum order, buffering at most 16 small files.
 			const batch = 16;
 			for (let offset = 0; offset < list.files.length; offset += batch) {
 				const rows = await mapConcurrent(list.files.slice(offset, offset + batch), batch, read, signal);
-				for (const {name, source, state, bytes} of rows) {
+				for (const {file, name, source, state, bytes} of rows) {
 					hash.update(JSON.stringify([name, state.size.toString()]));
 					if (bytes) hash.update(bytes);
 					else {
@@ -271,7 +274,7 @@ export async function snapshot(config: RepoLibConfig, signal?: AbortSignal, scan
 						}
 					}
 					if (!sameFileState(state, await fileState(source, 'source'))) throw changed();
-					entries.push({name, state});
+					entries.push({name, state, project, file, scope});
 					totalBytes += state.size;
 				}
 				progress();
@@ -399,6 +402,7 @@ export async function copySnapshot(
 	next: RepoLibConfig,
 	signal?: AbortSignal,
 	copied?: (done: number, bytes: bigint) => void,
+	staging?: (done: number, bytes: bigint) => void,
 ) {
 	const {config, entries, sources} = source;
 	for (const relative of source.directories) {
@@ -415,29 +419,37 @@ export async function copySnapshot(
 	// reporting an interruption. Never publish a partial transfer.
 	let done = 0;
 	let bytes = 0n;
-	const completed = copied ? new Uint8Array(entries.length) : undefined;
+	const completed = copied || staging ? new Uint8Array(entries.length) : undefined;
 	const checks = concurrentChecks();
 	await mapConcurrent(
 		entries,
 		4,
 		async ({name, state}, index) => {
 			const local = fromPortablePath(name);
+			let partial = 0n;
+			const onEncryptedChunk = (length: number) => {
+				partial += BigInt(length);
+				// Include only the first unfinished file so parallel copies cannot
+				// move the reported byte count backwards or finish a file early.
+				if (index === done && partial < state.size) staging?.(done, bytes + partial);
+			};
 			await copyFileAtomic(
 				path.join(config.libraryRoot, local),
 				path.join(next.libraryRoot, local),
 				next.libraryRoot,
 				{source: state, destination: null},
 				config.libraryRoot,
-				{checks, signal},
+				{checks, signal, ...(staging && {onEncryptedChunk})},
 			);
 			signal?.throwIfAborted();
-			if (!completed || !copied) return;
+			if (!completed) return;
 			// Report a complete prefix in review order. Each callback can cancel synchronously.
 			completed[index] = 1;
 			while (completed[done]) {
 				signal?.throwIfAborted();
 				bytes += entries[done]!.state.size;
-				copied(++done, bytes);
+				done++;
+				copied?.(done, bytes);
 			}
 		},
 		signal,

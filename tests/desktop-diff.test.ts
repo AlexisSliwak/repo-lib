@@ -1,5 +1,5 @@
 import {expect, it} from 'vitest';
-import {diffText, splitRows} from '../desktop/diff.js';
+import {changeStarts, diffText, splitRows} from '../desktop/diff.js';
 
 it('aligns replacements, insertions, deletions and repeated lines with their destination line numbers', () => {
 	const diff = diffText('start\nrepeat\nold\nrepeat\n', 'start\nrepeat\nnew\nextra\nrepeat\n')!;
@@ -98,4 +98,27 @@ it('joins touching context ranges but separates them once a line can be omitted'
 		expect(diff?.hunks).toHaveLength(gap === 6 ? 1 : 2);
 		expect(diff?.hunks.flatMap(hunk => hunk.lines).filter(line => line.kind === 'context')).toHaveLength(6);
 	}
+});
+
+it('navigates each contiguous edit once even when several edits share a hunk', () => {
+	const before = 'old\nold second\nkeep\ndrop\nunchanged\nend\n';
+	const after = 'new\nkeep\nunchanged\nextra\nextra second\nend\n';
+	for (const [left, right] of [
+		[before, after],
+		[after, before],
+	] as const) {
+		const diff = diffText(left, right)!;
+		expect(diff.hunks).toHaveLength(1);
+		const lines = diff.hunks[0]!.lines;
+		const stops = changeStarts(lines);
+		expect(stops.map(line => line.text)).toEqual(
+			left === before ? ['old\n', 'drop\n', 'extra\n'] : ['new\n', 'drop\n', 'extra\n'],
+		);
+		const splitStops = splitRows(lines).flatMap((row, index) =>
+			stops.some(line => row.left === line || row.right === line) ? [index] : [],
+		);
+		expect(splitStops).toEqual([0, 3, 5]);
+	}
+	expect(changeStarts([])).toEqual([]);
+	expect(changeStarts([{kind: 'context', text: 'same'}])).toEqual([]);
 });

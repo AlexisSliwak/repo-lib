@@ -1,4 +1,4 @@
-import {lstat, mkdir, readdir, rm, writeFile} from 'node:fs/promises';
+import {lstat, mkdir, readdir, rename, rm, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {expect, it, vi} from 'vitest';
@@ -56,6 +56,7 @@ it('clones two independent projects, associates each origin and imports only tra
 		expect(await repositoryInfoWorkflow(sandbox.options(checkout))).toMatchObject({
 			branch: 'main',
 			upstream: 'origin/main',
+			distance: {ahead: 0, behind: 0},
 			source: url,
 			ready: true,
 			remotes: [{name: 'origin', address: url, selected: true}],
@@ -187,6 +188,30 @@ it('revalidates the exact fetch row before approval and publication without chan
 	);
 });
 
+it('keeps missing promised commits offline while checking and choosing an upstream', async () => {
+	await using sandbox = await createSandbox();
+	const {project, library, options} = await setup(sandbox);
+	await publishToBareRemote(sandbox, project);
+	await writeRemoteMarker(library, await git(project, 'remote', 'get-url', 'origin'));
+	await git(project, 'config', 'remote.origin.promisor', 'true');
+	const commit = await git(project, 'rev-parse', 'HEAD');
+	await rename(
+		path.join(project, '.git', 'objects', commit.slice(0, 2), commit.slice(2)),
+		path.join(sandbox.root, 'missing'),
+	);
+	const objects = await git(project, 'count-objects', '-v');
+	const info = await repositoryInfoWorkflow(options);
+	expect(info.ready).toBe(false);
+	expect(info.distance).toBeUndefined();
+	expect(info.upstreamHint).toMatch(/local commit/);
+	const ui = new FakeUi();
+	await expect(configureRemoteWorkflow(ui, 'setUpstream', options)).rejects.toThrow(/needs a commit/);
+	expect(ui.messagesOf('prompt:confirm')).toEqual([]);
+	expect(await git(project, 'count-objects', '-v')).toBe(objects);
+	expect(await git(project, 'rev-parse', 'HEAD')).toBe(commit);
+	expect(await git(project, 'rev-parse', 'refs/remotes/origin/main')).toBe(commit);
+});
+
 it('shows each fetch URL, hides credentials and prevents saving them to a new marker', async () => {
 	await using sandbox = await createSandbox();
 	const {project, library, options} = await setup(sandbox);
@@ -213,9 +238,16 @@ it('shows each fetch URL, hides credentials and prevents saving them to a new ma
 	await git(project, 'config', '--add', 'remote.origin.url', other);
 	await configureRemoteWorkflow(new FakeUi({select: ['1'], confirm: [true]}), 'chooseRemote', options);
 	expect(await readRemoteMarker(library)).toBe(other);
-	await expect(
-		configureRemoteWorkflow(new FakeUi({text: ['main'], confirm: [true]}), 'setUpstream', options),
-	).rejects.toThrow(/separate remote name/);
+	expect((await repositoryInfoWorkflow(options)).upstreamHint).toMatch(/separate remote name/);
+	const rejected = new FakeUi({text: ['main'], confirm: [true]});
+	await expect(configureRemoteWorkflow(rejected, 'setUpstream', options)).rejects.toThrow(/separate remote name/);
+	expect(rejected.messagesOf('prompt:confirm')).toEqual([]);
+	await git(project, 'remote', 'add', 'dedicated', other);
+	expect((await repositoryInfoWorkflow(options)).upstreamHint).toBeUndefined();
+	const eligible = new FakeUi({text: ['main'], confirm: [false]});
+	await expect(configureRemoteWorkflow(eligible, 'setUpstream', options)).rejects.toThrow(/cancel/i);
+	expect(eligible.messagesOf('prompt:confirm')[0]).toContain('dedicated/main');
+	expect(eligible.messagesOf('prompt:select')).toEqual([]);
 });
 
 it('preserves concurrent changes and rejects custom fetch mappings', async () => {

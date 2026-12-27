@@ -221,7 +221,7 @@ async function run(command: Command, project: unknown, request: unknown, recover
 				displayed?.locked &&
 				command !== 'workspace' &&
 				command !== 'installUpdate' &&
-				(!vault || 'file' in vault || vault.action === 'backup')
+				(!vault || 'file' in vault || vault.action === 'backup' || vault.action === 'verify')
 			)
 				throw new Error('Unlock the library before continuing.');
 			// A fresh listing may reflect a CLI profile switch since the library last loaded.
@@ -237,6 +237,7 @@ async function run(command: Command, project: unknown, request: unknown, recover
 				!browsing &&
 				command !== 'repository' &&
 				vault?.action !== 'info' &&
+				vault?.action !== 'verify' &&
 				!(command === 'profile' && isProfileRequest(request) && request.action === 'list')
 			) {
 				await services.store.begin(command);
@@ -267,7 +268,7 @@ async function run(command: Command, project: unknown, request: unknown, recover
 			if (vault && !('file' in vault)) {
 				const binding = await vaultWorkflow(ui, vault, {cwd: homedir()}, displayed);
 				ui.signal?.throwIfAborted();
-				if (binding && vault.action !== 'backup') await loadWorkspace(binding, ui.signal);
+				if (binding && vault.action !== 'backup' && vault.action !== 'verify') await loadWorkspace(binding, ui.signal);
 				return {};
 			}
 			if (current) await assertCanonicalConfig(current);
@@ -630,6 +631,7 @@ if (!app.requestSingleInstanceLock()) {
 					isVaultRequest(request) &&
 					!('file' in request) &&
 					request.action !== 'info' &&
+					request.action !== 'verify' &&
 					request.action !== 'backup');
 			try {
 				const result = await run(command, project, request, recover === true);

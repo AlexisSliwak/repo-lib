@@ -11,6 +11,7 @@ import {
 	toPortablePath,
 	VAULT_DIRECTORY,
 	PROFILE_DIRECTORY,
+	REMOTE_REPO_FILE,
 	isReservedPayloadPath,
 } from './path-policy.js';
 import {damagedVault, validId, vaultId} from './vault-keyring.js';
@@ -152,6 +153,47 @@ export class VaultTree implements VaultFiles {
 		let n = 0;
 		for (const file of this.files.values()) if (file.sharedProject !== undefined) n++;
 		return n;
+	}
+	/** Verify this member's saved data, including inactive profiles. No checkout or peer traversal. */
+	async verify(signal?: AbortSignal, progress?: (completed: number, total: number) => void) {
+		const checked = new Set<string>();
+		let files = 0,
+			addresses = 0,
+			total = 0;
+		let bytes = 0n;
+		for (const entry of this.files.values()) if (entry.blob) total++;
+		progress?.(0, total);
+		let nextYield = performance.now() + 20;
+		let nextReport = performance.now() + 250;
+		for (const entry of this.files.values()) {
+			const {blob} = entry;
+			if (!blob) continue;
+			signal?.throwIfAborted();
+			// Profile duplication may reference the same immutable blob more than once.
+			if (!checked.has(blob.id)) {
+				for await (const chunk of this.storage.get(blob)) {
+					chunk.fill(0);
+					if (performance.now() >= nextYield) {
+						// SQLite reads are synchronous. Give cancellation and lock events a turn.
+						await new Promise<void>(resolve => setImmediate(resolve));
+						signal?.throwIfAborted();
+						nextYield = performance.now() + 20;
+					}
+					if (performance.now() >= nextReport) {
+						progress?.(files + addresses, total);
+						nextReport = performance.now() + 250;
+					}
+				}
+				checked.add(blob.id);
+			}
+			if (path.posix.basename(entry.path) === REMOTE_REPO_FILE) addresses++;
+			else {
+				files++;
+				bytes += BigInt(blob.size);
+			}
+		}
+		signal?.throwIfAborted();
+		return {files, addresses, bytes};
 	}
 	get registrations() {
 		return this.members.map(({worktree}) => worktree);

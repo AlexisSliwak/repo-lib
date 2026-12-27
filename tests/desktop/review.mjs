@@ -42,6 +42,19 @@ export async function checkReview({scratch, win, run, until, click}) {
 	const selected = async n => {
 		assert.equal(await run("document.querySelector('.selection-count').textContent"), n + ' of 55 selected');
 	};
+	const focusedPath = () => run("document.activeElement.closest('.review-paths li')?.querySelector('input').value");
+	const previewing = async (path, at, total = 55) => {
+		await until(`document.querySelector('.diff-filename')?.textContent===${JSON.stringify(path)}
+			&& !!document.querySelector('.review-panel .diff-code')`);
+		assert.deepEqual(
+			await run(`[document.querySelector('.review-file-position')?.textContent,
+				document.querySelector('.diff-file[aria-current=true]')?.textContent]`),
+			[at + ' / ' + total, path],
+		);
+	};
+	const checkRow = (index, extend = false) =>
+		run(`{ const box=document.querySelectorAll('.review-paths input')[${index}]; box.focus();
+			box.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true, shiftKey:${extend}})); }`);
 	const checkPosition = async n => {
 		const state = await run(`(() => {
 			const current = document.querySelector('.diff-hunk[aria-current=true]');
@@ -93,8 +106,47 @@ export async function checkReview({scratch, win, run, until, click}) {
 	await click('Restore');
 	await until("document.querySelectorAll('.review-group').length === 3");
 	await selected(55);
+	// Moving focus never reads a file or changes a checkmark, even across pages and actions.
+	await run("document.querySelector('.diff-filter').focus()");
+	await key('ArrowDown');
+	const first = await focusedPath();
+	await key('PageDown');
+	assert.equal(await run("document.querySelector('dialog .pager span').textContent"), '2 / 2');
+	await key('End');
+	assert.equal(await focusedPath(), 'batch-tracked.txt');
+	await key('ArrowUp');
+	assert.equal(await focusedPath(), file);
+	await key('ArrowRight');
+	assert.equal(await run("document.activeElement.matches('.diff-file')"), true);
+	await key('Home');
+	assert.equal(await focusedPath(), first);
+	assert.equal(await run("document.activeElement.matches('.diff-file')"), true);
+	await key('ArrowLeft');
+	assert.equal(await run("document.activeElement.matches('.review-paths input')"), true);
+	await key('F8');
+	assert.equal(await run("!!document.querySelector('.diff-file[aria-current], .diff-code')"), false);
+	await selected(55);
 	await click(file, '.diff-file');
 	await until("document.querySelectorAll('.review-panel .diff-hunk').length===3");
+	await previewing(file, 54);
+	await click('Previous file');
+	await previewing('unrelated.txt', 53);
+	assert.equal(await run("document.querySelector('dialog .pager span').textContent"), '2 / 2');
+	await key('F8');
+	await previewing(file, 54);
+	await click('Next file');
+	await previewing('batch-tracked.txt', 55);
+	await key('F8');
+	await previewing(first, 1);
+	assert.equal(await run("document.querySelector('dialog .pager span').textContent"), '1 / 2');
+	await key('F8', true);
+	await previewing('batch-tracked.txt', 55);
+	await click('Hide file contents');
+	assert.equal(await focusedPath(), 'batch-tracked.txt');
+	assert.equal(await run("document.querySelector('.review-panel').textContent.includes('formerly private')"), false);
+	await selected(55);
+	await click(file, '.diff-file');
+	await previewing(file, 54);
 	await click('Next change');
 	await checkPosition(2);
 	await click('Split', '.review-panel .diff-layout button');
@@ -112,6 +164,61 @@ export async function checkReview({scratch, win, run, until, click}) {
 	await key('Escape');
 	assert.equal(await run("document.querySelector('.diff-filter').value"), '');
 	await selected(55);
+	await filter('BATCH');
+	assert.equal(
+		await run("document.querySelector('.hidden-selection').textContent"),
+		'1 selected outside filter · 2 on other pages',
+	);
+	// A range follows the anchor state, including backwards and over a mixed selection.
+	await checkRow(4);
+	await checkRow(1, true);
+	await selected(51);
+	assert.deepEqual(await run("Array.from(document.querySelectorAll('.review-paths input'),b=>b.checked).slice(0,6)"), [
+		true,
+		false,
+		false,
+		false,
+		false,
+		true,
+	]);
+	await checkRow(2);
+	await run("document.querySelectorAll('.review-paths input')[4].focus()");
+	await key(' ', true);
+	await selected(54);
+	await checkRow(1);
+	await selected(55);
+	// Paging drops the previous range anchor. Only the new endpoint changes.
+	await checkRow(1);
+	await key('PageDown');
+	await checkRow(1, true);
+	await selected(53);
+	await run("document.querySelector('.review-bulk input').click()");
+	await selected(55);
+	await filter('BATCH');
+	// Never extend a range into a different action or across a changed filter.
+	await checkRow(49);
+	await checkRow(51, true);
+	await selected(53);
+	assert.equal(await run("document.querySelectorAll('.review-paths input')[50].checked"), true);
+	await filter('batch-');
+	await checkRow(3, true);
+	await selected(52);
+	await run("document.querySelector('.review-bulk input').click()");
+	await selected(55);
+	await filter('batch-config');
+	await click(file, '.diff-file');
+	await run("document.querySelector('.diff-filter').focus()");
+	await key('F8');
+	assert.equal(await run("document.activeElement.matches('.diff-filter')"), true);
+	await filter('BATCH');
+	await previewing(file, 53, 54);
+	await key('F8');
+	await previewing(file, 53, 54);
+	await click('Previous file');
+	await previewing(nested, 52, 54);
+	await click('Next file');
+	await previewing(file, 53, 54);
+	await click('Hide file contents');
 	await filter('BATCH');
 	await run("document.querySelector('.review-paths input').click()");
 	await click('Deselect others');
@@ -140,6 +247,13 @@ export async function checkReview({scratch, win, run, until, click}) {
 	await selected(53);
 	assert.equal(await run("document.activeElement.matches('.review-paths input')"), true);
 	assert.equal(await run("document.querySelector('dialog .pager span').textContent"), '2 / 2');
+	await click(file, '.diff-file');
+	await previewing(file, 52, 53);
+	await click('Next file');
+	await previewing('batch-tracked.txt', 53, 53);
+	await click('Next file');
+	await previewing(first, 1, 53);
+	await click('Hide file contents');
 	await click('Show all');
 	await filter('batch-config');
 	await click('Deselect others');
@@ -152,5 +266,112 @@ export async function checkReview({scratch, win, run, until, click}) {
 	assert.equal(await readFile(path.join(saved, 'batch-tracked.txt'), 'utf8'), 'formerly private');
 	for (const omitted of [nested, 'batch-52.txt', 'unrelated.txt'])
 		await assert.rejects(readFile(path.join(local, omitted)), {code: 'ENOENT'});
+	await until("!document.querySelector('dialog[open]') && !document.querySelector('#refresh').disabled");
+	await checkPreviewRace(run);
+	await checkSelectiveBulk(run);
 	console.log('Verified scoped selections across pages and navigation through private file changes.');
+}
+
+async function checkSelectiveBulk(run) {
+	const result = await run(`(async () => {
+		const {reviewPanel} = await import(new URL('./review.js', document.baseURI).href);
+		const changes = Array.from({length:51},(_,i) => 'item-' + i);
+		const plan = {direction:'restore',sourceRoot:'saved',destinationRoot:'local',create:['new'],removeFromLibrary:[],
+			replace:changes,linkedFiles:['item-1','item-50'],atRisk:['item-1','item-50']};
+		const review = reviewPanel(plan, async()=>({kind:'unavailable'}),()=>{},{layout:'Unified',selectAll:false});
+		const host = document.createElement('dialog');
+		host.append(review.panel);
+		document.body.append(host);
+		try {
+			host.showModal();
+			const bulk = host.querySelector('.review-bulk input');
+			const group = host.querySelectorAll('.review-heading input')[1];
+			const manual = host.querySelector('input[value="item-1"]');
+			const state = () => [review.selectedFiles().length, review.selectedFiles().includes('item-1'), review.selectedFiles().includes('item-50')];
+			bulk.click();
+			const selected = state();
+			bulk.click();
+			const cleared = state();
+			manual.click();
+			group.click();
+			const grouped = state();
+			group.click();
+			const manualOnly = state();
+			const filter = host.querySelector('.diff-filter');
+			filter.value='item-50';
+			filter.dispatchEvent(new Event('input'));
+			return {selected,cleared,grouped,manualOnly,individual:bulk.disabled};
+		} finally {
+			host.close();
+			host.remove();
+		}
+	})()`);
+	assert.deepEqual(result, {
+		selected: [50, false, false],
+		cleared: [0, false, false],
+		grouped: [50, true, false],
+		manualOnly: [1, true, false],
+		individual: true,
+	});
+}
+
+// Exercise an out-of-order response deterministically without a live workspace or an IPC timing race.
+async function checkPreviewRace(run) {
+	const result = await run(`(async () => {
+		const {reviewPanel} = await import(new URL('./review.js', document.baseURI).href);
+		const pending = Promise.withResolvers();
+		const reads = [];
+		const plan = {
+			direction: 'restore', sourceRoot: 'saved', destinationRoot: 'local', create: [], removeFromLibrary: [],
+			replace: ['first', 'linked', 'last'], linkedFiles: ['linked'], atRisk: ['linked']
+		};
+		const review = reviewPanel(plan, file => {
+			reads.push(file);
+			return file === 'first' ? pending.promise : Promise.resolve({
+				kind: 'text', before: 'old\\nkeep\\nbefore\\n', after: 'new\\nkeep\\nafter\\n', beforeBytes: 16, afterBytes: 15
+			});
+		}, () => {}, {layout:'Unified', selectAll:false});
+		const host = document.createElement('dialog');
+		host.append(review.panel);
+		document.body.append(host);
+		try {
+			host.showModal();
+			const boxes = host.querySelectorAll('.review-paths input');
+			boxes[2].click();
+			boxes[0].dispatchEvent(new MouseEvent('click', {shiftKey:true, bubbles:true, cancelable:true}));
+			const selection = review.selectedFiles();
+			host.querySelector('.diff-file').click();
+			const next = host.querySelector('[aria-label="Next file"]');
+			next.focus();
+			next.click();
+			pending.resolve({kind:'text', before:'stale secret', after:'', beforeBytes:12, afterBytes:0});
+			await new Promise(requestAnimationFrame);
+			const retainedFocus = document.activeElement === next;
+			next.dispatchEvent(new KeyboardEvent('keydown',{key:'F7', bubbles:true, cancelable:true}));
+			const current = () => host.querySelector('.diff-code [aria-current=true]');
+			const unified = current()?.querySelector('code')?.textContent;
+			host.querySelector('.diff-layout button:last-child').click();
+			return {
+				reads, selection, retainedFocus, unified,
+				linked: boxes[1].checked, stale: host.textContent.includes('stale secret'),
+				position: host.querySelector('.diff-position').textContent,
+				hunks: host.querySelectorAll('.diff-hunk').length,
+				split: Array.from(current()?.querySelectorAll('code') ?? [], code => code.textContent)
+			};
+		} finally {
+			host.close();
+			host.remove();
+		}
+	})()`);
+	assert.deepEqual(result, {
+		reads: ['first', 'linked'],
+		selection: ['first', 'last'],
+		retainedFocus: true,
+		linked: false,
+		stale: false,
+		hunks: 1,
+		position: '2 / 2',
+		unified: 'before',
+		split: ['before', 'after'],
+	});
 }

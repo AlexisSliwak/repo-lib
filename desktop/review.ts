@@ -1,7 +1,7 @@
 import type {SyncReview} from '../src/core/workflows.js';
 import type {Preview} from './contracts.js';
 import {searchKey, searchTerms} from './catalog.js';
-import {diffText, splitRows, type DiffLine, type TextDiff} from './diff.js';
+import {changeStarts, diffText, splitRows, type DiffLine, type TextDiff} from './diff.js';
 import {
 	button,
 	group,
@@ -60,76 +60,96 @@ function renderLines(diff: TextDiff, layout: Layout) {
 	if (diff.hunks.some(hunk => hunk.lines.some(line => (line.oldNumber ?? 0) > 9999 || (line.newNumber ?? 0) > 9999)))
 		body.classList.add('wide-line-numbers');
 	const changes = document.createDocumentFragment();
+	const stops: HTMLElement[] = [];
 	for (const hunk of diff.hunks) {
-		changes.append(node('div', 'diff-hunk', hunk.header));
+		// Keep the header and leading context in view for the first edit in each hunk.
+		const heading = node('div', 'diff-hunk', hunk.header);
+		changes.append(heading);
+		stops.push(heading);
+		const later = new Set(changeStarts(hunk.lines).slice(1));
 		if (layout === 'Split') {
 			for (const row of splitRows(hunk.lines)) {
-				changes.append(
-					group('diff-pair', lineCell(row.left, 'old', diff.showEndings), lineCell(row.right, 'new', diff.showEndings)),
+				const pair = group(
+					'diff-pair',
+					lineCell(row.left, 'old', diff.showEndings),
+					lineCell(row.right, 'new', diff.showEndings),
 				);
+				if ((row.left && later.has(row.left)) || (row.right && later.has(row.right))) stops.push(pair);
+				changes.append(pair);
 			}
 		} else {
-			for (const line of hunk.lines) changes.append(lineCell(line, 'both', diff.showEndings));
+			for (const line of hunk.lines) {
+				const cell = lineCell(line, 'both', diff.showEndings);
+				if (later.has(line)) stops.push(cell);
+				changes.append(cell);
+			}
 		}
 	}
 	body.append(changes);
-	return body;
+	return {body, stops};
+}
+
+function jumpControls(unit: 'file' | 'change', step: (by: number) => void) {
+	const key = unit === 'file' ? 'F8' : 'F7';
+	const previous = iconButton('Previous ' + unit, 'back', () => step(-1));
+	const next = iconButton('Next ' + unit, 'right', () => step(1));
+	previous.title += ` (Shift+${key})`;
+	next.title += ` (${key})`;
+	previous.setAttribute('aria-keyshortcuts', 'Shift+' + key);
+	next.setAttribute('aria-keyshortcuts', key);
+	const position = node('span', unit === 'file' ? 'review-file-position' : 'diff-position');
+	position.setAttribute('role', 'status');
+	const navigation = group('diff-jump', previous, position, next);
+	navigation.setAttribute('role', 'group');
+	navigation.setAttribute('aria-label', unit === 'file' ? 'Preview matching files' : 'Changes in this file');
+	return {navigation, position};
 }
 
 function diffViewer(scope: HTMLElement, body: HTMLElement, layout: Layout) {
 	const layouts = group('diff-layout');
 	layouts.setAttribute('role', 'group');
 	layouts.setAttribute('aria-label', 'Diff layout');
-	const position = node('span', 'diff-position');
-	position.setAttribute('role', 'status');
+	const {position, navigation} = jumpControls('change', by => jump(current + by));
 	let diff: TextDiff | null = null;
-	let headings: HTMLElement[] = [];
+	let stops: HTMLElement[] = [];
 	let current = 0;
 	let lastScroll = 0;
 	const highlight = (index: number) => {
-		headings[current]?.removeAttribute('aria-current');
-		current = (index + headings.length) % headings.length;
-		headings[current]!.setAttribute('aria-current', 'true');
-		position.textContent = `${current + 1} / ${headings.length}`;
+		stops[current]?.removeAttribute('aria-current');
+		current = (index + stops.length) % stops.length;
+		stops[current]!.setAttribute('aria-current', 'true');
+		position.textContent = `${current + 1} / ${stops.length}`;
 	};
 	const jump = (index: number) => {
-		if (headings.length < 2) return;
+		if (stops.length < 2) return;
 		highlight(index);
 		// Scroll only the diff. The file list and the outer approval dialog have their own scroll positions.
-		body.scrollTop += headings[current]!.getBoundingClientRect().top - body.getBoundingClientRect().top;
+		body.scrollTop += stops[current]!.getBoundingClientRect().top - body.getBoundingClientRect().top;
 		lastScroll = body.scrollTop;
 	};
 	body.addEventListener('scroll', () => {
-		if (headings.length < 2 || body.scrollTop === lastScroll) return;
+		if (stops.length < 2 || body.scrollTop === lastScroll) return;
 		lastScroll = body.scrollTop;
 		const top = body.getBoundingClientRect().top + 1;
 		let index = current;
-		if (lastScroll + body.clientHeight >= body.scrollHeight - 1) index = headings.length - 1;
+		if (lastScroll + body.clientHeight >= body.scrollHeight - 1) index = stops.length - 1;
 		else {
-			while (index > 0 && headings[index]!.getBoundingClientRect().top > top) index--;
-			while (index + 1 < headings.length && headings[index + 1]!.getBoundingClientRect().top <= top) index++;
+			while (index > 0 && stops[index]!.getBoundingClientRect().top > top) index--;
+			while (index + 1 < stops.length && stops[index + 1]!.getBoundingClientRect().top <= top) index++;
 		}
 		if (index !== current) highlight(index);
 	});
-	const previous = iconButton('Previous change', 'back', () => jump(current - 1));
-	const next = iconButton('Next change', 'right', () => jump(current + 1));
-	previous.title += ' (Shift+F7)';
-	next.title += ' (F7)';
-	previous.setAttribute('aria-keyshortcuts', 'Shift+F7');
-	next.setAttribute('aria-keyshortcuts', 'F7');
-	const navigation = group('diff-jump', previous, position, next);
-	navigation.setAttribute('role', 'group');
-	navigation.setAttribute('aria-label', 'Changes in this file');
 	const tools = group('diff-tools', navigation, layouts);
 	tools.hidden = true;
 	scope.addEventListener('keydown', event => {
 		if (
 			event.key !== 'F7' ||
+			event.defaultPrevented ||
 			event.isComposing ||
 			event.altKey ||
 			event.metaKey ||
 			event.ctrlKey ||
-			headings.length < 2 ||
+			stops.length < 2 ||
 			(event.target instanceof HTMLInputElement && event.target.type === 'search')
 		)
 			return;
@@ -137,18 +157,17 @@ function diffViewer(scope: HTMLElement, body: HTMLElement, layout: Layout) {
 		jump(current + (event.shiftKey ? -1 : 1));
 	});
 	const draw = () => {
-		headings = [];
+		stops = [];
 		tools.hidden = !diff?.hunks.length;
 		body.scrollTop = 0;
 		if (!diff?.hunks.length) return;
 		for (const item of layouts.querySelectorAll('button'))
 			item.setAttribute('aria-pressed', String(item.textContent === layout));
-		body.replaceChildren(renderLines(diff, layout));
-		navigation.hidden = diff.hunks.length < 2;
-		if (!navigation.hidden) {
-			headings = [...body.querySelectorAll<HTMLElement>('.diff-hunk')];
-			jump(current);
-		}
+		const rendered = renderLines(diff, layout);
+		body.replaceChildren(rendered.body);
+		stops = rendered.stops;
+		navigation.hidden = stops.length < 2;
+		if (!navigation.hidden) jump(current);
 	};
 	for (const mode of ['Unified', 'Split'] as const)
 		layouts.append(
@@ -251,6 +270,7 @@ export function reviewPanel(
 					: all.filter(file => !atRisk.has(file)),
 	);
 	const count = all.length;
+	const pageSize = 50;
 	const overview = group('review-overview', node('h3', '', fixed ? 'Changes to apply together' : 'Selected changes'));
 	const sections = groups
 		.filter(item => item.paths.length)
@@ -288,10 +308,25 @@ export function reviewPanel(
 				filterPaths,
 				matches: paths,
 				matchingChecked: 0,
+				manualCount: 0,
+				manualChecked: 0,
+				start: 0,
 				page: 0,
+				rows: node('ul', 'review-paths'),
+				pager: group('pager'),
 			};
 		});
-	overview.append(group('preview-hint', icon('hide'), 'Choose a filename to view its private contents.'));
+	type Section = (typeof sections)[number];
+	overview.append(
+		group(
+			'preview-hint',
+			icon('hide'),
+			'Choose a filename to view its private contents.' +
+				(count > 1 ? ' Use F8 and Shift+F8 to move between previews.' : ''),
+		),
+	);
+	const manualHint = 'Select linked overwrites marked with a warning individually.';
+	if (!fixed && atRisk.size) overview.append(group('preview-hint', icon('alert'), manualHint));
 	const updateOverview = () => {
 		for (const {paths, amount, selectedCount} of sections)
 			amount.textContent = fixed ? String(paths.length) : selectedCount + ' of ' + paths.length;
@@ -299,9 +334,13 @@ export function reviewPanel(
 	const list = group('change-files');
 	const matchCount = node('span', 'count');
 	matchCount.setAttribute('role', 'status');
-	const nav = group('diff-nav', group('diff-toolbar', node('h3', '', 'Changed files'), matchCount));
+	const navTitle = node('h3', '', 'Changed files');
+	const fileNavigation = jumpControls('file', stepFile);
+	const fileTools = group('diff-tools', fileNavigation.navigation);
+	const nav = group('diff-nav', group('diff-toolbar', navTitle, matchCount, fileTools));
 	nav.setAttribute('role', 'navigation');
 	nav.setAttribute('aria-label', 'Changed files');
+	nav.setAttribute('aria-description', 'Use the arrow keys to move between files without opening them.');
 	const title = node('h3', 'diff-filename', 'File diff');
 	const stats = group('diff-stats');
 	const header = group('diff-toolbar', icon('file'), title, stats);
@@ -343,10 +382,22 @@ export function reviewPanel(
 						: 'This file or its scope changed. Nothing is checked. Review the new plan or cancel.',
 			),
 		);
-	let selected: {file: string; action: Action} | undefined;
+	let total = 0;
+	let selected: {file: string; action: Action; index: number} | undefined;
 	let ticket = 0;
+	const updateFilePosition = () => {
+		fileTools.hidden = !selected || total < 2;
+		matchCount.hidden = !fileTools.hidden;
+		navTitle.textContent = fileTools.hidden ? 'Changed files' : 'Preview';
+		const {position} = fileNavigation;
+		position.textContent = selected ? `${selected.index + 1} / ${total}` : '';
+		if (selected)
+			position.setAttribute('aria-label', `File ${selected.index + 1} of ${total}, ${labelFor(selected.file)}`);
+		else position.removeAttribute('aria-label');
+	};
 	const paint = (preview?: Preview) => {
 		const diff = preview?.kind === 'text' ? diffText(preview.before, preview.after) : null;
+		if (!preview) updateFilePosition();
 		header.hidden = !selected;
 		body.setAttribute('aria-label', selected ? 'File differences' : 'Review summary');
 		viewer.show(diff);
@@ -397,11 +448,12 @@ export function reviewPanel(
 		}
 	};
 	paint();
-	const select = async (file: string, action: Action, clicked: HTMLButtonElement) => {
+	const select = async (file: string, action: Action, index: number, clicked: HTMLButtonElement) => {
+		if (!panel.isConnected || !list.contains(clicked)) return;
 		const current = ++ticket;
 		list.querySelector('[aria-current]')?.removeAttribute('aria-current');
 		clicked.setAttribute('aria-current', 'true');
-		selected = {file, action};
+		selected = {file, action, index};
 		paint();
 		const loaded = await read(file).catch((): Preview => ({kind: 'unavailable'}));
 		if (ticket !== current || !panel.isConnected) return;
@@ -413,6 +465,7 @@ export function reviewPanel(
 	const bulkLabel = node('label', 'review-bulk');
 	bulkLabel.append(bulk, bulkText);
 	let selectedOnly = false;
+	let anchor: HTMLInputElement | undefined;
 	const filter = searchInput('Filter files…', 'Filter changed files', 'text-input diff-filter');
 	const hidden = node('span', 'hidden-selection');
 	hidden.setAttribute('role', 'status');
@@ -431,6 +484,7 @@ export function reviewPanel(
 		'Deselect others',
 		() => {
 			// Only remove checkmarks outside the filter. A match on another page still belongs to the result.
+			anchor = undefined;
 			const keep = sections.flatMap(section => section.matches).filter(file => included.has(file));
 			included.clear();
 			for (const file of keep) included.add(file);
@@ -442,8 +496,18 @@ export function reviewPanel(
 	);
 	const selectionTools = group('selection-tools', hidden, narrow, toggle);
 	const visibleCount = () => {
-		const outside = included.size - list.querySelectorAll('.review-paths input:checked').length;
-		hidden.textContent = outside ? outside + ' selected out of view' : '';
+		if (fixed) return;
+		const matching = sections.reduce((sum, section) => sum + section.matchingChecked, 0);
+		const outside = included.size - matching;
+		const paged = matching - list.querySelectorAll('.review-paths input:checked').length;
+		hidden.textContent =
+			outside && paged
+				? `${outside} selected outside filter · ${paged} on other pages`
+				: outside || paged
+					? outside + paged + ' selected out of view'
+					: '';
+		hidden.title = `${outside} selected outside the filter. ${paged} selected on other matching pages.`;
+		hidden.setAttribute('aria-label', outside || paged ? hidden.title : '');
 		toggle.disabled = !selectedOnly && !included.size;
 	};
 	// Hide the contents and discard late preview results when a filter or page change hides the row.
@@ -456,16 +520,17 @@ export function reviewPanel(
 		box.indeterminate = checked > 0 && checked < length;
 	};
 	const updateSelection = () => {
-		let total = 0;
 		let checked = 0;
-		for (const {matches, matchingChecked, check, counter} of sections) {
-			total += matches.length;
+		let manual = 0;
+		let manualSelected = 0;
+		for (const {matches, matchingChecked, manualCount, manualChecked, check, counter} of sections) {
 			checked += matchingChecked;
-			mark(check, matchingChecked, matches.length);
-			counter.textContent =
-				fixed || sections.length === 1 ? String(matches.length) : matchingChecked + ' / ' + matches.length;
+			manual += manualCount;
+			manualSelected += manualChecked;
+			mark(check, matchingChecked - manualChecked, matches.length - manualCount);
+			counter.textContent = fixed ? String(matches.length) : matchingChecked + ' / ' + matches.length;
 		}
-		mark(bulk, checked, total);
+		mark(bulk, checked - manualSelected, total - manual);
 		matchCount.textContent = total === count ? String(count) : total + ' / ' + count;
 		matchCount.setAttribute('aria-label', `${total} of ${count} changed files match`);
 		const outside = included.size - checked;
@@ -476,12 +541,14 @@ export function reviewPanel(
 		onSelection(included.size);
 	};
 	const setMatching = (scope: typeof sections, checked: boolean) => {
+		anchor = undefined;
 		for (const section of scope) {
 			for (const file of section.matches) {
+				if (atRisk.has(file)) continue;
 				if (checked) included.add(file);
 				else included.delete(file);
 			}
-			const next = checked ? section.matches.length : 0;
+			const next = section.manualChecked + (checked ? section.matches.length - section.manualCount : 0);
 			section.selectedCount += next - section.matchingChecked;
 			section.matchingChecked = next;
 		}
@@ -495,16 +562,196 @@ export function reviewPanel(
 		updateSelection();
 	};
 	bulk.onchange = () => setMatching(sections, bulk.checked);
+	const toggleRow = (section: Section, index: number, box: HTMLInputElement, extend: boolean) => {
+		if (!list.contains(box)) return;
+		let checked = !included.has(box.value);
+		let targets = [box];
+		// A range never crosses an action, page or filter. Its direction comes from the first checkbox.
+		if (extend && anchor && anchor !== box && section.rows.contains(anchor)) {
+			const boxes = [...section.rows.querySelectorAll('input')];
+			const start = boxes.indexOf(anchor);
+			const end = boxes.indexOf(box);
+			targets = boxes.slice(Math.min(start, end), Math.max(start, end) + 1);
+			checked = anchor.checked;
+		} else anchor = box;
+		for (const item of targets) {
+			const wasChecked = included.has(item.value);
+			// A linked overwrite that risks losing edits needs its own checkmark.
+			item.checked = targets.length > 1 && atRisk.has(item.value) ? wasChecked : checked;
+			if (item.checked === wasChecked) continue;
+			if (item.checked) included.add(item.value);
+			else included.delete(item.value);
+			section.selectedCount += item.checked ? 1 : -1;
+			section.matchingChecked += item.checked ? 1 : -1;
+			if (atRisk.has(item.value)) section.manualChecked += item.checked ? 1 : -1;
+		}
+		if (selectedOnly) {
+			renderFiles(false);
+			if (total) moveTo(index, 'input');
+			else toggle.focus();
+			return;
+		}
+		updateSelection();
+	};
+	const renderPage = (section: Section) => {
+		const {action, rows, page, matches, pager} = section;
+		anchor = undefined;
+		rows.replaceChildren();
+		for (let i = page * pageSize; i < Math.min(matches.length, (page + 1) * pageSize); i++) {
+			const file = matches[i]!;
+			const index = section.start + i;
+			const label = labelFor(file);
+			const row = button(label, () => void select(file, action, index, row), 'diff-file ' + action, 'file');
+			row.setAttribute('aria-label', statuses[action] + ' ' + label);
+			row.title = label;
+			if (atRisk.has(file)) {
+				row.prepend(icon('alert'));
+				row.title = 'Linked changes could be lost. Compare the copies before selecting this file.';
+			}
+			if (target && file === focusFile) row.classList.add('focused-file');
+			if (selected?.file === file) {
+				row.setAttribute('aria-current', 'true');
+				selected.index = index;
+			}
+			const item = node('li');
+			if (linked.has(file)) {
+				row.append(node('span', 'scope personal', 'Linked'));
+				row.title += ' · Linked across worktrees';
+				row.setAttribute('aria-description', atRisk.has(file) ? row.title : 'Linked across worktrees');
+			}
+			if (!fixed) {
+				const box = node('input');
+				box.type = 'checkbox';
+				box.value = file;
+				box.checked = included.has(file);
+				box.setAttribute('aria-label', 'Include ' + label);
+				if (linked.has(file)) box.setAttribute('aria-description', row.getAttribute('aria-description')!);
+				if (!selectedOnly && matches.length > 1) {
+					box.title = 'Shift-click or press Shift+Space to extend a selection within this group and page.';
+					box.setAttribute('aria-keyshortcuts', 'Shift+Space');
+				}
+				box.onclick = event => toggleRow(section, index, box, event.shiftKey);
+				item.append(box);
+			}
+			item.onkeydown = event => rowKey(event, section, index);
+			item.append(row);
+			rows.append(item);
+		}
+		paginate(pager, page, Math.ceil(matches.length / pageSize), by => {
+			section.page += by;
+			renderPage(section);
+			checkPreview();
+			visibleCount();
+			rows.previousElementSibling?.scrollIntoView({block: 'start'});
+			rows.querySelector<HTMLElement>('input,button')?.focus({preventScroll: true});
+		});
+	};
+	function rowKey(event: KeyboardEvent, section: Section, index: number) {
+		if (event.isComposing || event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey) return;
+		const control = event.target;
+		if (event.shiftKey) {
+			if (event.key === ' ' && control instanceof HTMLInputElement) {
+				event.preventDefault();
+				if (!event.repeat) toggleRow(section, index, control, true);
+			}
+			return;
+		}
+		const column = control instanceof HTMLInputElement ? 'input' : 'button';
+		switch (event.key) {
+			case 'ArrowLeft':
+			case 'ArrowRight':
+				if (fixed) return;
+				moveTo(index, event.key === 'ArrowLeft' ? 'input' : 'button');
+				break;
+			case 'ArrowUp':
+			case 'ArrowDown':
+				if (event.key === 'ArrowUp' && index === 0 && filter.isConnected) filter.focus();
+				else moveTo(index + (event.key === 'ArrowUp' ? -1 : 1), column);
+				break;
+			case 'PageUp':
+			case 'PageDown':
+				moveTo(index + (event.key === 'PageUp' ? -pageSize : pageSize), column);
+				break;
+			case 'Home':
+			case 'End':
+				moveTo(event.key === 'Home' ? 0 : total - 1, column);
+				break;
+			default:
+				return;
+		}
+		event.preventDefault();
+	}
+	// Index the filtered plan, including rows that aren't mounted. Repaint only the page we enter.
+	function moveTo(index: number, destination: 'button' | 'input' | 'preview') {
+		const preview = destination === 'preview';
+		const at = Math.min(total - 1, Math.max(0, index));
+		const section = sections.find(group => at >= group.start && at < group.start + group.matches.length);
+		if (!section) return;
+		const offset = at - section.start;
+		const page = Math.floor(offset / pageSize);
+		if (page !== section.page) {
+			section.page = page;
+			renderPage(section);
+			if (!preview) checkPreview();
+			visibleCount();
+		}
+		const cell = section.rows.children[offset % pageSize]?.querySelector<HTMLElement>(preview ? 'button' : destination);
+		if (!cell) return;
+		const keepFocus = preview && (fileTools.contains(document.activeElement) || document.activeElement === body);
+		if (preview) cell.click();
+		if (!keepFocus) cell.focus({preventScroll: true});
+		cell.scrollIntoView({block: 'nearest'});
+	}
+	function stepFile(by: number) {
+		if (!selected || total < 2) return;
+		moveTo((selected.index + by + total) % total, 'preview');
+	}
+	panel.addEventListener('keydown', event => {
+		if (
+			event.key !== 'F8' ||
+			!selected ||
+			total < 2 ||
+			event.target === filter ||
+			event.defaultPrevented ||
+			event.isComposing ||
+			event.altKey ||
+			event.metaKey ||
+			event.ctrlKey
+		)
+			return;
+		event.preventDefault();
+		if (!event.repeat) stepFile(event.shiftKey ? -1 : 1);
+	});
 	const renderFiles = (reset = true) => {
 		const terms = searchTerms(filter.value);
 		const filtering = terms.length > 0 || selectedOnly;
+		anchor = undefined;
+		total = 0;
 		list.replaceChildren();
 		if (reset) list.scrollTop = 0;
-		bulkText.textContent = filtering ? 'Select matching files' : 'Select all files';
+		bulkText.textContent = atRisk.size
+			? filtering
+				? 'Select other matches'
+				: 'Select other files'
+			: filtering
+				? 'Select matching files'
+				: 'Select all files';
+		if (atRisk.size) bulkLabel.title = manualHint;
 		for (const section of sections) {
-			const {action, paths, title: heading, check, counter} = section;
+			const {paths, title: heading, check, counter, rows, pager} = section;
 			const filtered = section.filterPaths(terms, selectedOnly);
+			section.start = total;
+			total += filtered.length;
 			section.matches = filtered;
+			section.manualCount = 0;
+			section.manualChecked = 0;
+			if (atRisk.size) {
+				for (const file of filtered) {
+					if (!atRisk.has(file)) continue;
+					section.manualCount++;
+					if (included.has(file)) section.manualChecked++;
+				}
+			}
 			section.matchingChecked =
 				filtered === paths
 					? section.selectedCount
@@ -513,73 +760,18 @@ export function reviewPanel(
 			const header = group('review-heading', node('h3', '', heading), counter);
 			if (!fixed && sections.length > 1) {
 				check.setAttribute('aria-label', bulkText.textContent + ' · ' + heading);
-				check.title = 'Change the selection for this group across all matching pages.';
+				check.title =
+					'Change the selection for this group across all matching pages.' +
+					(section.manualCount ? ' ' + manualHint : '');
 				check.onchange = () => setMatching([section], check.checked);
 				header.prepend(check);
 			}
-			const rows = node('ul', 'review-paths');
 			const files = group('review-group', header, rows);
-			const pager = group('pager');
-			const pageSize = 50;
 			const pages = Math.ceil(filtered.length / pageSize);
 			if (reset)
 				section.page = target && !terms.length ? Math.max(0, Math.floor(filtered.indexOf(focus.file) / pageSize)) : 0;
 			else section.page = Math.min(section.page, pages - 1);
-			const changePage = (by: number) => {
-				section.page += by;
-				update();
-				checkPreview();
-				visibleCount();
-				header.scrollIntoView({block: 'start'});
-				rows.querySelector<HTMLElement>('input,button')?.focus({preventScroll: true});
-			};
-			const update = () => {
-				rows.replaceChildren();
-				const page = section.page;
-				for (const file of filtered.slice(page * pageSize, (page + 1) * pageSize)) {
-					const label = labelFor(file);
-					const row = button(label, () => void select(file, action, row), 'diff-file ' + action, 'file');
-					row.setAttribute('aria-label', statuses[action] + ' ' + label);
-					row.title = label;
-					if (atRisk.has(file)) {
-						row.prepend(icon('alert'));
-						row.title = 'Linked changes could be lost. Compare the copies before selecting this file.';
-					}
-					if (target && file === focusFile) row.classList.add('focused-file');
-					if (selected?.file === file) row.setAttribute('aria-current', 'true');
-					const box = node('input');
-					box.type = 'checkbox';
-					box.value = file;
-					box.checked = included.has(file);
-					box.setAttribute('aria-label', 'Include ' + label);
-					if (linked.has(file)) {
-						row.append(node('span', 'scope personal', 'Linked'));
-						row.title += ' · Linked across worktrees';
-						row.setAttribute('aria-description', 'Linked across worktrees');
-						box.setAttribute('aria-description', 'Linked across worktrees');
-					}
-					box.onchange = () => {
-						if (box.checked) included.add(file);
-						else included.delete(file);
-						section.selectedCount += box.checked ? 1 : -1;
-						section.matchingChecked += box.checked ? 1 : -1;
-						if (selectedOnly) {
-							const index = [...list.querySelectorAll('.review-paths input')].indexOf(box);
-							renderFiles(false);
-							const remaining = list.querySelectorAll<HTMLInputElement>('.review-paths input');
-							(remaining[index] ?? remaining[remaining.length - 1] ?? toggle).focus();
-							return;
-						}
-						updateSelection();
-					};
-					const item = node('li');
-					if (fixed) item.append(row);
-					else item.append(box, row);
-					rows.append(item);
-				}
-				paginate(pager, page, pages, changePage);
-			};
-			update();
+			renderPage(section);
 			if (pages > 1) files.append(pager);
 			list.append(files);
 		}
@@ -589,10 +781,11 @@ export function reviewPanel(
 			list.append(node('p', 'diff-empty', message));
 		}
 		checkPreview();
+		updateFilePosition();
 		updateSelection();
 	};
 	if (count > 8) {
-		filter.title = 'Match words from a path or profile in any order. Press Down to focus the first match.';
+		filter.title = 'Match words from a path or profile in any order. Press Down or Up for the first or last match.';
 		filter.oninput = () => renderFiles();
 		filter.onkeydown = event => {
 			if (event.isComposing || event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return;
@@ -600,9 +793,9 @@ export function reviewPanel(
 				event.preventDefault();
 				filter.value = '';
 				renderFiles();
-			} else if (event.key === 'ArrowDown') {
+			} else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
 				event.preventDefault();
-				list.querySelector<HTMLElement>('.review-paths input, .diff-file')?.focus();
+				moveTo(event.key === 'ArrowDown' ? 0 : total - 1, fixed ? 'button' : 'input');
 			}
 		};
 		nav.append(filter);
@@ -620,7 +813,11 @@ export function reviewPanel(
 			if (bounds.top < frame.top || bounds.bottom > frame.bottom)
 				list.scrollTop += bounds.top - frame.top - Math.max(0, (frame.height - bounds.height) / 2);
 		});
-	return {panel, selectionTools: fixed || count < 2 ? undefined : selectionTools, selectedFiles: () => [...included]};
+	return {
+		panel,
+		selectionTools: fixed || count < 2 ? undefined : selectionTools,
+		selectedFiles: () => all.filter(file => included.has(file)),
+	};
 }
 
 // Comparing a displayed file never starts a sync, changes Git or creates an activity entry.

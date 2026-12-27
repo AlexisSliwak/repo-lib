@@ -151,6 +151,11 @@ export function diffText(before: string, after: string): TextDiff | null {
 	return {added, removed, hunks, showEndings: endings.size > 1};
 }
 
+// Nearby edits share a hunk when their context overlaps. A replacement is one stop in either layout.
+export function changeStarts(lines: DiffLine[]) {
+	return lines.filter((line, index) => line.kind !== 'context' && (!index || lines[index - 1]!.kind === 'context'));
+}
+
 export function splitRows(lines: DiffLine[]): {left?: DiffLine; right?: DiffLine}[] {
 	const result: {left?: DiffLine; right?: DiffLine}[] = [];
 	for (let i = 0; i < lines.length;) {

@@ -29,6 +29,7 @@ async function testArchive(scratch, version) {
 export async function updateFixture(mode, scratch) {
 	const version = mode === 'consent' ? '99.1.0' : '99.1.1';
 	const releaseInfo = release(false, version);
+	if (mode === 'consent') releaseInfo.body += '\n- New backup flow' + '\n- Open a review faster.'.repeat(18);
 	const file = path.join(scratch, 'config.json');
 	const asRegistry = config =>
 		JSON.stringify({
@@ -99,6 +100,15 @@ export async function updateFixture(mode, scratch) {
 				['atlas', 1, 4],
 			);
 		};
+		const search = async term => {
+			await run(`{
+				const input=document.getElementById('find-setting');
+				input.focus();
+				input.value=${JSON.stringify(term)};
+				input.dispatchEvent(new Event('input'));
+				input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+			}`);
+		};
 		const screen = async name => {
 			if (!process.env.REPO_LIB_TEST_CONTROLS) return;
 			await run(
@@ -123,6 +133,25 @@ export async function updateFixture(mode, scratch) {
 			win.setSize(840, 580);
 			await until('innerWidth<=980');
 			await screen('consent');
+			// Built-in notes, searching and keyboard navigation require no decision or GitHub request.
+			await click('Workspace details');
+			await search('running release notes');
+			assert.equal(await run('document.activeElement.id'), 'running-notes');
+			assert.equal(await run("document.querySelector('#running-notes').parentElement.open"), true);
+			assert.equal(await run("document.querySelector('#update-consent').hidden"), false);
+			assert.equal(await run("document.querySelector('#automaticChecks').checked"), false);
+			assert.equal(await run("document.querySelector('#reset-automaticChecks').hidden"), true);
+			assert.equal(
+				await run(`(() => {
+				const box = document.querySelector('#find-setting').getBoundingClientRect();
+				const toggle = document.querySelector('#changed-settings').getBoundingClientRect();
+				return toggle.top < box.bottom && toggle.bottom > box.top;
+			})()`),
+				true,
+				'Keep the filter next to search at compact widths',
+			);
+			await click('Project library');
+			assert.deepEqual(requests, []);
 			await click('Allow checks');
 			await until("window.repoLib.updateStatus().then(s=>s.phase==='checking')");
 			await typing();
@@ -143,6 +172,53 @@ export async function updateFixture(mode, scratch) {
 			await until("document.querySelector('#release-check').innerText.includes('multiple workspaces')");
 			assert.equal(await run("document.querySelectorAll('.installer-actions button, .portable-update').length"), 0);
 			assert.equal(requests.length, 1);
+			// A blocked offer can still be read. The offer body never enters the settings search index.
+			await search('Review faster');
+			assert.match(await run("document.querySelector('#setting-matches').innerText"), /No matching settings/u);
+			await search('offered 99.1.0');
+			assert.equal(await run('document.activeElement.id'), 'offered-notes');
+			assert.equal(await run("document.querySelector('#running-notes').parentElement.open"), false);
+			assert.equal(await run("document.querySelector('#offered-notes').parentElement.open"), true);
+			assert.equal(await run("!!document.querySelector('#offered-notes-content img')"), false);
+			assert.match(await run("document.querySelector('#offered-notes-content').textContent"), /<img src=/u);
+			assert.equal(requests.length, 1);
+			await run(`{
+				const field=document.querySelector('#offered-notes-filter');
+				field.focus();field.value='faster';field.dispatchEvent(new Event('input'));field.setSelectionRange(1,4);
+				document.querySelector('#offered-notes-content').scrollTop=41;
+			}`);
+			const scroll = await run("document.querySelector('#offered-notes-content').scrollTop");
+			assert.ok(scroll > 0);
+			const verifyNotes = async () => {
+				assert.deepEqual(
+					await run(
+						'[document.activeElement.id,document.activeElement.value,document.activeElement.selectionStart,document.activeElement.selectionEnd]',
+					),
+					['offered-notes-filter', 'faster', 1, 4],
+				);
+				assert.equal(await run("document.querySelector('#offered-notes-content').scrollTop"), scroll);
+				assert.doesNotMatch(await run("document.querySelector('#offered-notes-content').textContent"), /backup flow/u);
+				assert.equal(await run("document.querySelectorAll('.installer-actions button,.portable-update').length"), 0);
+			};
+			await click('Check now');
+			await until("window.repoLib.updateStatus().then(s=>s.phase==='checking')");
+			await verifyNotes();
+			finishCheck();
+			await until("document.querySelector('#release-check').innerText.includes('multiple workspaces')");
+			await verifyNotes();
+			assert.equal(requests.length, 2);
+			await screen('release-filter');
+			// A replacement release gets its own disclosure, query and keyboard focus.
+			Object.assign(releaseInfo, release(false, '99.1.2'));
+			await click('Check now');
+			await until("window.repoLib.updateStatus().then(s=>s.phase==='checking')");
+			await verifyNotes();
+			finishCheck();
+			await until("document.querySelector('#offered-notes')?.textContent.includes('99.1.2')");
+			assert.equal(await run("document.querySelector('#offered-notes-filter').value"), '');
+			assert.equal(await run("document.querySelector('#offered-notes').parentElement.open"), false);
+			assert.equal(await run('document.activeElement.id'), 'release-check');
+			assert.equal(requests.length, 3);
 			await writeFile(file, config);
 			console.log('Confirmed no traffic before consent, dismissal and live workspace compatibility.');
 			app.quit();
@@ -155,13 +231,16 @@ export async function updateFixture(mode, scratch) {
 			await until("!document.querySelector('#update-notice').hidden");
 			assert.equal(requests.length, 1);
 			await click('Review update');
+			assert.equal(await run('document.activeElement.id'), 'release-check');
 			assert.equal(await run('window.repoLib.updateStatus().then(s=>s.workspaceFormat)'), workspaceFormat);
 			assert.equal(await run("document.querySelector('#automaticChecks').checked"), true);
 			assert.equal(await run("document.querySelector('#automaticDownloads').checked"), false);
 			await run("document.querySelector('#automaticDownloads').click()");
 			await started();
-			await run("document.querySelector('#automaticDownloads').click()");
+			await click('Reset Download portable updates automatically to Off');
 			await saved();
+			assert.equal(await run('document.activeElement.id'), 'automaticDownloads');
+			assert.equal(await run("document.querySelector('#automaticChecks').checked"), true);
 			await until("!document.querySelector('.start-download').hidden");
 			assert.equal(aborted, 1);
 			assert.equal(requests.length, 3);
@@ -254,6 +333,7 @@ export async function updateFixture(mode, scratch) {
 		}
 		assert.equal(requests.length, 1);
 		await click('Restart ready');
+		assert.equal(await run('document.activeElement.id'), 'pending-install');
 		await screen('restart');
 		let location = '';
 		shell.showItemInFolder = where => {

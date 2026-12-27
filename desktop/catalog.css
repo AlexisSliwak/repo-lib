@@ -1262,8 +1262,64 @@ dialog.switcher {
 }
 
 /* Catalog navigation and quick search */
+.catalog-summary,
+.folder-trail,
+.folder-heading {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+	min-width: 0;
+}
+.catalog-summary {
+	gap: 3px;
+}
+.catalog-summary .icon-button {
+	width: 25px;
+	height: 25px;
+}
+.catalog-current-page {
+	font: 11px var(--mono);
+	color: var(--muted);
+	white-space: nowrap;
+}
+.catalog-summary .catalog-clear {
+	margin-left: 5px;
+	color: var(--accent);
+}
+.catalog-tools .search:has(.catalog-field) {
+	padding-left: 4px;
+}
+.catalog-tools .search .catalog-field {
+	flex: none;
+	field-sizing: content;
+	height: 25px;
+	padding: 0 5px;
+	border: 0;
+	border-radius: 5px;
+	background: var(--raised);
+	color: var(--soft);
+	font-size: 12px;
+}
+.catalog-field + .icon,
+.catalog-tools .search input:not(:placeholder-shown) + kbd {
+	display: none;
+}
+.catalog-tools .search .catalog-field:has(option:not(:first-child):checked) {
+	color: var(--accent);
+	background: var(--active);
+}
 .catalog-tools .search input {
 	flex: 1;
+}
+@container (width > 890px) {
+	.library-tools .catalog-tools {
+		flex: 1 1 360px;
+		max-width: 530px;
+	}
+	.library-tools .catalog-tools .search {
+		flex: 1 1 180px;
+	}
 }
 .files-head .catalog-tools {
 	min-width: 0;
@@ -1271,6 +1327,82 @@ dialog.switcher {
 .files-head .file-sort {
 	field-sizing: content;
 	min-width: 82px;
+}
+.catalog-tools .browse-folders {
+	border: 1px solid var(--border);
+	background: var(--panel);
+	border-radius: 8px;
+	height: 35px;
+	width: 35px;
+}
+.browse-folders[aria-expanded='true'] {
+	color: var(--accent);
+	background: var(--active);
+}
+.catalog-folders {
+	background: var(--panel);
+	padding: 9px 12px;
+	margin-bottom: 12px;
+	scroll-margin-bottom: 100px;
+	border: 1px solid var(--border);
+	border-radius: 10px;
+	font-size: 12px;
+}
+.folder-heading {
+	justify-content: space-between;
+}
+.folder-trail > .icon {
+	color: var(--faint);
+	width: 13px;
+	height: 13px;
+}
+.folder-trail .path {
+	font-size: 12px;
+	white-space: pre-wrap;
+	min-width: 0;
+	text-align: left;
+}
+.folder-trail [aria-current] {
+	color: var(--text);
+	font-weight: 600;
+}
+.folder-children:not(:empty) {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 6px;
+	margin-top: 6px;
+}
+.folder-children .muted {
+	grid-column: 1 / -1;
+}
+.folder-children .folder-choice {
+	justify-content: start;
+	padding: 3px 7px;
+	min-width: 0;
+}
+.folder-choice .path {
+	white-space: pre;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.folder-choice .icon {
+	color: var(--accent);
+}
+.folder-choice .count {
+	flex: none;
+	margin-left: auto;
+}
+.catalog-folders .folder-pager:not(:empty) {
+	gap: 6px;
+	margin: 0;
+}
+.folder-pager .button.small {
+	padding: 2px 6px;
+}
+@container files (max-width: 470px) {
+	.folder-children:not(:empty) {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
 }
 .file-identity {
 	display: flex;

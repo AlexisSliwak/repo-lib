@@ -1,13 +1,25 @@
-import {cleanup, render} from 'ink-testing-library';
+import {Writable} from 'node:stream';
+import {cleanup} from 'ink-testing-library';
 import {afterEach, describe, expect, it} from 'vitest';
-import {WorkflowApp} from '../src/ui/workflow-app.js';
+import {render} from './workflow-terminal.js';
+import {WorkflowApp, type WorkflowAppProps} from '../src/ui/workflow-app.js';
 
 afterEach(() => cleanup());
 
-function renderRawTerminal(element: Parameters<typeof render>[0]) {
-	const instance = render(element);
-	// ink-testing-library's setRawMode is a no-op. Explicitly model a terminal with echo disabled.
-	Object.assign(instance.stdin, {isRaw: true});
+function renderRawTerminal(workflow: WorkflowAppProps['workflow'], raw = true) {
+	// The test streams have no TTY flags or echo control. Set them before the first request.
+	const instance = render(
+		<WorkflowApp
+			interactive
+			workflow={async ui => {
+				await Promise.resolve();
+				return workflow(ui);
+			}}
+		/>,
+	);
+	Object.assign(instance.stdin, {isRaw: raw});
+	Object.assign(instance.stdout, {isTTY: true});
+	Object.assign(instance.stderr, {isTTY: true});
 	return instance;
 }
 
@@ -17,11 +29,9 @@ async function waitForFrame(frames: readonly string[], pattern: RegExp): Promise
 	return latestVisibleFrame();
 }
 
-async function waitForInputFrame(frames: readonly string[], pattern: RegExp): Promise<string> {
-	const frame = await waitForFrame(frames, pattern);
-	await new Promise<void>(resolve => {
-		setImmediate(resolve);
-	});
+async function waitForInputFrame(instance: ReturnType<typeof render>, pattern: RegExp): Promise<string> {
+	const frame = await waitForFrame(instance.frames, pattern);
+	await instance.waitUntilRenderFlush();
 	return frame;
 }
 
@@ -74,15 +84,15 @@ describe('WorkflowApp', () => {
 				}}
 			/>,
 		);
-		await waitForInputFrame(instance.frames, /Choose a mode/u);
+		await waitForInputFrame(instance, /Choose a mode/u);
 		instance.stdin.write('\u001B[B');
-		await waitForInputFrame(instance.frames, /[❯>] Second/u);
+		await waitForInputFrame(instance, /[❯>] Second/u);
 		instance.stdin.write('\r');
-		await waitForInputFrame(instance.frames, /Enter a value/u);
+		await waitForInputFrame(instance, /Enter a value/u);
 		instance.stdin.write('value');
 		await waitForFrame(instance.frames, /value/u);
 		instance.stdin.write('\r');
-		await waitForInputFrame(instance.frames, /Continue\?/u);
+		await waitForInputFrame(instance, /Continue\?/u);
 		instance.stdin.write('y');
 		const frame = await waitForFrame(instance.frames, /Complete/u);
 		expect(frame).toContain('second:value');
@@ -126,9 +136,9 @@ describe('WorkflowApp', () => {
 				}}
 			/>,
 		);
-		await waitForInputFrame(instance.frames, /First directory/u);
+		await waitForInputFrame(instance, /First directory/u);
 		instance.stdin.write('\r');
-		await waitForInputFrame(instance.frames, /Second directory/u);
+		await waitForInputFrame(instance, /Second directory/u);
 		instance.stdin.write('\r');
 		expect(await waitForFrame(instance.frames, /first:second/u)).toContain('first:second');
 	});
@@ -146,11 +156,11 @@ describe('WorkflowApp', () => {
 				}}
 			/>,
 		);
-		expect(await waitForInputFrame(instance.frames, /New name/u)).toContain('Example');
+		expect(await waitForInputFrame(instance, /New name/u)).toContain('Example');
 		instance.stdin.write('\r');
-		expect(await waitForInputFrame(instance.frames, /Edit name/u)).toContain('Current');
+		expect(await waitForInputFrame(instance, /Edit name/u)).toContain('Current');
 		instance.stdin.write('\r');
-		const frame = await waitForInputFrame(instance.frames, /Proceed\?/u);
+		const frame = await waitForInputFrame(instance, /Proceed\?/u);
 		expect(frame).toContain('Export backup');
 		expect(frame).toMatch(/Enter.*No/u);
 		instance.stdin.write('\r');
@@ -160,20 +170,10 @@ describe('WorkflowApp', () => {
 
 	it('accepts input as soon as a hidden prompt first appears', async () => {
 		const answers: string[] = [];
-		let begin!: () => void;
-		const start = new Promise<void>(resolve => {
-			begin = resolve;
+		const instance = renderRawTerminal(async ui => {
+			answers.push(await ui.secret!('Unlock vault'));
+			ui.success('Unlocked');
 		});
-		const instance = renderRawTerminal(
-			<WorkflowApp
-				interactive
-				workflow={async ui => {
-					await start;
-					answers.push(await ui.secret!('Unlock vault'));
-					ui.success('Unlocked');
-				}}
-			/>,
-		);
 		const write = instance.stdout.write;
 		instance.stdout.write = frame => {
 			write(frame);
@@ -182,7 +182,6 @@ describe('WorkflowApp', () => {
 				queueMicrotask(() => instance.stdin.write('immediate-secret\r'));
 			}
 		};
-		begin();
 		await waitForFrame(instance.frames, /Unlocked/u);
 		expect(answers).toEqual(['immediate-secret']);
 		expect(instance.frames.join('')).not.toContain('immediate-secret');
@@ -190,18 +189,13 @@ describe('WorkflowApp', () => {
 
 	it('keeps typed and pasted secrets out of every frame, with fresh input for each question', async () => {
 		const answers: string[] = [];
-		const instance = renderRawTerminal(
-			<WorkflowApp
-				interactive
-				workflow={async ui => {
-					answers.push(await ui.secret!('New passphrase'));
-					answers.push(await ui.secret!('Repeat passphrase'));
-					answers.push(await ui.text('Next ordinary question'));
-					ui.success('Complete');
-				}}
-			/>,
-		);
-		const prompt = await waitForInputFrame(instance.frames, /New passphrase/u);
+		const instance = renderRawTerminal(async ui => {
+			answers.push(await ui.secret!('New passphrase'));
+			answers.push(await ui.secret!('Repeat passphrase'));
+			answers.push(await ui.text('Next ordinary question'));
+			ui.success('Complete');
+		});
+		const prompt = await waitForInputFrame(instance, /New passphrase/u);
 		expect(prompt).toMatch(/hidden.*Enter.*Esc/iu);
 		instance.stdin.write('  synthetic-secret-e\u0301🗝');
 		await new Promise<void>(resolve => setImmediate(resolve));
@@ -209,10 +203,10 @@ describe('WorkflowApp', () => {
 		instance.stdin.write('\u007f');
 		instance.stdin.write('  ');
 		instance.stdin.write('\r');
-		await waitForInputFrame(instance.frames, /Repeat passphrase/u);
+		await waitForInputFrame(instance, /Repeat passphrase/u);
 		instance.stdin.write('\u001b[200~  pasted-secret-\u00e9  \u001b[201~');
 		instance.stdin.write('\r');
-		await waitForInputFrame(instance.frames, /Next ordinary question/u);
+		await waitForInputFrame(instance, /Next ordinary question/u);
 		instance.stdin.write('\r');
 		await waitForFrame(instance.frames, /Complete/u);
 		expect(answers).toEqual(['  synthetic-secret-e\u0301  ', '  pasted-secret-\u00e9  ', '']);
@@ -222,16 +216,11 @@ describe('WorkflowApp', () => {
 	it.each(['\u0003', '\u0004', '\u001b', '\u001b[200~one\rnext\u001b[201~', '\u001b[200~\u001b[2J\u001b[201~'])(
 		'cancels hidden input safely on a control key or multiline paste (%j)',
 		async input => {
-			const instance = renderRawTerminal(
-				<WorkflowApp
-					interactive
-					workflow={async ui => {
-						await ui.secret!('Unlock');
-						ui.success('Unexpected answer');
-					}}
-				/>,
-			);
-			await waitForInputFrame(instance.frames, /Unlock/u);
+			const instance = renderRawTerminal(async ui => {
+				await ui.secret!('Unlock');
+				ui.success('Unexpected answer');
+			});
+			await waitForInputFrame(instance, /Unlock/u);
 			instance.stdin.write('synthetic-secret');
 			instance.stdin.write(input);
 			await waitForFrame(instance.frames, /Cancelled/u);
@@ -242,7 +231,7 @@ describe('WorkflowApp', () => {
 	);
 
 	it('never displays a passphrase prompt when the terminal cannot confirm raw mode', async () => {
-		const instance = render(<WorkflowApp interactive workflow={ui => ui.secret!('Do not display this prompt')} />);
+		const instance = renderRawTerminal(ui => ui.secret!('Do not display this prompt'), false);
 		await waitForFrame(instance.frames, /Cancelled/u);
 		expect(instance.frames.join('')).not.toContain('Do not display this prompt');
 	});
@@ -269,7 +258,7 @@ describe('WorkflowApp', () => {
 				}}
 			/>,
 		);
-		const frame = await waitForInputFrame(instance.frames, /Question/u);
+		const frame = await waitForInputFrame(instance, /Question/u);
 		expect(frame).toContain('Esc');
 		if (kind === 'select') expect(frame).toMatch(/↑.*↓.*Enter/u);
 		instance.stdin.write('\u001b');
@@ -294,9 +283,9 @@ describe('WorkflowApp', () => {
 				}}
 			/>,
 		);
-		await waitForInputFrame(instance.frames, /Waiting for operation/u);
+		expect(await waitForInputFrame(instance, /Waiting for operation/u)).toContain('Ctrl+C');
 		instance.stdin.write('\u0003');
-		await new Promise<void>(resolve => setImmediate(resolve));
+		await waitForFrame(instance.frames, /Cancelling/u);
 		finish();
 		const frame = await waitForFrame(instance.frames, /Cancelled/u);
 		expect(frame).not.toContain('Should not succeed');
@@ -315,10 +304,428 @@ describe('WorkflowApp', () => {
 				}}
 			/>,
 		);
-		await waitForInputFrame(instance.frames, /Waiting outside busy/u);
+		await waitForInputFrame(instance, /Waiting outside busy/u);
 		instance.stdin.write('\u0003');
 		await new Promise<void>(resolve => setImmediate(resolve));
 		finish();
 		expect(await waitForFrame(instance.frames, /Cancelled/u)).toContain('completed changes remain');
+	});
+
+	it('shows the current choice and moves by page or to either end of a long list', async () => {
+		const options = Array.from({length: 18}, (_, index) => ({
+			label: 'Remote ' + (index + 1),
+			detail: 'Description ' + (index + 1),
+			value: 'private-id-' + index,
+		}));
+		const answers: string[] = [];
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					answers.push(await ui.select('Pick a remote', options));
+					ui.success('Finished');
+				}}
+			/>,
+		);
+		Object.assign(instance.stdout, {rows: 24});
+		instance.stdout.emit('resize');
+		const first = await waitForInputFrame(instance, /Remote 7/u);
+		expect(first).toContain('Description 1');
+		expect(first).not.toContain('Description 2');
+		expect(first).toMatch(/1 of 18/u);
+		expect(first).toMatch(/Type to filter/u);
+		expect(first).toMatch(/PgUp.*PgDn/u);
+		expect(first).toMatch(/Home.*End/u);
+		expect(first).not.toContain('Remote 8');
+		for (const [key, index] of [
+			['\u001b[6~', 8],
+			['\u001b[5~', 1],
+			['\u001b[F', 18],
+			['\u001b[H', 1],
+			['\u001b[F', 18],
+		] as const) {
+			instance.stdin.write(key);
+			const frame = await waitForInputFrame(instance, new RegExp('> Remote ' + index + '\\b', 'u'));
+			expect(frame).toContain(index + ' of 18');
+			expect(frame).toContain('Description ' + index);
+		}
+		Object.assign(instance.stdout, {rows: 12});
+		instance.stdout.emit('resize');
+		await expect.poll(() => instance.lastFrame()).not.toContain('Remote 15');
+		expect(instance.lastFrame()).toContain('> Remote 18');
+		instance.stdin.write('\u001b[B');
+		instance.stdin.write('\r');
+		await waitForFrame(instance.frames, /Finished/u);
+		expect(answers).toEqual(['private-id-17']);
+		expect(instance.frames.join('')).not.toContain('private-id');
+	});
+
+	it('filters visible labels only, never accepts an empty result and resets before the next question', async () => {
+		const options = [
+			{label: 'Production', value: 'staging-id'},
+			{label: 'Staging east', value: 'first'},
+			{label: 'Staging west', value: 'second'},
+		];
+		const answers: string[] = [];
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					answers.push(await ui.select('First remote', options));
+					answers.push(await ui.select('Second remote', options));
+					ui.success('Finished');
+				}}
+			/>,
+		);
+		await waitForInputFrame(instance, /First remote/u);
+		instance.stdin.write('StAGing');
+		const matches = await waitForInputFrame(instance, /> Staging east/u);
+		expect(matches).toContain('1 of 2');
+		expect(matches).not.toContain('Production');
+		instance.stdin.write('-id');
+		const empty = await waitForInputFrame(instance, /No matches/u);
+		expect(empty).toContain('Ctrl+U');
+		expect(empty).toContain('Backspace');
+		instance.stdin.write('\r');
+		instance.stdin.write('\u0015');
+		await waitForInputFrame(instance, /> Production/u);
+		expect(answers).toEqual([]);
+		instance.stdin.write('\u001b[200~wEst!\u001b[201~');
+		await waitForInputFrame(instance, /No matches/u);
+		instance.stdin.write('\u007f');
+		await waitForInputFrame(instance, /> Staging west/u);
+		instance.stdin.write('\r');
+		const next = await waitForInputFrame(instance, /Second remote/u);
+		expect(next).toContain('> Production');
+		expect(next).not.toContain('wEst');
+		expect(answers).toEqual(['second']);
+		instance.stdin.write('\r');
+		await waitForFrame(instance.frames, /Finished/u);
+		expect(answers).toEqual(['second', 'staging-id']);
+	});
+
+	it('cancels while filtering without accepting an option or retaining the query', async () => {
+		const answers: string[] = [];
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					answers.push(await ui.select('Choose a file', [{label: 'config', value: 'id'}]));
+				}}
+			/>,
+		);
+		await waitForInputFrame(instance, /Choose a file/u);
+		instance.stdin.write('fixture-query');
+		await waitForInputFrame(instance, /fixture-query/u);
+		instance.stdin.write('\u001b');
+		expect(await waitForFrame(instance.frames, /Cancelled/u)).not.toContain('fixture-query');
+		expect(answers).toEqual([]);
+	});
+
+	it.each(['\u0019', '\u001by', '\u001b[200~Y\u001b[201~', '\u001b[121;1:3u', '\u001b[121;1:2u'])(
+		'does not authorize changes with modified, pasted, repeated or released Y (%j)',
+		async key => {
+			const answers: boolean[] = [];
+			const instance = render(
+				<WorkflowApp
+					interactive
+					workflow={async ui => {
+						answers.push(await ui.confirm('Apply to this project?', 'Apply changes'));
+						ui.success('Finished');
+					}}
+				/>,
+			);
+			const frame = await waitForInputFrame(instance, /Apply to this project/u);
+			expect(frame).toContain('Apply changes');
+			instance.stdin.write(key);
+			await new Promise<void>(resolve => setImmediate(resolve));
+			instance.stdin.write('n');
+			await waitForFrame(instance.frames, /Finished/u);
+			expect(answers).toEqual([false]);
+		},
+	);
+
+	it.each(['confirm', 'select', 'text'] as const)(
+		'ignores queued input until the new %s review reaches stdout',
+		async kind => {
+			const answers: (boolean | string)[] = [];
+			const instance = render(
+				<WorkflowApp
+					interactive
+					workflow={async ui => {
+						answers.push(await ui.text('Enter a title'));
+						ui.info('Only this file will change.');
+						answers.push(
+							kind === 'confirm'
+								? await ui.confirm('Second review')
+								: kind === 'text'
+									? await ui.text('Second review', 'preset')
+									: await ui.select('Second review', [{label: 'Option', value: 'selected'}]),
+						);
+						ui.success('Finished');
+					}}
+				/>,
+			);
+			await waitForInputFrame(instance, /Enter a title/u);
+			// A real writable can queue the entire review behind an earlier write.
+			const write = instance.stdout.write;
+			let release!: () => void;
+			const hold = new Promise<void>(resolve => {
+				release = resolve;
+			});
+			let queued = false;
+			const output = new Writable({
+				write(chunk: Buffer, _encoding, done) {
+					const frame = chunk.toString();
+					const emit = () => {
+						if (frame) write(frame);
+						done();
+					};
+					if (frame.includes('Second review')) {
+						queued = true;
+						void hold.then(emit);
+					} else emit();
+				},
+			});
+			Object.assign(instance.stdout, {writableLength: 0, write: output.write.bind(output)});
+			instance.stdin.write('first');
+			instance.stdin.write('\r');
+			try {
+				await expect.poll(() => queued).toBe(true);
+				expect(instance.frames.join('\n')).not.toContain('Second review');
+				instance.stdin.write(kind === 'confirm' ? 'y' : '\r');
+				await new Promise<void>(resolve => setImmediate(resolve));
+				expect(answers).toEqual(['first']);
+			} finally {
+				release();
+			}
+			const frame = await waitForInputFrame(instance, /Second review/u);
+			expect(frame).toContain('Only this file will change.');
+			instance.stdin.write(kind === 'confirm' ? 'Y' : '\r');
+			await waitForFrame(instance.frames, /Finished/u);
+			expect(answers).toEqual(['first', kind === 'confirm' ? true : kind === 'text' ? 'preset' : 'selected']);
+		},
+	);
+
+	it('requires a fresh Space after consecutive approvals and never reuses a repeated or pasted answer', async () => {
+		const answers: (boolean | string)[] = [];
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					answers.push(await ui.confirm('Change the first file?'));
+					answers.push(await ui.confirm('Change the second file?', 'Replace file'));
+					answers.push(await ui.confirm('Change the third file?'));
+					answers.push(await ui.text('Edit another file', 'other'));
+					answers.push(await ui.confirm('Change that file?'));
+					ui.success('Finished');
+				}}
+			/>,
+		);
+		await waitForInputFrame(instance, /Change the first/u);
+		instance.stdin.write('y');
+		instance.stdin.write('y');
+		const second = await waitForInputFrame(instance, /Change the second/u);
+		expect(second).toContain('Replace file');
+		for (const input of [
+			'y',
+			'Y',
+			'\u001b[200~ \u001b[201~',
+			'\u001b[32;1u',
+			'\u001b[97;1;32u',
+			'\u001b[32;1:2u',
+			'\u001b[32;1:3u',
+			'\u001b ',
+			' y',
+		]) {
+			instance.stdin.write(input);
+			instance.stdin.write('y');
+			await new Promise<void>(resolve => setImmediate(resolve));
+			expect(answers).toEqual([true]);
+		}
+		expect(second).toContain('Space then Y');
+		instance.stdin.write(' ');
+		await waitForInputFrame(instance, /\nY for Replace file/u);
+		instance.stdin.write('Y');
+		const third = await waitForInputFrame(instance, /Change the third/u);
+		expect(third).toContain('Space then Y');
+		instance.stdin.write('\r');
+		await waitForInputFrame(instance, /Edit another file/u);
+		instance.stdin.write('\r');
+		const final = await waitForInputFrame(instance, /Change that file/u);
+		expect(final).not.toContain('Space then Y');
+		instance.stdin.write('y');
+		await waitForFrame(instance.frames, /Finished/u);
+		expect(answers).toEqual([true, true, false, 'other', true]);
+	});
+
+	it('accepts N before arming, and a new selection separates independent approvals', async () => {
+		const answers: (boolean | string)[] = [];
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					answers.push(await ui.confirm('First change?'));
+					answers.push(await ui.select('Choose another project', [{label: 'New project', value: 'new'}]));
+					answers.push(await ui.confirm('Apply here?'));
+					answers.push(await ui.confirm('Apply to the next project?'));
+					ui.success('Finished');
+				}}
+			/>,
+		);
+		await waitForInputFrame(instance, /First change/u);
+		instance.stdin.write('y');
+		await waitForInputFrame(instance, /Choose another project/u);
+		instance.stdin.write('\r');
+		const independent = await waitForInputFrame(instance, /Apply here/u);
+		expect(independent).not.toContain('Space then Y');
+		instance.stdin.write('y');
+		const final = await waitForInputFrame(instance, /Apply to the next project/u);
+		expect(final).toContain('Space then Y');
+		instance.stdin.write('N');
+		await waitForFrame(instance.frames, /Finished/u);
+		expect(answers).toEqual([true, 'new', true, false]);
+	});
+
+	it('edits a prefilled path by grapheme, deletes forward and keeps examples out of cleared answers', async () => {
+		const answers: string[] = [];
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					answers.push(await ui.text('Edit path', 'sample', {initial: '🗝e\u0301/name'}));
+					answers.push(await ui.text('Replace path', 'old/path'));
+					answers.push(await ui.text('Clear name', 'Example', {initial: 'Example name'}));
+					ui.success('Finished');
+				}}
+			/>,
+		);
+		const first = await waitForInputFrame(instance, /Edit path/u);
+		expect(first).toMatch(/Ctrl\+U/u);
+		expect(first).toMatch(/Home.*End/u);
+		instance.stdin.write('\u001b[H');
+		instance.stdin.write('\u007f');
+		instance.stdin.write('\u001b[C');
+		instance.stdin.write('\u001b[3~');
+		instance.stdin.write('\u007f');
+		instance.stdin.write('base');
+		instance.stdin.write('\u001b[F');
+		instance.stdin.write('\u001b[D');
+		instance.stdin.write('!');
+		await waitForInputFrame(instance, /base\/nam!e/u);
+		instance.stdin.write('\r');
+		await waitForInputFrame(instance, /Replace path/u);
+		instance.stdin.write('\u0015');
+		instance.stdin.write('\u001b[200~  ~/new folder  \u001b[201~');
+		instance.stdin.write('\r');
+		await waitForInputFrame(instance, /Clear name/u);
+		instance.stdin.write('\u0015');
+		instance.stdin.write('\r');
+		await waitForFrame(instance.frames, /Finished/u);
+		expect(answers).toEqual(['base/nam!e', '  ~/new folder  ', '']);
+	});
+
+	it('rejects multiline or control-sequence pastes as a whole without submitting or changing the default', async () => {
+		const answers: (string | boolean)[] = [];
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					answers.push(await ui.text('Edit path', 'safe'));
+					answers.push(await ui.confirm('Continue?'));
+					ui.success('Finished');
+				}}
+			/>,
+		);
+		await waitForInputFrame(instance, /Edit path/u);
+		instance.stdin.write('\u001b[200~unwanted\r\ny\u001b[201~');
+		await waitForInputFrame(instance, /single line/iu);
+		expect(answers).toEqual([]);
+		instance.stdin.write('\u001b[200~unsafe\u001b[2J\u001b[201~');
+		instance.stdin.write('\r');
+		await waitForInputFrame(instance, /Continue\?/u);
+		instance.stdin.write('\r');
+		await waitForFrame(instance.frames, /Finished/u);
+		expect(answers).toEqual(['safe', false]);
+		expect(instance.frames.join('')).not.toMatch(/unwanted|unsafe/u);
+		expect(instance.frames.join('')).not.toContain('\u001b[2J');
+	});
+
+	it('keeps control sequences and reversed text out of the display while returning the exact selected value', async () => {
+		const answers: string[] = [];
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					ui.warn('First line\nSecond line\u202e');
+					answers.push(
+						await ui.select('Choose\u001b[2J', [
+							{label: 'file\nfake', detail: 'detail\u2028end', value: 'real\nvalue'},
+						]),
+					);
+					ui.success('Finished');
+				}}
+			/>,
+		);
+		const frame = await waitForInputFrame(instance, /Choose/u);
+		expect(frame).toContain('First line\nSecond line');
+		expect(frame).toMatch(/file.+fake/u);
+		expect(frame).toMatch(/detail.+end/u);
+		expect(frame).not.toMatch(/\u202e|\u2028|real\nvalue/u);
+		expect(frame).not.toContain('\u001b[2J');
+		instance.stdin.write('\r');
+		await waitForFrame(instance.frames, /Finished/u);
+		expect(answers).toEqual(['real\nvalue']);
+	});
+
+	it.each(['end', 'close', 'error', 'Ctrl+D'])('discards a pending answer when input ends with %s', async event => {
+		const answers: string[] = [];
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					answers.push(await ui.text('Edit path', 'original'));
+				}}
+			/>,
+		);
+		await waitForInputFrame(instance, /Edit path/u);
+		if (event === 'Ctrl+D') instance.stdin.write('\u0004');
+		else if (event === 'error') instance.stdin.emit('error', new Error('private stream detail'));
+		else instance.stdin.emit(event);
+		const frame = await waitForFrame(instance.frames, /Cancelled/u);
+		expect(frame).not.toContain('private stream detail');
+		expect(answers).toEqual([]);
+		await expect.poll(() => instance.stdin.listenerCount('close')).toBe(0);
+	});
+
+	it.each(['stderr', 'stdout'] as const)('keeps the hidden prompt off a redirected %s stream', async stream => {
+		const instance = renderRawTerminal(async ui => {
+			await ui.secret!('Do not show this prompt');
+		});
+		Object.assign(instance[stream], {isTTY: false});
+		await waitForFrame(instance.frames, /REPO_LIB_KEY_FILE/u);
+		expect(instance.frames.join('')).not.toContain('Do not show this prompt');
+	});
+
+	it('keeps the cursor on a complete character when an edit joins two Unicode symbols', async () => {
+		const answers: string[] = [];
+		const instance = render(
+			<WorkflowApp
+				interactive
+				workflow={async ui => {
+					answers.push(await ui.text('Edit name', '🇧-file'));
+					ui.success('Finished');
+				}}
+			/>,
+		);
+		await waitForInputFrame(instance, /Edit name/u);
+		instance.stdin.write('\u0001');
+		instance.stdin.write('🇦');
+		instance.stdin.write('\u007f');
+		instance.stdin.write('\u0005');
+		instance.stdin.write('2');
+		instance.stdin.write('\r');
+		await waitForFrame(instance.frames, /Finished/u);
+		expect(answers).toEqual(['-file2']);
 	});
 });

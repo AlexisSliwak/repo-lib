@@ -143,6 +143,7 @@ it('sets up the first encrypted workspace and permits quiet reads only while its
 	keys.clear();
 	expect(await inspect()).toMatchObject({status: 'failed', message: expect.stringMatching(/unlock/i)});
 	expect(prompts.map(item => item.kind)).toEqual(['select', 'text', 'text', 'confirm', 'secret', 'secret']);
+	expect(prompts.slice(-2)).toMatchObject([{minimumCharacters: 12}, {minimumCharacters: 12}]);
 	expect(fields).toEqual([sandbox.library, sandbox.worktree]);
 	expect(JSON.stringify(prompts)).not.toContain(phrase);
 	expect(await readFile(sandbox.configPath, 'utf8')).not.toContain(phrase);

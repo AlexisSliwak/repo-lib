@@ -36,6 +36,7 @@ async function main(args: readonly string[]): Promise<number> {
 		return 0;
 	}
 
+	let comparisonExit = 0;
 	const workflow = async (ui: WorkflowUi) => {
 		const core = await import('./core/workflows.js');
 		switch (command.name) {
@@ -58,9 +59,11 @@ async function main(args: readonly string[]): Promise<number> {
 				return core.listWorkflow(ui);
 			case 'status': {
 				const {statusReport, showStatus} = await import('./ui/status.js');
-				const {rows, profile} = await core.inspectProjectWorkflow(ui, {}, command.full);
-				const result = statusReport(rows, profile);
-				if (!command.json) showStatus(ui, result);
+				const {rows, profile} = await core.inspectProjectWorkflow(ui, {}, command.full, command.linked);
+				const selected = command.changed ? rows.filter(row => row.condition !== 'same') : rows;
+				const result = statusReport(selected, profile);
+				if (command.check && result.counts.same !== selected.length) comparisonExit = 3;
+				if (!command.json) showStatus(ui, result, rows, command.linked);
 				return result;
 			}
 			case 'profile':
@@ -72,16 +75,18 @@ async function main(args: readonly string[]): Promise<number> {
 	if (
 		command.name === 'list' ||
 		command.name === 'status' ||
-		(command.name === 'vault' && command.request.action === 'info') ||
+		(command.name === 'vault' && (command.request.action === 'info' || command.request.action === 'verify')) ||
 		(command.name === 'profile' && command.request.action === 'list') ||
 		(command.name === 'workspace' && command.request.action !== 'add' && command.request.action !== 'rename') ||
 		!interactive
 	) {
 		const {runLineWorkflow} = await import('./ui/line-workflow.js');
-		return runLineWorkflow(
+		const exitCode = await runLineWorkflow(
 			workflow,
 			command.name === 'status' && command.json ? 'json' : interactive ? 'color' : 'plain',
 		);
+		// Output failures and cancellation take precedence over a completed comparison.
+		return exitCode || comparisonExit;
 	}
 
 	const [{render}, {createElement}, {WorkflowApp}] = await Promise.all([

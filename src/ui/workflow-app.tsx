@@ -1,11 +1,11 @@
-import {ConfirmInput, Select, Spinner, TextInput} from '@inkjs/ui';
-import {Box, Text, useApp, useInput, usePaste, useStdin} from 'ink';
-import React, {useEffect, useMemo, useRef, useState} from 'react';
+import {Spinner} from '@inkjs/ui';
+import {Box, Text, useApp, useInput, usePaste, useStdin, useStderr, useStdout, useWindowSize, type Key} from 'ink';
+import React, {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {workflowFailure} from './workflow-failure.js';
 import {CancelledError} from '../core/errors.js';
-import type {WorkflowUi} from '../core/workflows.js';
-import {editSecret} from './line-workflow.js';
-import {messageStyle, type MessageKind} from './message-style.js';
+import type {SelectOption, WorkflowUi} from '../core/workflows.js';
+import {editSecret, privateTerminalRequired} from './line-workflow.js';
+import {messageStyle, terminalText, type MessageKind} from './message-style.js';
 
 interface Message {
 	id: number;
@@ -23,17 +23,270 @@ export interface WorkflowAppProps {
 	interactive?: boolean;
 }
 
-function question(message: string, hint: string, input?: React.JSX.Element) {
+interface Question<T> {
+	message: string;
+	submit(value: T): void;
+	cancel(): void;
+}
+
+function question(message: string, hint: string, input?: React.JSX.Element, warning?: string) {
+	const guidance = hint + ' · Esc to cancel';
 	return (
 		<>
-			<Text bold>{message}</Text>
+			<Text bold>{terminalText(message, 'multiline')}</Text>
 			{input}
-			<Text color="gray">{hint} · Esc to cancel</Text>
+			{warning && <Text color="yellow">{warning}</Text>}
+			<Text aria-label={guidance.replace('↑ ↓', 'Up and down arrows').replace('← →', 'Left and right arrows')}>
+				{guidance}
+			</Text>
 		</>
 	);
 }
 
-function SecretInput({message, submit, cancel}: {message: string; submit(value: string): void; cancel(): void}) {
+// Ink can deliver several keystrokes before React paints. Enter must read the latest edit.
+function usePromptState<T>(initial: T) {
+	const [state, setState] = useState(initial);
+	const latest = useRef(initial);
+	const update = (next: T) => {
+		latest.current = next;
+		setState(next);
+	};
+	return {state, latest, update};
+}
+
+function usePromptInput(cancel: () => void, handle: (input: string, key: Key) => void, paste?: (text: string) => void) {
+	const {waitUntilRenderFlush} = useApp();
+	const {stdout} = useStdout();
+	const flushed = useRef(false);
+	const [ready, setReady] = useState(false);
+	const [warning, setWarning] = useState('');
+	const invalid = (text: string) => {
+		if (!/[\p{Cc}\p{Zl}\p{Zp}]/u.test(text)) return false;
+		setWarning('Ignored input. Use a single line without control characters.');
+		return true;
+	};
+	useInput((input, key) => {
+		if (!flushed.current || key.eventType === 'release' || key.meta || key.hyper || key.super || key.escape || key.tab)
+			return;
+		if (key.return && key.eventType === 'repeat') return;
+		if (!key.return && invalid(input)) return;
+		setWarning('');
+		handle(input, key);
+	});
+	usePaste(text => {
+		if (!flushed.current) return;
+		if (!paste) {
+			setWarning('Paste ignored. Press a key to answer.');
+			return;
+		}
+		if (invalid(text)) return;
+		setWarning('');
+		paste(text);
+	});
+	// Install bracketed paste handling first. Ink may throttle the frame long
+	// after the React commit, so ignore typeahead until stdout receives this prompt.
+	useEffect(() => setReady(true), []);
+	useLayoutEffect(() => {
+		if (!ready) return;
+		let active = true;
+		void waitUntilRenderFlush().then(
+			() => {
+				if (!active) return;
+				if (stdout.destroyed || stdout.writableEnded || stdout.writable === false) cancel();
+				else flushed.current = true;
+			},
+			() => {
+				if (active) cancel();
+			},
+		);
+		return () => {
+			active = false;
+			flushed.current = false;
+		};
+	}, [ready, waitUntilRenderFlush, stdout, cancel]);
+	return {ready, warning};
+}
+
+const graphemes = new Intl.Segmenter();
+function previousCharacter(value: string, cursor: number) {
+	return graphemes.segment(value).containing(cursor - 1)?.index ?? 0;
+}
+
+function SelectInput({message, options, submit, cancel}: Question<string> & {options: readonly SelectOption[]}) {
+	const {rows} = useWindowSize();
+	// Leave room for the question, the focused option's description and shortcuts.
+	const page = Math.max(1, Math.min(7, rows - 9));
+	const {state, latest, update} = usePromptState({query: '', matches: options, index: 0});
+	// Only index displayed labels, lazily and for this prompt's lifetime.
+	const searchLabels = useRef<string[]>([]);
+	const filter = (query: string) => {
+		const needle = terminalText(query).normalize().toLowerCase();
+		const matches = needle
+			? options.filter((option, index) => {
+					const label = (searchLabels.current[index] ??= terminalText(option.label).normalize().toLowerCase());
+					return label.includes(needle);
+				})
+			: options;
+		update({query, matches, index: 0});
+	};
+	const append = (text: string) => filter(latest.current.query + text);
+	const {ready, warning} = usePromptInput(
+		cancel,
+		(input, key) => {
+			const {query, matches, index} = latest.current;
+			const move = (next: number) => {
+				const position = Math.max(0, Math.min(next, matches.length - 1));
+				if (position !== index) update({query, matches, index: position});
+			};
+			if (key.ctrl) {
+				if (input === 'u' && query) filter('');
+			} else if (key.return) {
+				const selected = matches[index];
+				if (selected) submit(selected.value);
+			} else if (key.upArrow) move(index - 1);
+			else if (key.downArrow) move(index + 1);
+			else if (key.pageUp) move(index - page);
+			else if (key.pageDown) move(index + page);
+			else if (key.home) move(0);
+			else if (key.end) move(matches.length - 1);
+			else if (key.backspace && query) filter(query.slice(0, previousCharacter(query, query.length)));
+			else if (input) append(input);
+		},
+		append,
+	);
+	if (!ready) return null;
+	const {index, matches, query} = state;
+	const start = Math.max(0, Math.min(index - Math.floor(page / 2), matches.length - page));
+	const selected = matches[index];
+	const hint = selected
+		? '↑ ↓ move · ' + (query ? 'Ctrl+U clear' : 'Type to filter') + ' · Enter to choose'
+		: query
+			? 'Backspace to edit · Ctrl+U to clear'
+			: 'No options available';
+	return question(
+		message,
+		hint,
+		<>
+			<Text>
+				{query && 'Filter “' + terminalText(query) + '” · '}
+				{selected ? index + 1 + ' of ' + matches.length : 'No matches'}
+				{query && ' (' + options.length + ' total)'}
+			</Text>
+			{matches.slice(start, start + page).map((option, offset) => {
+				const focused = start + offset === index;
+				const label = terminalText(option.label);
+				return (
+					<Text
+						key={start + offset}
+						bold={focused}
+						wrap={focused ? 'wrap' : 'truncate-middle'}
+						aria-label={focused ? 'Selected ' + label : label}
+					>
+						{focused ? '> ' : '  '}
+						{label}
+					</Text>
+				);
+			})}
+			{selected?.detail && <Text color="cyan">{terminalText(selected.detail)}</Text>}
+			{matches.length > page && <Text>PgUp/PgDn page · Home/End jump</Text>}
+		</>,
+		warning,
+	);
+}
+
+function TextInput({
+	message,
+	initial,
+	example,
+	detail,
+	submit,
+	cancel,
+}: Question<string> & {
+	initial: string;
+	example: string;
+	detail: string;
+}) {
+	const {state, latest, update} = usePromptState({value: initial, cursor: initial.length});
+	const edit = (value: string, cursor: number) => {
+		// Joining the two sides can create a single grapheme across the old boundary.
+		const joined = graphemes.segment(value).containing(cursor);
+		if (joined && joined.index < cursor) cursor = joined.index + joined.segment.length;
+		update({value, cursor});
+	};
+	const insert = (text: string) => {
+		const {value, cursor} = latest.current;
+		edit(value.slice(0, cursor) + text + value.slice(cursor), cursor + text.length);
+	};
+	const {ready, warning} = usePromptInput(
+		cancel,
+		(input, key) => {
+			const {value, cursor} = latest.current;
+			if (key.ctrl && input === 'u') update({value: '', cursor: 0});
+			else if (key.home || (key.ctrl && input === 'a')) update({value, cursor: 0});
+			else if (key.end || (key.ctrl && input === 'e')) update({value, cursor: value.length});
+			else if (key.ctrl) return;
+			else if (key.return) submit(value);
+			else if (key.leftArrow || key.backspace) {
+				const previous = previousCharacter(value, cursor);
+				if (key.backspace) edit(value.slice(0, previous) + value.slice(cursor), previous);
+				else update({value, cursor: previous});
+			} else if (key.rightArrow || key.delete) {
+				const next = cursor + (graphemes.segment(value).containing(cursor)?.segment.length ?? 0);
+				if (key.delete) edit(value.slice(0, cursor) + value.slice(next), cursor);
+				else update({value, cursor: next});
+			} else if (input) insert(input);
+		},
+		insert,
+	);
+	if (!ready) return null;
+	const {value, cursor} = state;
+	const character = graphemes.segment(value).containing(cursor)?.segment ?? '';
+	return question(
+		message,
+		'← → edit · Home/End jump · Ctrl+U clear · Enter to submit',
+		<>
+			{detail && <Text>{terminalText(detail)}</Text>}
+			<Text>
+				<Text aria-hidden color="cyan">
+					{'> '}
+				</Text>
+				{terminalText(value.slice(0, cursor))}
+				<Text inverse>{terminalText(character) || ' '}</Text>
+				{terminalText(value.slice(cursor + character.length))}
+				{!value && example && <Text dimColor>{'Example · ' + terminalText(example)}</Text>}
+			</Text>
+		</>,
+		warning,
+	);
+}
+
+function Confirmation({
+	message,
+	acceptLabel,
+	submit,
+	cancel,
+	consecutive,
+}: Question<boolean> & {acceptLabel: string; consecutive: boolean}) {
+	// A held Y looks exactly like fresh keystrokes in ordinary terminals.
+	const [needsSpace, setNeedsSpace] = useState(consecutive);
+	const {ready, warning} = usePromptInput(cancel, (input, key) => {
+		if (key.ctrl || key.eventType === 'repeat') return;
+		if (key.return || input === 'n' || input === 'N') submit(false);
+		else if (needsSpace) {
+			if (input === ' ' && !key.shift && key.eventType === undefined) setNeedsSpace(false);
+		} else if (input === 'y' || input === 'Y') submit(true);
+	});
+	return ready
+		? question(
+				message,
+				(needsSpace ? 'Space then Y for ' : 'Y for ') + terminalText(acceptLabel) + ' · N or Enter for No',
+				undefined,
+				warning,
+			)
+		: null;
+}
+
+function SecretInput({message, submit, cancel}: Question<string>) {
 	const {stdin} = useStdin();
 	const [ready, setReady] = useState(false);
 	const characters = useRef<string[]>([]);
@@ -46,6 +299,7 @@ function SecretInput({message, submit, cancel}: {message: string; submit(value: 
 		}
 	};
 	useInput((input, key) => {
+		if (key.eventType === 'release') return;
 		if (key.ctrl || key.escape || key.meta || key.tab) cancel();
 		else if (key.return) accept('\r');
 		else if (key.backspace) accept('\b');
@@ -61,16 +315,10 @@ function SecretInput({message, submit, cancel}: {message: string; submit(value: 
 			cancel();
 			return;
 		}
-		stdin.on('end', cancel);
-		stdin.on('close', cancel);
-		stdin.on('error', cancel);
 		// Ink attaches input handlers after the first frame. A paste can arrive as soon as the prompt appears.
 		setReady(true);
 		return () => {
 			characters.current.length = 0;
-			stdin.off('end', cancel);
-			stdin.off('close', cancel);
-			stdin.off('error', cancel);
 		};
 	}, [stdin, cancel]);
 	return ready ? question(message, 'Input hidden · Enter to submit') : null;
@@ -78,25 +326,46 @@ function SecretInput({message, submit, cancel}: {message: string; submit(value: 
 
 export function WorkflowApp({
 	workflow,
-	interactive = Boolean(process.stdin.isTTY),
+	interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY),
 }: WorkflowAppProps): React.JSX.Element {
 	const {exit} = useApp();
+	const {stdin} = useStdin();
+	const {stdout} = useStdout();
+	const {stderr} = useStderr();
 	const [messages, setMessages] = useState<Message[]>([]);
 	const [prompt, setPrompt] = useState<Prompt>();
 	const [busyLabel, setBusyLabel] = useState<string>();
 	const [finishedCode, setFinishedCode] = useState<number>();
+	const [cancelling, setCancelling] = useState(false);
 	const sequence = useRef(0);
 	const pendingMessages = useRef<Message[]>([]);
 	const started = useRef(false);
+	const pendingPrompt = useRef<number | undefined>(undefined);
+	const previousApproval = useRef(false);
 	const cancellation = useRef(new AbortController());
-	const cancel = (): void => {
+	const cancel = useCallback(() => {
+		if (cancellation.current.signal.aborted) return;
 		cancellation.current.abort(new CancelledError('Cancelled; any completed changes remain.'));
+		pendingPrompt.current = undefined;
+		setCancelling(true);
 		setPrompt(undefined);
-	};
+	}, []);
+
+	useEffect(() => {
+		if (!interactive || finishedCode !== undefined) return;
+		stdin.on('end', cancel);
+		stdin.on('close', cancel);
+		stdin.on('error', cancel);
+		return () => {
+			stdin.off('end', cancel);
+			stdin.off('close', cancel);
+			stdin.off('error', cancel);
+		};
+	}, [cancel, finishedCode, interactive, stdin]);
 
 	const append = (kind: MessageKind, text: string): void => {
 		const pending = pendingMessages.current;
-		pending.push({id: sequence.current++, kind, text});
+		pending.push({id: sequence.current++, kind, text: terminalText(text, 'multiline')});
 		if (pending.length !== 1) return;
 		// Previews can emit a synchronous burst. Merge it once instead of copying the
 		// growing message history for every file, while retaining every message.
@@ -112,49 +381,52 @@ export function WorkflowApp({
 		if (!interactive) throw new Error('This command requires an interactive terminal for input.');
 		return new Promise<T>((resolve, reject) => {
 			// Cancellation owns the pending promise even before its prompt renders.
+			const id = sequence.current++;
+			pendingPrompt.current = id;
 			const onAbort = (): void => reject(signal.reason);
 			signal.addEventListener('abort', onAbort, {once: true});
 			const answer = (value: T): void => {
+				if (pendingPrompt.current !== id) return;
+				pendingPrompt.current = undefined;
+				previousApproval.current = value === true;
 				signal.removeEventListener('abort', onAbort);
 				setPrompt(undefined);
 				resolve(value);
 			};
-			setPrompt({id: sequence.current++, input: input(answer)});
+			setPrompt({id, input: input(answer)});
 		});
 	};
 
 	const ui = useMemo<WorkflowUi>(
 		() => ({
 			signal: cancellation.current.signal,
-			secret: message => ask<string>(answer => <SecretInput message={message} submit={answer} cancel={cancel} />),
+			secret: async message => {
+				if (!stdin.isTTY || !stdout.isTTY || !stderr.isTTY) throw new Error(privateTerminalRequired);
+				return ask<string>(answer => <SecretInput message={message} submit={answer} cancel={cancel} />);
+			},
 			text: (message, placeholder, field) =>
-				ask<string>(answer =>
-					question(
-						message,
-						field?.detail ? field.detail + ' · Enter to submit' : 'Enter to submit',
-						<TextInput
-							defaultValue={field?.initial ?? placeholder ?? ''}
-							placeholder={field?.initial !== undefined ? (placeholder ?? '') : ''}
-							onSubmit={answer}
-						/>,
-					),
-				),
+				ask<string>(answer => (
+					<TextInput
+						message={message}
+						initial={field?.initial ?? placeholder ?? ''}
+						example={field?.initial !== undefined ? (placeholder ?? '') : ''}
+						detail={field?.detail ?? ''}
+						cancel={cancel}
+						submit={answer}
+					/>
+				)),
 			select: (message, options) =>
-				ask<string>(answer =>
-					question(
-						message,
-						'↑ ↓ to move · Enter to choose',
-						<Select options={[...options]} visibleOptionCount={Math.min(7, options.length)} onChange={answer} />,
-					),
-				),
+				ask<string>(answer => <SelectInput message={message} options={options} submit={answer} cancel={cancel} />),
 			confirm: (message, acceptLabel) =>
-				ask<boolean>(answer =>
-					question(
-						message,
-						`Y for ${acceptLabel ?? 'Yes'} · Enter for No`,
-						<ConfirmInput defaultChoice="cancel" onConfirm={() => answer(true)} onCancel={() => answer(false)} />,
-					),
-				),
+				ask<boolean>(answer => (
+					<Confirmation
+						message={message}
+						acceptLabel={acceptLabel ?? 'Yes'}
+						submit={answer}
+						cancel={cancel}
+						consecutive={previousApproval.current}
+					/>
+				)),
 			info: message => append('info', message),
 			warn: message => append('warning', message),
 			success: message => append('success', message),
@@ -171,7 +443,7 @@ export function WorkflowApp({
 				}
 			},
 		}),
-		[interactive],
+		[cancel, interactive, stdin, stdout, stderr],
 	);
 
 	useEffect(() => {
@@ -208,7 +480,9 @@ export function WorkflowApp({
 
 	useInput(
 		(input, key) => {
-			if ((key.ctrl && input === 'c') || (key.escape && prompt)) cancel();
+			if (key.eventType === 'release') return;
+			const endPrompt = key.escape || (key.ctrl && input === 'd');
+			if ((key.ctrl && input === 'c') || (endPrompt && pendingPrompt.current !== undefined)) cancel();
 		},
 		{isActive: interactive && finishedCode === undefined},
 	);
@@ -226,7 +500,14 @@ export function WorkflowApp({
 					</Text>
 				);
 			})}
-			{busyLabel === undefined ? null : <Spinner label={busyLabel} />}
+			{cancelling && finishedCode === undefined ? (
+				<Text color="yellow">Cancelling… Waiting for the current step to finish.</Text>
+			) : busyLabel === undefined ? null : (
+				<>
+					<Spinner label={terminalText(busyLabel)} />
+					{interactive && !prompt && <Text>Ctrl+C to cancel</Text>}
+				</>
+			)}
 			{prompt === undefined ? null : (
 				<Box key={prompt.id} flexDirection="column" marginTop={1}>
 					{prompt.input}

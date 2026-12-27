@@ -8,6 +8,7 @@ vi.mock('../src/ui/workflow-app.js', () => ({WorkflowApp: () => null}));
 vi.mock('../src/core/workflows.js', async importOriginal => ({
 	...(await importOriginal<typeof import('../src/core/workflows.js')>()),
 	initWorkflow: async (ui: WorkflowUi) => ui.confirm('Continue?'),
+	vaultWorkflow: async (ui: WorkflowUi) => ui.success('Vault verified'),
 	workspaceWorkflow: async (ui: WorkflowUi) => ui.success('Workspace updated'),
 	inspectProjectWorkflow: async () => ({rows: [], profile: {current: 'Shared', overrides: []}}),
 	listWorkflow: async (ui: WorkflowUi) => {
@@ -75,6 +76,7 @@ it.each([
 	['recover'],
 	['share', '.env'],
 	['join', '.env'],
+	['join', '--pick'],
 	['sync'],
 	['sync', '.env'],
 	['detach', '.env'],
@@ -87,6 +89,12 @@ it.each([
 it('uses plain JSON with no prompt or color even on an interactive terminal', async () => {
 	const output = await run('status', true, true, '--json');
 	expect(JSON.parse(output)).toMatchObject({profile: 'Shared', files: []});
+	expect(render).not.toHaveBeenCalled();
+	expect(process.exitCode).toBe(0);
+});
+
+it('runs read-only vault verification directly even on a terminal', async () => {
+	expect(await run('vault', true, true, 'verify')).toContain('Vault verified');
 	expect(render).not.toHaveBeenCalled();
 	expect(process.exitCode).toBe(0);
 });

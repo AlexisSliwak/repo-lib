@@ -159,7 +159,7 @@ it('keeps the vault open through a real Git comparison without including credent
 	expect(await readFile(box.configPath)).toEqual(before);
 });
 
-it.each([['status', '--json'], ['list'], ['vault', 'info']])(
+it.each([['status', '--json'], ['list'], ['vault', 'info'], ['vault', 'verify']])(
 	'unlocks %s with no echo, preserves split Unicode and restores the terminal',
 	async (...args) => {
 		const {stdin, stdout, stderr, run, waitForPrompt} = terminal();
@@ -179,7 +179,7 @@ it.each([['status', '--json'], ['list'], ['vault', 'info']])(
 		expect(stdout.join('')).not.toContain('Unlock vault');
 		if (args[0] === 'status') expect(JSON.parse(stdout.join(''))).toMatchObject({profile: 'Shared', files: []});
 		else if (args[0] === 'list') expect(stdout.join('')).toContain('saved-file');
-		else expect(requests).toEqual([{action: 'info'}]);
+		else expect(requests).toEqual([{action: args[1]}]);
 	},
 );
 

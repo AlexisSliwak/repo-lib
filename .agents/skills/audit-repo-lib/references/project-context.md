@@ -27,13 +27,24 @@ either checkout? Check rejection even if the bytes change back.
   private views before sharing, after one explicit join, after an update
   and after detach or cleanup. Check project boundaries, independent profile
   overrides and restore addresses. No join replaces a private slot.
+- Run `vault verify` with a damaged or missing encrypted chunk, cancellation
+  and a competing publication. Check that only the active member’s files,
+  profiles and addresses contribute to totals. Assert no changes to the
+  checkout, Git index or saved revision. Follow `vault join --pick` through
+  the terminal and desktop. Filter out a choice, then cancel or select
+  another file. With a new checkout, check empty offers, redirected input and
+  cancellation before registration. Verify unchanged settings and revision.
+  Review registration and its restore address before the separate file link.
+  Approval must name the exact path and leave the checkout alone.
 - Check `src/core/linked-files.ts` against the [linked sync model](../../../../verification/linked-sync.smt2).
   Exercise `vault sync` from independent configurations. Compare missing,
   matching, diverged and unknown files, active overrides and unchecked
   selections. Never copy a peer's last match or write into its checkout.
   In `tests/desktop/workspaces.mjs`, check both preview directions,
   stale edits and fresh approvals. Fail a commit after a native restore
-  and verify the warning, encrypted rollback and retry.
+  and verify the warning, encrypted rollback and retry for both linked sync
+  and ordinary Restore. Make an unrelated private override unsafe during
+  linked sync review and check both output streams for excluded paths.
 - Compare lock order, snapshot validation, revision freshness and publication
   in `src/core/vault-database.ts` with [the protocol](../../../../verification/vault-protocol.md).
   Use `tests/vault-process.test.ts` for independent writers, crash recovery
@@ -170,7 +181,7 @@ reported even when cancellation owns the exit code.
 | Traversal, replacement, pruning | `src/core/filesystem.ts`: `assertSafePath`, `walkRegularFiles`, `collectSelectedFiles`, `copyFileAtomic`, `removeTrackedLibraryPaths`, `crossesNestedGitWorktree` | Check source and destination ancestors from the root before inspecting descendants. A linked worktree ancestor must also block pruning. Check leaf types, configured and unregistered nested repositories, `.git` files/submodules/worktrees, reserved marker segments, links/junctions, and missing paths. Follow mutations outside the shared helper too (config, marker, init cleanup). Does a conflicting library directory produce a preserving error, and can replacement failure lose the old destination? Trace shared `src/core/atomic-file.ts` replacement failure and temporary-file cleanup and bounded temporary names for long valid payload names; distinguish per-file replacement from whole-command atomicity. Start with `tests/filesystem.test.ts` and workflow integration cases; use outside sentinel files in fixtures. |
 | Add and push eligibility | `src/core/workflows.ts`: `addWorkflow`, `pushWorkflow`; `src/core/git.ts`: `getTrackedFiles`, `getGitlinkPaths`, `getUntrackedNonIgnoredFiles` | Verify index entries include staged-new and missing-on-disk files. Explicit add accepts ignored regular files; add and push validate their full destination set and confirm differing library overwrites before copying; default push refreshes known payload and retains library-only files; `--all` discovers non-ignored additions and confirms before copying. Check that pruning waits for explicit approval and trace the side effects of `activeProject` before cancellation. Recheck nested boundaries in both worktree and library for known payload as well as discovered additions; the shared copy helper must reject nested Git destinations. Use `tests/git.test.ts` index cases and `tests/workflows.test.ts` add/push/cancel cases. |
 | Pull state sequence | `src/core/workflows.ts`: `pullWorkflow`; `src/core/git.ts`: `inspectPullPreflight`, `pullFastForward`; filesystem cleanup/overlay | Check clean tracked state (including dirty submodules despite ignore configuration, while ignoring untracked submodule payload), attached branch, upstream identity, concrete matching fetch URL, and fast-forward failure before payload overlay. Follow the fresh index read after Git, complete removal and overwrite preview, confirmation, revalidation, pruning, copy loop and terminal result. Does a newly tracked payload stay out of the overlay? Can a type conflict in an ancestor or a later copy failure leave earlier copies behind? Record partial state accurately rather than promising rollback. Use the detailed route below. |
-| CLI and observation | `src/cli.tsx`, `src/core/cli-args.ts`, `src/core/errors.ts`, `src/ui/workflow-app.tsx`: `WorkflowApp`; `listWorkflow` | Compare parsed commands/help with README, and exits 0/1/2/130 with actual process completion. Git subprocess statuses must map to public operational failure 1 through `exitCodeForError`; check `tests/errors.test.ts` and `tests/workflow-exit.test.tsx`. Follow prompt resolution/rejection, default cancel, non-TTY behavior, Ctrl-C during prompts versus busy operations, and final-frame/exit timing. Check stable list ordering, hidden metadata/nested projects, and whether returned skipped summaries reach users. Use `tests/cli-args.test.ts`, `tests/workflow-app.test.tsx`, workflow list tests, and package smoke checks. |
+| CLI and observation | `src/cli.tsx`, `src/core/cli-args.ts`, `src/core/errors.ts`, `src/ui/workflow-app.tsx`: `WorkflowApp`; `listWorkflow` | Compare parsed commands/help with README, and exits 0/1/2/3/130 with actual process completion. Git subprocess statuses must map to public operational failure 1 through `exitCodeForError`; check `tests/errors.test.ts` and `tests/workflow-exit.test.tsx`. Follow prompt resolution/rejection, default cancel, non-TTY behavior, Ctrl-C during prompts versus busy operations, and final-frame/exit timing. Check stable list ordering, hidden metadata/nested projects, and whether returned skipped summaries reach users. Use `tests/cli-args.test.ts`, `tests/workflow-app.test.tsx`, workflow list tests, and package smoke checks. |
 | Distribution and resource use | `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `tsconfig*.json`, `scripts/clean.mjs`, `scripts/verify-pack.mjs`, `.github/workflows/ci.yml`, `vitest.config.ts` | Verify compiled executable/metadata resolution and package allowlist exclude private data, audit output, and source-only skills. Check build cleanup boundaries and installed CLI smoke behavior. Measure only demonstrated concerns: bounded comparisons in `filesEqual`, bounded remote-discovery scheduling and subprocess closure, retained UI messages, Git output buffering and repository-identity freshness. Use synthetic sizes and repositories; do not infer a performance defect from code shape alone. |
 
 Each row can be investigated separately, but root safety and filesystem conclusions must be reconciled across all mutating workflows. Keep Git preflight, post-pull index refresh, cleanup, and overlay under one owner. A narrow UI audit still follows cancellation to the active workflow; a narrow filesystem audit follows callers' root assumptions.
@@ -609,11 +620,38 @@ inherited files, 32 MiB budget and full comparison against the desktop.
 Parse redirected JSON, including control characters in names. Distinguish a
 completed comparison with differences from a failed command. Verify errors
 stay on stderr and that no registration, fetch or payload writes occurred.
+Combine `--linked`, `--changed` and `--check`. Check a large private file
+before a linked one, a profile override, an empty result and a broken pipe.
+Counts must match reported rows. Only `--check` returns 3 for incomplete
+or differing files. The write error takes precedence.
+
+Use `tests/git-tracking.test.ts` and `tests/git-local-index.test.ts` for partial
+clones and sparse indexes with missing objects. Check for incomplete listings
+and unexpected fetches, including with a successful Git exit. Exercise missing
+commits and secondary fetch addresses in `tests/desktop-remotes.test.ts`. Compare
+the local counts shown by Repository settings with the live checks at Restore.
+An absent promised commit must stop preflight before any transport runs.
+Read remote and merge settings together. Exercise literal mixed-case branch
+names with punctuation, valueless keys, duplicates and similar siblings.
+Follow an inventory through `desktop/transfer-review.ts` and
+`tests/desktop/transfer-review.mjs`. Search across hidden and archived files,
+confirm a filtered transfer still includes every file, and cancel before
+creation. Cancel again while one encrypted file is streaming. Verify staged
+byte progress, ordered file completion and the absence of a published copy. Exercise cross-page preview navigation and same-page range selection
+in `tests/desktop/review.mjs`. Select and clear all pages, including filtered
+and grouped changes. Preserve individual linked conflict decisions. Switch
+profiles after a failed reload and check that search results disappear.
+Switch workspaces and verify activity paths and open previews disappear.
+Restart with a locked encrypted workspace. Check that a failed unlock stays
+private and a successful retry restores just the saved position.
+Delay output in `tests/workflow-app.test.tsx`, hold Y across confirmations,
+then approve the visible second review with Space and Y.
 
 `src/core/concurrency.ts` preserves order while bounding async work and draining
 started operations after failure/cancellation. Init scans four repositories at a
-time. `getRemotes` reads literal URLs together and resolves rewrites in groups of
-four (at most sixteen simultaneous Git children across init). `runGit` waits for close after errors, including abort,
+time. `getRemotes` reads literal URLs together. For rewrites, read raw and
+expanded URLs concurrently for up to two remotes per project (at most sixteen
+simultaneous Git children across init). `runGit` waits for close after errors, including abort,
 so returning cancellation does not leave started children running during cleanup.
 Use `tests/concurrency.test.ts` and `tests/git-remote-resources.test.ts` for real
 process counts, cancellation, failure, ordering, and initialization integration.
@@ -633,7 +671,7 @@ with names such as `--push` and `--all`. Exercise exact remote, branch and merge
 
 No telemetry is sent. Compare the desktop's in-memory activity with the bounded, local diagnostic log. Trace `DesktopStore.note` through storage, display, copy and confirmed clearing. Inject synthetic errors and malformed saved entries. Verify that raw text, paths, addresses, profile names and file contents cannot reach diagnostics or support links.
 
-Operational messages flow through `WorkflowUi`. Check the choice of `WorkflowApp` or `runLineWorkflow` against the actual stream flags and command. Passphrase prompts require private terminal streams. Exercise listings on encrypted and plaintext workspaces, and keep `status --json` non-interactive. Check that each filename is written once, a redirected confirmation exits with a visible error, and a closed output pipe reports to stderr after cleanup. Exercise the final write and cancellation with `tests/line-workflow.test.ts`. Both use the same workflow failure and cancellation status mapping. Usage and bootstrap errors go to stderr in `src/cli.tsx`. Check a narrow captured output with the installed CLI. Follow filesystem/Git exceptions through `errorMessage` and error classes. `GitCommandError` keeps subprocess buffers internal. Inject synthetic remote output and check safe recovery advice and exit status in the terminal and desktop. Exercise new marker creation with a credential-bearing URL through both entry points. Verify that credentials, private paths and payload stay out of diagnostics and exported evidence.
+Operational messages flow through `WorkflowUi`. Check the choice of `WorkflowApp` or `runLineWorkflow` against the actual stream flags and command. Passphrase prompts require private terminal streams. Exercise listings on encrypted and plaintext workspaces, and keep JSON stdout free of prompts. A private terminal can prompt on stderr for encrypted JSON. Redirected streams require a protected key file. Check that each filename is written once, a redirected confirmation exits with a visible error, and a closed output pipe reports to stderr after cleanup. Exercise the final write and cancellation with `tests/line-workflow.test.ts`. Both use the same workflow failure and cancellation status mapping. Usage and bootstrap errors go to stderr in `src/cli.tsx`. Check a narrow captured output with the installed CLI. Follow filesystem/Git exceptions through `errorMessage` and error classes. `GitCommandError` keeps subprocess buffers internal. Inject synthetic remote output and check safe recovery advice and exit status in the terminal and desktop. Exercise new marker creation with a credential-bearing URL through both entry points. Verify that credentials, private paths and payload stay out of diagnostics and exported evidence.
 
 Check busy-label cleanup in `finally`, duplicate workflow prevention, cancellation without an active prompt, and whether `WorkflowUi.signal` reaches Git pulls and filesystem checkpoints. Verify the final visible result corresponds to completed work; absent messages do not prove no files changed. FakeUi checks establish core decisions, while rendered frames and packaged process checks cover different boundaries. If interactive timing or another OS cannot be tested, name that gap.
 
@@ -643,7 +681,7 @@ Commands run from the repository root. Source of truth: package.json scripts, RE
 
 For focused evidence, select relevant existing test files through the test script, for example `pnpm test tests/workflows.test.ts tests/git.test.ts` or `pnpm test tests/filesystem.test.ts tests/config-projects.test.ts`. The script runs Vitest; these selections are identified commands, not prior execution evidence.
 
-`pnpm run check` runs the project gates from AGENTS.md and CI. It runs `pnpm run format:check`, `pnpm run lint`, `pnpm run typecheck`, `pnpm test`, `pnpm run coverage`, `pnpm run build`, `pnpm run pack:verify` and `pnpm run desktop:build`. Use the read-only formatting check during audits. Build recreates dist and prepack also builds. Package verification packs into a temporary directory, installs the tarball, and runs version, command help, status, workspace listing, profile, encrypted migration and reopen, locked JSON, skipped-file and non-interactive transfer checks with synthetic config. CI also runs `pnpm audit --audit-level high` on Ubuntu with Node 24. Inspect security overrides in pnpm-workspace.yaml and revalidate advisory reachability before calling an affected development package an exploitable application defect. Installation and dependency audits can need registry access even though Git workflow tests use local remotes. Report environmental failures separately from product defects.
+`pnpm run check` runs the project gates from AGENTS.md and CI. It runs `pnpm run format:check`, `pnpm run lint`, `pnpm run typecheck`, `pnpm test`, `pnpm run coverage`, `pnpm run build`, `pnpm run pack:verify` and `pnpm run desktop:build`. Use the read-only formatting check during audits. Build recreates dist and prepack also builds. Package verification packs into a temporary directory, installs the tarball, and runs version, command help, status, workspace listing, profile, encrypted migration, reopen and verification, filtered status and exit codes, locked JSON, skipped-file and non-interactive transfer checks with synthetic config. CI also runs `pnpm audit --audit-level high` on Ubuntu with Node 24. Inspect security overrides in pnpm-workspace.yaml and revalidate advisory reachability before calling an affected development package an exploitable application defect. Installation and dependency audits can need registry access even though Git workflow tests use local remotes. Report environmental failures separately from product defects.
 
 Trace the frozen install through `.github/actions/setup/action.yml` and CI. Verify
 that Windows, macOS and Linux x64/arm64 packaging waits for the complete test

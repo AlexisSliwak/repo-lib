@@ -182,7 +182,9 @@ library clients. An editor or Git process can still change the filesystem
 outside that protocol. Native replacements are atomic per file, with no
 transaction spanning a checkout and SQLite. Staging the outgoing changes
 first allows vault rollback. A later failure reports completed restores.
-A fresh review can record matching bytes without rewriting either file.
+The same reporting rule applies to ordinary Restore if the transaction
+recording a linked match fails after a checkout replacement. A fresh
+review can record matching bytes without rewriting either file.
 
 A missing linked checkout file uses [exclusive creation](../src/core/atomic-file.ts).
 [Node's link operation](https://nodejs.org/docs/latest-v22.x/api/fs.html#fspromiseslinkexistingpath-newpath)
@@ -218,12 +220,24 @@ The writer stays staged while waiting. It rechecks the database location,
 cancellation and approval on each retry. Staged operations never run twice.
 On exhaustion the caller rolls back. An uncertain commit is never retried.
 A new random revision and a freshly sealed envelope distinguish equal plaintexts.
-Readers use an authenticated manifest and immutable chunk IDs. A writer
+Encrypted transfers yield between chunks to process cancellation and lock
+events. Byte progress counts staged data. Only a successful commit publishes
+the new manifest. Readers use an authenticated manifest and immutable chunk IDs. A writer
 can retire a chunk while a reader is working. If a chunk is missing, the
 reader rechecks the sealed head. A newer head invalidates the review. A
 missing chunk under the same head fails authentication. Unauthenticated
 chunks always fail the read, and the final snapshot check rejects stale results.
 A permissible read does not pin a transaction during a user prompt.
+
+`vault verify` uses the same read protocol. It authenticates each distinct
+blob reachable from the active member, including archived profile files and
+restore addresses. It checks the workspace selection again, then returns
+through the session’s final freshness check before reporting totals.
+Verification does not reserve a writer or publish a new revision. A later
+publication can invalidate the result immediately. A successful check says
+nothing about another member’s private files, unreferenced storage or the
+checkout. The [workflow tests](../tests/vault-workflows.test.ts) cover
+damaged data, cancellation and a concurrent commit during verification.
 
 - A worktree joins a path only through an explicit membership change.
   A base update replaces exactly the references in that group. Other

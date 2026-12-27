@@ -1,11 +1,16 @@
 // Ship the same offline highlights with the desktop app and the npm CLI.
 export const highlights = [
+	'Check an encrypted workspace with Verify saved files or repo-lib vault verify. Inspect the included files before creating or recovering a backup.',
+	'Use repo-lib status --changed or --linked to narrow a report. Add --check to return exit code 3 for differences or incomplete checks.',
+	'Browse folders, filter projects and check all matches. In a review, use F8 to move between file previews and Shift-click to extend a selection.',
+	'Find activity by project or file result, see changed settings and filter the release notes for each version.',
+	'See commits ahead or behind the locally known upstream in Repository settings. Restore still checks the live branch.',
 	'Choose Encryption or run repo-lib vault --help to protect a library with a passphrase. Encrypting keeps the original plaintext copy in place.',
 	'Link several worktrees to the same encrypted library. Files stay private until you share an individual file and join it from another worktree.',
 	'Use Sync linked files or repo-lib vault sync to review changes in both directions without updating Git. Compare conflicts and choose a version one file at a time.',
 	'Concurrent changes require a fresh review. Back up each encrypted workspace separately and keep its passphrase safe.',
 	'Switch between independent worktrees and libraries. Use Switch workspace in the sidebar or run repo-lib workspace in a terminal.',
-	'Run repo-lib status to check saved files locally. Use --full for large files or --json for scripts. Run repo-lib help <command> for details.',
+	'Type to filter terminal choices. Run repo-lib vault join --pick to choose one offered file for review.',
 	'Search projects and saved paths together. Sort files by status or size, check remaining projects and retry unavailable ones.',
 	'Jump between changes with F7 and Shift+F7, keep your place when changing layouts and select a review group across pages.',
 	'Find settings, reset one project or shortcut, and filter local diagnostics. Backup reviews show file sizes and totals for each profile state.',

@@ -181,12 +181,20 @@ export async function* libraryRead(target: string, signal?: AbortSignal, expecte
 		};
 		const state = await check(expected);
 		const chunks = 'root' in source ? source.read(target) : readNative(source, state.size, signal);
+		let nextYield = 0;
 		let count = 0n;
 		for await (const chunk of chunks) {
 			signal?.throwIfAborted();
 			count += BigInt(chunk.length);
 			if (count > state.size) throw changed();
 			if (chunk.length) yield chunk;
+			// SQLite-to-SQLite transfers can run entirely in microtasks. Service queued
+			// cancellation and lock events before reading another authenticated chunk.
+			if ('root' in source && count < state.size && performance.now() >= nextYield) {
+				await new Promise<void>(resolve => setImmediate(resolve));
+				signal?.throwIfAborted();
+				nextYield = performance.now() + 20;
+			}
 		}
 		signal?.throwIfAborted();
 		if (count !== state.size) throw changed();

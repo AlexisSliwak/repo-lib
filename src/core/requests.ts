@@ -1,5 +1,5 @@
 export type VaultRequest =
-	| {action: 'create' | 'encrypt' | 'link' | 'info' | 'backup' | 'recover'; name?: string}
+	| {action: 'create' | 'encrypt' | 'link' | 'info' | 'verify' | 'backup' | 'recover'; name?: string}
 	| {action: 'share' | 'join' | 'detach' | 'sync'; file: string};
 
 export function isVaultRequest(value: unknown): value is VaultRequest {
@@ -12,7 +12,7 @@ export function isVaultRequest(value: unknown): value is VaultRequest {
 			(value.file.length > 0 || action === 'join' || action === 'sync') &&
 			Object.keys(value).every(key => key === 'action' || key === 'file')
 		);
-	if (!['create', 'encrypt', 'link', 'info', 'backup', 'recover'].includes(action)) return false;
+	if (!['create', 'encrypt', 'link', 'info', 'verify', 'backup', 'recover'].includes(action)) return false;
 	return (
 		(!('name' in value) || (['create', 'link', 'recover'].includes(action) && typeof value.name === 'string')) &&
 		Object.keys(value).every(key => key === 'action' || key === 'name')

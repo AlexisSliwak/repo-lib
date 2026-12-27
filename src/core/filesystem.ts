@@ -646,6 +646,8 @@ export async function copyFileAtomic(
 	expectedState?: CopyFileState,
 	sourceRoot: string = path.dirname(source),
 	options: CopyChecks & {
+		/** Counts bytes staged in a vault transaction, before the file is published. */
+		onEncryptedChunk?: (length: number) => void;
 		/** Linked copies verify Git ownership and the reviewed bytes at publication. */
 		linked?: {
 			beforePublish: () => Promise<void>;
@@ -694,7 +696,11 @@ export async function copyFileAtomic(
 	const store = vaultFiles(destination);
 	if (store) {
 		async function* verifiedSource() {
-			yield* chunks();
+			for await (const bytes of chunks()) {
+				yield bytes;
+				options.onEncryptedChunk?.(bytes.length);
+				signal?.throwIfAborted();
+			}
 			await recheck();
 		}
 		await store.write(destination, verifiedSource(), !expected.destination);

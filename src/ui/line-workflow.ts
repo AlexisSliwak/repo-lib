@@ -3,7 +3,10 @@ import {stripVTControlCharacters, styleText} from 'node:util';
 import {CancelledError} from '../core/errors.js';
 import type {WorkflowUi} from '../core/workflows.js';
 import {workflowFailure} from './workflow-failure.js';
-import {messageStyle, terminalJson, type MessageKind} from './message-style.js';
+import {messageStyle, terminalJson, terminalText, type MessageKind} from './message-style.js';
+
+export const privateTerminalRequired =
+	'Unlocking requires an interactive terminal or REPO_LIB_KEY_FILE set to a protected file path.';
 
 // Keep input out of readline history, terminal output and rendered UI state.
 export function editSecret(characters: string[], input: string) {
@@ -20,7 +23,7 @@ async function readSecret(message: string, signal: AbortSignal, interrupt: () =>
 	signal.throwIfAborted();
 	const {stdin, stdout, stderr} = process;
 	if (!stdin.isTTY || !stdout.isTTY || !stderr.isTTY || typeof stdin.setRawMode !== 'function') {
-		throw new Error('Unlocking requires an interactive terminal or REPO_LIB_KEY_FILE set to a protected file path.');
+		throw new Error(privateTerminalRequired);
 	}
 	const wasRaw = stdin.isRaw;
 	const wasFlowing = stdin.readableFlowing;
@@ -29,7 +32,7 @@ async function readSecret(message: string, signal: AbortSignal, interrupt: () =>
 	try {
 		stdin.setRawMode(true);
 		if (!stdin.isRaw || !stdin.readable) throw new Error();
-		stderr.write(`${stripVTControlCharacters(message)} (input hidden, Esc to cancel): `);
+		stderr.write(`${terminalText(stripVTControlCharacters(message))} (input hidden, Enter to submit, Esc to cancel): `);
 		stdin.resume();
 		for await (const [chunk] of on(stdin, 'data', {signal, close: ['end', 'close']})) {
 			signal.throwIfAborted();
@@ -67,14 +70,15 @@ export async function runLineWorkflow(
 		cancellation.abort(outputError);
 	};
 	const interrupt = (): void => cancellation.abort(new CancelledError('Cancelled; any completed changes remain.'));
-	const write = (kind: MessageKind, message: string): void => {
+	const write = (kind: MessageKind, text: string): void => {
+		const message = stripVTControlCharacters(text);
 		if (format === 'json') {
-			process.stderr.write(`repo-lib: ${stripVTControlCharacters(message)}\n`);
+			process.stderr.write(`repo-lib: ${message}\n`);
 			return;
 		}
 		const {icon, color} = messageStyle[kind];
-		const line = `${icon} ${stripVTControlCharacters(message)}`;
-		process.stdout.write(`${format === 'color' ? styleText(color, line) : line}\n`);
+		const line = `${icon} ${message}`;
+		process.stdout.write(`${format === 'color' ? styleText(color, terminalText(line, 'multiline')) : line}\n`);
 	};
 	const requireTerminal = async (): Promise<never> => {
 		signal.throwIfAborted();

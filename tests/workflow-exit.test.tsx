@@ -1,10 +1,11 @@
 import {getEventListeners} from 'node:events';
-import {cleanup, render} from 'ink-testing-library';
+import {cleanup} from 'ink-testing-library';
 import {afterEach, expect, it, vi} from 'vitest';
 import {CancelledError, UsageError} from '../src/core/errors.js';
 import {AtomicCleanupError} from '../src/core/atomic-file.js';
 import {ConfigError} from '../src/core/config.js';
 import {GitCommandError} from '../src/core/git.js';
+import {render} from './workflow-terminal.js';
 import {WorkflowApp} from '../src/ui/workflow-app.js';
 
 const observedExit = vi.hoisted(() => vi.fn());
@@ -109,7 +110,7 @@ it.each(['text', 'select', 'confirm'] as const)('cancels a %s prompt before its 
 	);
 	cancel = () => instance.stdin.write('\u0003');
 	await expect.poll(() => instance.lastFrame()).toContain('Start transition');
-	await new Promise<void>(resolve => setImmediate(resolve));
+	await instance.waitUntilRenderFlush();
 	instance.stdin.write('y');
 	await expect.poll(() => observedExit.mock.calls[0]?.[0], {timeout: 2000}).toBe(130);
 	expect(instance.frames.join('\n')).not.toContain('Must not complete');

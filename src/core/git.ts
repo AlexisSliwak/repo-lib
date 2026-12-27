@@ -77,6 +77,7 @@ export interface RunGitOptions {
 	readonly maxOutputBytes?: number;
 	readonly input?: Buffer;
 	readonly signal?: AbortSignal | undefined;
+	readonly localOnly?: boolean;
 }
 
 export interface GitRemote {
@@ -109,6 +110,7 @@ export interface PullResult extends PullPreflight {
 
 export type PullReadinessReason =
 	| 'dirty-worktree'
+	| 'unavailable-worktree'
 	| 'detached-head'
 	| 'missing-upstream'
 	| 'local-upstream'
@@ -204,10 +206,18 @@ export async function runGit(
 	}
 	options.signal?.throwIfAborted();
 
+	const env = gitEnvironment(location);
+	if (options.localOnly) {
+		// A partial clone may fetch missing objects even for status or rev-list.
+		// Deny transports too for older Git versions without GIT_NO_LAZY_FETCH.
+		env.GIT_NO_LAZY_FETCH = '1';
+		env.GIT_ALLOW_PROTOCOL = '';
+		env.GIT_OPTIONAL_LOCKS = '0';
+	}
 	return new Promise<GitCommandResult>((resolve, reject) => {
 		const child = spawn('git', [...args], {
 			cwd,
-			env: gitEnvironment(location),
+			env,
 			shell: false,
 			signal: options.signal,
 			stdio: [options.input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
@@ -300,6 +310,7 @@ export async function findGitRoot(startPath: string, signal?: AbortSignal): Prom
 	const canonicalStart = await canonicalDirectory(startPath);
 	const result = await runGit(canonicalStart, ['rev-parse', '--path-format=absolute', '--show-toplevel'], {
 		allowExitCodes: [0, 128],
+		localOnly: true,
 		signal,
 	});
 
@@ -326,6 +337,7 @@ export async function isGitWorkTree(directory: string, signal?: AbortSignal): Pr
 
 	const result = await runGit(canonical, ['rev-parse', '--is-inside-work-tree', '--show-toplevel'], {
 		allowExitCodes: [0, 128],
+		localOnly: true,
 		signal,
 	});
 	if (result.exitCode !== 0) {
@@ -418,24 +430,27 @@ export async function getRemotes(repoRoot: GitLocation, signal?: AbortSignal): P
 		literal.set(name, group);
 	}
 	if (names.every(name => literal.has(name))) return names.flatMap(name => literal.get(name)!);
-	return (await mapConcurrent(names, 4, name => readRemoteUrls(root, name, signal), signal)).flat();
+	// Each name needs two independent Git reads. Keep the four-process limit.
+	return (await mapConcurrent(names, 2, name => readRemoteUrls(root, name, signal), signal)).flat();
 }
 
 /** Validate both raw and expanded URLs for one remote at an already resolved root. */
 async function readRemoteUrls(root: GitLocation, name: string, signal?: AbortSignal): Promise<GitRemote[]> {
-	const result = await runGit(root, ['remote', 'get-url', '--all', '--', name], {
-		allowExitCodes: [0, 2, 128],
-		signal,
-	});
-	if (result.exitCode !== 0) {
-		return [];
-	}
 	// get-url expands insteadOf, but its line-delimited output cannot distinguish
-	// multiple URLs from one malformed value. Check the original NUL records too.
-	const configured = await runGit(root, ['config', '--null', '--get-all', `remote.${name}.url`], {
-		allowExitCodes: [0, 1],
-		signal,
-	});
+	// multiple URLs from one malformed value. Read the original NUL records alongside it.
+	const [result, configured] = await drainAll([
+		runGit(root, ['remote', 'get-url', '--all', '--', name], {
+			allowExitCodes: [0, 2, 128],
+			localOnly: true,
+			signal,
+		}),
+		runGit(root, ['config', '--null', '--get-all', `remote.${name}.url`], {
+			allowExitCodes: [0, 1],
+			localOnly: true,
+			signal,
+		}),
+	]);
+	if (result.exitCode !== 0) return [];
 	const rawUrls = nulDelimited(configured.stdout).map(validateRemoteUrl);
 	// Git writes an LF terminator here on Windows too. A preceding CR belongs
 	// to the URL (possibly an insteadOf expansion) and must not be trimmed away.
@@ -446,10 +461,34 @@ async function readRemoteUrls(root: GitLocation, name: string, signal?: AbortSig
 	return urls.map(url => ({name, url}));
 }
 
+/** Read NUL-delimited index or ignore records without fetching promised objects. */
+export async function readGitIndex(location: GitLocation, args: readonly string[], options: RunGitOptions = {}) {
+	const unavailable = 'Git could not verify the complete index locally. Check your clone and ignore-file permissions.';
+	let result: GitCommandResult;
+	try {
+		result = await runGit(location, args, {...options, localOnly: true});
+	} catch (error) {
+		options.signal?.throwIfAborted();
+		if (!(error instanceof GitCommandError)) throw error;
+		throw new Error(unavailable);
+	}
+	options.signal?.throwIfAborted();
+	// Sparse expansion and unreadable ignore files can produce partial results
+	// with a normal exit code. LC_ALL=C keeps diagnostics distinct from traces.
+	if (
+		(result.stdout.length && result.stdout.at(-1) !== 0) ||
+		/^(?:error:|fatal:|warning: (?:lazy fetching disabled|(?:unable to|failed to|could not) (?:access|read|open|stat)))/imu.test(
+			result.stderr.toString(),
+		)
+	)
+		throw new Error(unavailable);
+	return result;
+}
+
 /** Read the live index once without paying for ordering membership-only callers. */
 async function readTrackedPaths(repoRoot: GitLocation, signal?: AbortSignal): Promise<string[]> {
 	const root = await resolveGitLocation(repoRoot, signal);
-	const result = await runGit(root, ['ls-files', '--cached', '-z'], {signal});
+	const result = await readGitIndex(root, ['ls-files', '--cached', '-z'], {signal});
 	return nulDelimited(result.stdout);
 }
 
@@ -467,7 +506,7 @@ export async function getTrackedFileSet(repoRoot: GitLocation, signal?: AbortSig
 export async function getUntrackedNonIgnoredFileSet(root: GitLocation, files: readonly string[], signal?: AbortSignal) {
 	const found = new Set<string>();
 	const query = async (batch: string[]) => {
-		const result = await runGit(
+		const result = await readGitIndex(
 			root,
 			['--literal-pathspecs', 'ls-files', '--others', '--exclude-standard', '-z', '--', ...batch],
 			{signal},
@@ -544,7 +583,7 @@ export async function getUntrackedNonIgnoredFiles(
 			}
 		}
 		if (next.length === 0) break;
-		const result = await runGit(root, ['check-ignore', '-z', '--stdin'], {
+		const result = await readGitIndex(root, ['check-ignore', '-z', '--stdin'], {
 			signal,
 			input: Buffer.from(next.join('\0') + '\0'),
 			allowExitCodes: [0, 1],
@@ -564,18 +603,25 @@ export async function getUntrackedNonIgnoredFiles(
  * Tracked cleanliness intentionally ignores untracked/ignored payload files.
  */
 export async function hasCleanTrackedWorktree(repoRoot: GitLocation, signal?: AbortSignal): Promise<boolean> {
-	const result = await runGit(
-		await resolveGitLocation(repoRoot, signal),
-		['status', '--porcelain=v1', '--untracked-files=no', '--ignore-submodules=untracked', '-z'],
-		{signal},
-	);
-	return result.stdout.length === 0;
+	try {
+		// Even a live Restore must validate the local checkout and source before fetching.
+		const result = await readGitIndex(
+			await resolveGitLocation(repoRoot, signal),
+			['status', '--porcelain=v1', '--untracked-files=no', '--ignore-submodules=untracked', '-z'],
+			{signal},
+		);
+		return result.stdout.length === 0;
+	} catch {
+		signal?.throwIfAborted();
+		throw new PullPreflightError('unavailable-worktree', 'Git could not check tracked changes using local data.');
+	}
 }
 
 export async function getCurrentBranch(repoRoot: GitLocation, signal?: AbortSignal) {
 	const root = await resolveGitLocation(repoRoot, signal);
 	const result = await runGit(root, ['symbolic-ref', '--quiet', 'HEAD'], {
 		allowExitCodes: [0, 1, 128],
+		localOnly: true,
 		signal,
 	});
 	// --short disambiguates against tags and other refs, so a tag named main
@@ -591,10 +637,51 @@ export async function getUpstream(repoRoot: GitLocation, signal?: AbortSignal) {
 	const root = await resolveGitLocation(repoRoot, signal);
 	const result = await runGit(root, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'], {
 		allowExitCodes: [0, 128],
+		localOnly: true,
 		signal,
 	});
 	const upstream = pathOutput(result);
 	return result.exitCode === 0 && upstream.length > 0 ? upstream : undefined;
+}
+
+/** A ref alone does not prove that a partial clone has its commit. */
+export async function hasLocalCommit(root: SelectedWorktree, signal?: AbortSignal): Promise<boolean> {
+	const result = await runGit(root, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], {
+		allowExitCodes: [0, 1],
+		localOnly: true,
+		signal,
+	});
+	signal?.throwIfAborted();
+	return result.exitCode === 0;
+}
+
+/** Compare with the locally known upstream only. Restore checks the live branch separately. */
+export async function localBranchDistance(
+	root: SelectedWorktree,
+	signal?: AbortSignal,
+	knownShallow?: boolean,
+): Promise<{ahead: number; behind: number} | undefined> {
+	const options = {signal, localOnly: true};
+	signal?.throwIfAborted();
+	if (knownShallow) return undefined;
+	try {
+		// A shallow boundary can hide the common ancestor and suggest false divergence.
+		if (knownShallow === undefined) {
+			const shallow = await runGit(root, ['rev-parse', '--is-shallow-repository'], options);
+			signal?.throwIfAborted();
+			if (pathOutput(shallow) !== 'false') return undefined;
+		}
+		const counts = await runGit(root, ['rev-list', '--left-right', '--count', 'HEAD...@{upstream}', '--'], options);
+		signal?.throwIfAborted();
+		const match = /^(\d+)\t(\d+)$/u.exec(pathOutput(counts));
+		if (!match) return undefined;
+		const ahead = Number(match[1]);
+		const behind = Number(match[2]);
+		return Number.isSafeInteger(ahead) && Number.isSafeInteger(behind) ? {ahead, behind} : undefined;
+	} catch {
+		signal?.throwIfAborted();
+		return undefined;
+	}
 }
 
 /**
@@ -685,16 +772,30 @@ export async function checkPullSource(
 
 export async function readBranchTracking(root: SelectedWorktree, signal?: AbortSignal) {
 	const [branch, upstream] = await drainAll([getCurrentBranch(root, signal), getUpstream(root, signal)]);
-	// A fetch can resolve an already configured upstream without changing these settings.
-	const setting = async (key: string) => {
-		if (!branch) return [];
-		const {stdout} = await runGit(root, ['config', '--null', '--get-all', `branch.${branch}.${key}`], {
-			allowExitCodes: [0, 1],
-			signal,
-		});
-		return nulDelimited(stdout);
-	};
-	const [remoteConfig, mergeConfig] = await drainAll([setting('remote'), setting('merge')]);
+	const remoteConfig: string[] = [];
+	const mergeConfig: string[] = [];
+	if (branch) {
+		// Read the tracking pair together. A branch name is literal even when it contains
+		// regex operators, and multiple merge refs must stay visible to the preflight.
+		const literal = branch.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+		const {stdout} = await runGit(
+			root,
+			['config', '--null', '--get-regexp', '^branch\\.' + literal + '\\.(remote|merge)$'],
+			{
+				allowExitCodes: [0, 1],
+				localOnly: true,
+				signal,
+			},
+		);
+		for (const entry of nulDelimited(stdout)) {
+			// Git omits the newline separator for a valueless key.
+			const key = entry.split('\n', 1)[0]!;
+			const value = entry.slice(key.length + 1);
+			if (key === 'branch.' + branch + '.remote') remoteConfig.push(value);
+			else if (key === 'branch.' + branch + '.merge') mergeConfig.push(value);
+			else throw new Error('Git returned settings for a different branch.');
+		}
+	}
 	return {branch, upstream, remoteConfig, mergeConfig};
 }
 
@@ -856,7 +957,7 @@ export async function assertPullSnapshot(snapshot: PullPreflight, head: string, 
 }
 
 async function readHead(root: SelectedWorktree, signal?: AbortSignal) {
-	return pathOutput(await runGit(root, ['rev-parse', '--verify', 'HEAD^{commit}'], {signal}));
+	return pathOutput(await runGit(root, ['rev-parse', '--verify', 'HEAD^{commit}'], {signal, localOnly: true}));
 }
 
 /**
@@ -1005,7 +1106,7 @@ export async function getGitlinkPaths(
 	signal?: AbortSignal,
 	tracked?: Set<string>,
 ): Promise<string[]> {
-	const {stdout: records} = await runGit(repoRoot, ['ls-files', '--stage', '-z'], {signal});
+	const {stdout: records} = await readGitIndex(repoRoot, ['ls-files', '--stage', '-z'], {signal});
 	assertValidPathBytes(records);
 	const paths = new Set<string>();
 	// Browsing needs both sets from the same index. Boundary-only callers

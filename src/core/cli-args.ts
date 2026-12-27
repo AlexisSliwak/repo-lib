@@ -12,7 +12,7 @@ export type CliCommand =
 	| {name: 'pull'}
 	| {name: 'add'; paths: string[]}
 	| {name: 'list'}
-	| {name: 'status'; full: boolean; json: boolean}
+	| {name: 'status'; full: boolean; json: boolean; changed?: boolean; linked?: boolean; check?: boolean}
 	| {name: 'vault'; request: VaultRequest}
 	| {name: 'workspace'; request: WorkspaceRequest}
 	| {name: 'profile'; request: ProfileRequest};
@@ -28,6 +28,10 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 				all: {type: 'boolean'},
 				full: {type: 'boolean'},
 				json: {type: 'boolean'},
+				changed: {type: 'boolean'},
+				linked: {type: 'boolean'},
+				check: {type: 'boolean'},
+				pick: {type: 'boolean'},
 				help: {type: 'boolean', short: 'h'},
 				version: {type: 'boolean', short: 'v'},
 			},
@@ -45,14 +49,21 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 		if (name === 'help' && positionals.length > 1) throw new UsageError('Choose one command for help.');
 		const topic = name === 'help' ? positionals[0] : name;
 		if (topic === undefined || topic === 'help') return {name: 'help'};
-		if (!isCommand(topic)) throw new UsageError('Unknown command. Run "repo-lib --help" to list commands.');
+		if (!isCommand(topic)) throw unknownCommand(topic);
 		return {name: 'help', topic};
 	}
 	if (name !== 'push' && parsed.values.all === true) {
 		throw new UsageError('--all is supported only by "repo-lib push".');
 	}
-	if (name !== 'status' && (parsed.values.full || parsed.values.json)) {
-		throw new UsageError('--full and --json are supported only by "repo-lib status".');
+	if (name !== 'status') {
+		for (const flag of ['full', 'json', 'changed', 'linked', 'check'] as const) {
+			if (parsed.values[flag]) throw new UsageError(`--${flag} is supported only by "repo-lib status".`);
+		}
+	}
+	if (parsed.values.pick) {
+		if (name === 'vault' && positionals.length === 1 && positionals[0] === 'join')
+			return {name, request: {action: 'join', file: ''}};
+		throw new UsageError('Use "repo-lib vault join --pick" without a file to choose from available files.');
 	}
 
 	if (name === undefined) return {name: 'help'};
@@ -70,7 +81,17 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 				throw new UsageError(`"repo-lib ${name}" does not accept positional arguments.`);
 			}
 			if (name === 'push') return {name, all: parsed.values.all === true};
-			if (name === 'status') return {name, full: parsed.values.full === true, json: parsed.values.json === true};
+			if (name === 'status') {
+				const {full, json, changed, linked, check} = parsed.values;
+				return {
+					name,
+					full: !!full,
+					json: !!json,
+					...(changed && {changed}),
+					...(linked && {linked}),
+					...(check && {check}),
+				};
+			}
 			return {name};
 		}
 		case 'vault': {
@@ -80,7 +101,11 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 				if (positionals.length === 2 && target?.trim()) return {name, request: {action, name: target}};
 			}
 			if (
-				(action === 'encrypt' || action === 'info' || action === 'backup' || action === 'recover') &&
+				(action === 'encrypt' ||
+					action === 'info' ||
+					action === 'verify' ||
+					action === 'backup' ||
+					action === 'recover') &&
 				positionals.length === 1
 			)
 				return {name, request: {action}};
@@ -123,7 +148,7 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 			return {name, paths: positionals};
 		}
 		default: {
-			throw new UsageError('Unknown command. Run "repo-lib --help" to list commands.');
+			throw unknownCommand(name);
 		}
 	}
 }
@@ -147,11 +172,14 @@ Use repo-lib workspace add <name> to choose how to set up another workspace.`,
   repo-lib vault encrypt        Make a new encrypted copy and switch to it.
   repo-lib vault link [name]    Attach a new worktree to an encrypted library.
   repo-lib vault info           Show the active vault details.
+  repo-lib vault verify         Check this workspace’s encrypted saved data.
   repo-lib vault backup         Back up only this worktree's saved files.
   repo-lib vault recover        Create a new encrypted library from a backup.
 
 Use create for your first workspace or to add another.
 Encrypt leaves the original plaintext library in place. Keep it protected.
+Verify checks this workspace's saved files and restore addresses across all
+profiles without reading checkout file contents. Use status to compare files.
 The backup is encrypted. Recovery changes no checkout files.
 Review repo-lib status before repo-lib pull.
 
@@ -160,8 +188,12 @@ Use a project-relative path to a saved base file. Profile overrides stay private
 
   repo-lib vault share <file>   Make a saved file available to other worktrees.
   repo-lib vault join <file>    Use a file shared by another worktree.
+  repo-lib vault join --pick    Choose one offered file, then review the link.
   repo-lib vault sync [file]    Review linked changes in both directions.
   repo-lib vault detach <file>  Keep a private copy for this worktree.
+
+Joining leaves checkout files unchanged. Use sync to restore the file here.
+For a path starting with a dash, use repo-lib vault join -- -filename.
 
 Sync leaves Git and other checkouts alone. It never deletes files. If both
 copies changed or their last match is unknown, sync one file to choose a side.
@@ -192,12 +224,20 @@ desktop without copying files. Archiving keeps all projects and files.
 		details: `Run in a registered project. Check only the active profile and inherited files.
 This local check skips new files and makes no changes or network requests.
 
-  --full  Compare beyond the default 32 MiB per side.
-  --json  Print all files, scopes and counts as JSON. Keep this output private.
-          It includes filenames and the active profile name, never file contents.
+  --full     Compare beyond the default 32 MiB per side.
+  --changed  Hide matching files. Keep differences and incomplete checks.
+  --linked   Check only linked base files visible in the current profile.
+  --json     Print the selected files, scopes and counts as JSON. Keep this
+             private. It includes filenames and the active profile name.
+  --check    Exit 3 if any selected file differs, is missing, tracked by Git,
+             unavailable or unchecked. An empty result exits 0.
 
-A successful check exits 0 even if files differ or could not be compared.
-Use repo-lib status --full --json to include large files in scripted checks.
+Without --check, a completed comparison always exits 0. No file contents
+appear in the report. Combine filters to narrow the results.
+
+  repo-lib status --linked --changed
+  repo-lib status --full --json --check
+
 With an encrypted library, set REPO_LIB_KEY_FILE to a protected key file path
 when redirecting input or output.`,
 	},
@@ -282,10 +322,33 @@ function isCommand(value: string): value is CommandName {
 	return Object.hasOwn(commands, value);
 }
 
+// Only suggest known help topics. Never echo the argument or run a guessed command.
+function unknownCommand(input: string) {
+	const similar = /^[a-z-]{2,10}$/iu.test(input)
+		? Object.keys(commands).filter(name => closeSpelling(input.toLowerCase(), name))
+		: [];
+	const hint =
+		similar.length === 1 ? `Did you mean "repo-lib help ${similar[0]}"?` : 'Run "repo-lib --help" to list commands.';
+	return new UsageError('Unknown command. ' + hint);
+}
+
+function closeSpelling(input: string, name: string) {
+	if (Math.abs(input.length - name.length) > 1) return false;
+	let i = 0;
+	while (i < input.length && input[i] === name[i]) i++;
+	if (input.length > name.length) return input.slice(i + 1) === name.slice(i);
+	if (input.length < name.length) return input.slice(i) === name.slice(i + 1);
+	return (
+		input.slice(i + 1) === name.slice(i + 1) ||
+		(input[i] === name[i + 1] && input[i + 1] === name[i] && input.slice(i + 2) === name.slice(i + 2))
+	);
+}
+
 export function helpText(topic?: string) {
 	if (!topic || !isCommand(topic)) return HELP_TEXT;
 	const {usage, summary, details} = commands[topic];
-	return `${summary}\n\nUsage:\n  repo-lib ${usage}\n\n${details}\n`;
+	const filters = topic === 'status' ? ' [--changed] [--linked] [--check]' : '';
+	return `${summary}\n\nUsage:\n  repo-lib ${usage}${filters}\n\n${details}\n`;
 }
 
 export const HELP_TEXT = `repo-lib — keep untracked project files in a local library
@@ -298,6 +361,7 @@ ${Object.values(commands)
   repo-lib --version, -v              Print the version
 
 Run repo-lib <command> --help or -h for details. Start with repo-lib init.
+See only files needing attention with repo-lib status --changed.
 Change the active library with repo-lib workspace switch <name>.
 Encrypted files are private by default. See repo-lib vault --help for sharing
 and protected key file setup with REPO_LIB_KEY_FILE.

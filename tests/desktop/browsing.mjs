@@ -265,6 +265,23 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	await reload();
 	await ready();
 	assert.equal((await rows()).length, 5);
+	await setInput('main input[type=search]', 'readme');
+	const offline = path.join(scratch, 'temporarily-missing-project');
+	await rename(local, offline);
+	await reload();
+	await until("!!document.querySelector('main .trouble')");
+	await rename(offline, local);
+	await selectReplacement(true);
+	await reload();
+	await ready();
+	assert.equal(
+		await run("document.querySelector('main input[type=search]').value"),
+		'',
+		'A failed check must not carry a private search to a different profile',
+	);
+	await selectReplacement(false);
+	await reload();
+	await ready();
 	await click('Project library', '.nav-item');
 	// The old count is a shortcut to a fresh check. A project that now matches must not open an empty filter.
 	const zephyr = path.join(scratch, 'projects', 'zephyr');
@@ -497,6 +514,16 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	await click('Project library');
 	await chooseFilter('pinned');
 	assert.equal(await run('document.querySelectorAll(".project").length'), 1);
+	await writeFile(path.join(scratch, 'library', name, 'pinned-new.txt'), 'synthetic');
+	await click('Check matches (1)');
+	await until(
+		"!document.querySelector('dialog[open]') && document.querySelector('.project .saved-count')?.textContent==='6 files'",
+	);
+	assert.match(
+		await run("document.querySelector('.check-status').textContent"),
+		/1 of 12 checked.*Check remaining \(11\)/,
+	);
+	assert.equal(await run("document.querySelector('.condition-tab.pinned').getAttribute('aria-pressed')"), 'true');
 	await run("document.querySelector('.project-entry .pin').click()");
 	await until("document.querySelectorAll('.project').length===0");
 	assert.equal(await run("document.activeElement.classList.contains('pinned')"), true);
