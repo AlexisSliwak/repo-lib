@@ -63,16 +63,23 @@ afterEach(() => {
 	vi.unstubAllEnvs();
 });
 
+function windowsTool(tool: 'whoami.exe' | 'icacls.exe', args: string[]) {
+	// Git Bash can put its own whoami.exe ahead of System32 on PATH.
+	const root = process.env.SystemRoot;
+	if (!root || !path.isAbsolute(root)) throw new Error('Windows system directory unavailable.');
+	return execFileAsync(path.join(root, 'System32', tool), args, {windowsHide: true});
+}
+
 async function acl(file: string, ...args: string[]) {
 	try {
-		await execFileAsync('icacls.exe', [file, ...args, '/q'], {windowsHide: true});
+		await windowsTool('icacls.exe', [file, ...args, '/q']);
 	} catch {
 		throw new Error('Could not configure the Windows test ACL.');
 	}
 }
 
 async function protect(file: string, restrictOwner = true) {
-	const {stdout} = await execFileAsync('whoami.exe', ['/user', '/fo', 'csv', '/nh'], {windowsHide: true});
+	const {stdout} = await windowsTool('whoami.exe', ['/user', '/fo', 'csv', '/nh']);
 	const sid = stdout.split('"')[3];
 	if (!sid || !/^S-1-[\d-]+$/u.test(sid)) throw new Error('Could not identify the Windows test account.');
 	await acl(file, '/reset');
