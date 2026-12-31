@@ -146,7 +146,7 @@ export interface Outcome {
 	project?: string;
 	summary?: SyncSummary;
 	repository?: RepositoryInfo & {profileKey: string};
-	installed?: {version: string; directory: string};
+	installed?: {version: string};
 }
 export type SupportPage = 'report' | 'suggest' | 'guide' | 'releases';
 export interface DesktopApi {
@@ -159,8 +159,7 @@ export interface DesktopApi {
 	checkUpdates(): Promise<void>;
 	backgroundDownload(version: string, action: 'start' | 'cancel' | 'discard'): Promise<void>;
 	dismissUpdate(): Promise<void>;
-	downloadInstaller(version: string, name: string, digest: string): Promise<void>;
-	openInstalled(relaunch: boolean, version: string): Promise<void>;
+	openInstalled(version: string): Promise<void>;
 	forgetInstalled(version: string): Promise<void>;
 	onUpdate(listener: (state: UpdateStatus) => void): () => void;
 	support(page: SupportPage): Promise<void>;

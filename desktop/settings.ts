@@ -60,7 +60,7 @@ const destinations: [Section, string, string, string][] = [
 		'updates',
 		'release-check',
 		'Check for updates',
-		'manual installers checksum portable restart release github check now retry',
+		'manual update in place checksum restart release github check now retry',
 	],
 	['updates', 'releases-page', 'GitHub releases', 'browser external installers repository'],
 	[
@@ -69,7 +69,7 @@ const destinations: [Section, string, string, string][] = [
 		'Check automatically',
 		'background automatic checks startup consent github permissions',
 	],
-	['updates', 'automaticDownloads', 'Download portable updates automatically', 'background automatic downloads'],
+	['updates', 'automaticDownloads', 'Download updates automatically', 'background automatic downloads'],
 	['updates', 'notifications', 'Show update notices', 'alerts notifications'],
 	['backup', 'backup-export', 'Export backup', 'save workspace encrypted vault'],
 	['backup', 'backup-import', 'Import backup', 'restore workspace'],
@@ -510,12 +510,7 @@ export class Settings {
 		if (channel === this.preferences.channel) {
 			if (phase === 'available' && version) notes(version, channel, true);
 			if (installed)
-				add(
-					'updates',
-					'pending-install',
-					'Installed update · ' + installed,
-					'pending restart later reminder show in folder',
-				);
+				add('updates', 'pending-install', 'Update ready · ' + installed, 'pending restart later reminder discard');
 		}
 		// Once a key has been reassigned, its default and current owners can differ.
 		const original = words.includes('default');
@@ -1268,7 +1263,7 @@ export class Settings {
 				'panel settings-panel',
 				this.preference(
 					'Update channel',
-					'Stable is the default. Nightly includes changes still being tested. Switching channels clears the portable download and starts a check if automatic checks are on.',
+					'Stable is the default. Nightly includes changes still being tested. Switching channels clears the background download and starts a check if automatic checks are on.',
 					selected,
 					standard.channel,
 				),
@@ -1284,8 +1279,8 @@ export class Settings {
 				),
 				this.toggle(
 					'automaticDownloads',
-					'Download portable updates automatically',
-					'With automatic checks on, a compatible offer can start downloading immediately. Turning this off discards automatic downloads. Installation always needs your approval.',
+					'Download updates automatically',
+					'With automatic checks on, a compatible offer can start downloading immediately. Turning this off discards automatic downloads. You choose when to install and restart.',
 				),
 				this.toggle(
 					'notifications',
@@ -1296,19 +1291,19 @@ export class Settings {
 			node(
 				'p',
 				'muted help-copy',
-				'Manual checks are always available. Portable downloads stay in app data until installation or quit. Installing creates a new folder and keeps your current copy.',
+				'Manual checks are always available. Updates replace this app when you choose Update and Restart. Your settings and shortcuts stay in place.',
 			),
 		);
 		this.updateResult();
 		if (this.status.notify) void api.dismissUpdate();
 	}
 	private restartActions(version: string, blocked = false) {
-		const open = async (restart: boolean | 'forget') => {
+		const open = async (restart: boolean) => {
 			const controls = actions.querySelectorAll('button');
 			for (const control of controls) control.disabled = true;
 			try {
-				if (restart === 'forget') await api.forgetInstalled(version);
-				else await api.openInstalled(restart, version);
+				if (restart) await api.openInstalled(version);
+				else await api.forgetInstalled(version);
 			} catch (error) {
 				this.say(errorText(error), true);
 			} finally {
@@ -1320,23 +1315,18 @@ export class Settings {
 			node(
 				'strong',
 				'',
-				blocked ? `Repo Lib ${version} cannot open your current workspace.` : `Repo Lib ${version} is ready to open`,
+				blocked ? `Repo Lib ${version} cannot open your current workspace.` : `Repo Lib ${version} is ready to install`,
 			),
 			group(
 				'tool-actions',
-				button('Forget reminder', () => void open('forget'), 'small'),
-				...(blocked
-					? []
-					: [
-							button('Show in folder', () => void open(false), 'small', 'folder'),
-							button('Update and Restart', () => void open(true), 'primary', 'refresh'),
-						]),
+				button('Discard update', () => void open(false), 'small'),
+				...(blocked ? [] : [button('Update and Restart', () => void open(true), 'primary', 'refresh')]),
 			),
 		);
 		return destination('pending-install', actions);
 	}
 	private downloadStatus(status: UpdateStatus) {
-		const panel = this.host?.querySelector<HTMLElement>('.portable-update');
+		const panel = this.host?.querySelector<HTMLElement>('.app-update');
 		if (!panel) return;
 		const {download} = status;
 		const progress = panel.querySelector('progress')!;
@@ -1356,14 +1346,14 @@ export class Settings {
 			progress.value = download.percent;
 			message.textContent =
 				download.percent === 100 ? 'Verifying the saved download…' : `Downloading · ${download.percent}%`;
-		} else if (ready) message.textContent = 'Download verified. Choose a folder to install it.';
+		} else if (ready) message.textContent = 'Download verified. Select Update to prepare for restart.';
 		else if (download?.phase === 'error') message.textContent = download.message;
 		else if (download?.phase === 'cancelled') message.textContent = 'Download cancelled. No installation started.';
-		else message.textContent = 'Keep your current copy and install in a separate folder.';
+		else message.textContent = 'Repo Lib will verify the download before you restart.';
 		if (focused instanceof HTMLButtonElement && panel.contains(focused) && (focused.hidden || focused.disabled))
 			message.focus({preventScroll: true});
 	}
-	private portableUpdate(version: string, size: number) {
+	private updateActions(version: string, size: number) {
 		const request = async (action: 'start' | 'cancel' | 'discard') => {
 			try {
 				await api.backgroundDownload(version, action);
@@ -1373,21 +1363,21 @@ export class Settings {
 		};
 		const progress = node('progress');
 		progress.max = 100;
-		progress.setAttribute('aria-label', 'Portable update download');
+		progress.setAttribute('aria-label', 'Update download');
 		const message = node('p', 'muted download-status');
 		message.tabIndex = -1;
 		message.setAttribute('role', 'status');
 		return group(
-			'portable-update',
-			node('strong', '', `Portable copy · ${Math.ceil(size / 1048576)} MiB`),
+			'app-update',
+			node('strong', '', `Update · ${Math.ceil(size / 1048576)} MiB`),
 			message,
 			progress,
 			group(
 				'tool-actions',
+				button('Update', () => this.launch('installUpdate'), 'primary install-download', 'restore'),
 				button('Download in background', () => void request('start'), 'small start-download'),
 				button('Cancel download', () => void request('cancel'), 'small stop-download'),
 				button('Discard download', () => void request('discard'), 'small discard-download'),
-				button('Install in new folder…', () => this.launch('installUpdate'), 'small install-download', 'restore'),
 			),
 		);
 	}
@@ -1433,7 +1423,7 @@ export class Settings {
 		description.setAttribute('role', 'status');
 		if (switching)
 			description.append(
-				node('p', 'pending', `Switch pending · Running ${this.running} until you open a ${selected} build.`),
+				node('p', 'pending', `Switch pending · Running ${this.running} until you update to ${selected}.`),
 			);
 		const headline =
 			status.phase === 'available'
@@ -1469,14 +1459,6 @@ export class Settings {
 				}
 			}
 			offer.append(notes);
-			const installers = status.installers ?? [];
-			const choices = group('tool-actions installer-actions');
-			const formats = {
-				exe: 'Windows installer',
-				pkg: 'macOS installer',
-				deb: 'Debian / Ubuntu (.deb)',
-				rpm: 'Fedora (.rpm)',
-			};
 			if (status.incompatible) description.append(node('p', 'pending', status.incompatible));
 			else if (this.workspace?.needsProjectArchives && status.projectFormat !== 'repo-lib-projects-3')
 				description.append(
@@ -1510,38 +1492,7 @@ export class Settings {
 						'This build cannot read your profiles. Keep using this copy or choose a release that supports version 2 workspaces.',
 					),
 				);
-			else {
-				for (const asset of installers) {
-					const download = this.action(
-						'Download ' + formats[asset.format],
-						async () => {
-							await api.downloadInstaller(version, asset.name, asset.digest);
-							this.say(
-								'Download requested in your browser. Verify the checksum and quit Repo Lib before running the installer.',
-							);
-						},
-						'primary',
-						'external',
-					);
-					download.title = asset.name;
-					choices.append(download);
-				}
-				if (installers.length) {
-					const hashes = node('details', 'release-notes');
-					hashes.append(node('summary', '', 'Installer checksums (SHA-256)'));
-					for (const asset of installers) hashes.append(node('p', 'path', asset.name + '\n' + asset.digest));
-					offer.append(
-						choices,
-						node(
-							'p',
-							'muted',
-							'Verify the download, then quit Repo Lib and run the installer to update your application menu copy.',
-						),
-						hashes,
-					);
-				}
-				if (version !== status.installed) offer.append(this.portableUpdate(version, status.size ?? 0));
-			}
+			else if (version !== status.installed) offer.append(this.updateActions(version, status.size ?? 0));
 		}
 		if (status.cleanupWarning) offer.append(node('p', 'pending', status.cleanupWarning));
 		if (status.message) description.append(node('p', 'muted', status.message));

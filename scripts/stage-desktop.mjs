@@ -55,6 +55,9 @@ export async function stageDesktop(target) {
 		'desktop/preferences.js',
 		'desktop/state.js',
 		'desktop/installer.js',
+		'desktop/replacement.js',
+		'desktop/update-worker.js',
+		'desktop/update-handoff.js',
 		'desktop/releases.js',
 		'desktop/updater.js',
 		'desktop/services.js',
@@ -89,6 +92,7 @@ export async function stageDesktop(target) {
 		JSON.stringify(
 			{
 				name: 'repo-lib-desktop',
+				updateProtocol: 1,
 				workspaceFormat: 'repo-lib-workspaces-1',
 				vaultFormat: 'repo-lib-vaults-1',
 				projectFormat: 'repo-lib-projects-3',

@@ -181,10 +181,15 @@ publish real library payload. See [README.md](README.md) for command semantics.
   either answer. Keep manual checks available, alerts independent and automatic
   downloads separately opt-in. Stop withdrawn background work promptly.
   Notices must preserve focus and typing. Keep the running build and its release
-  notes distinct from an offer. Prefer the verified native installer. Resolve
-  assets in the main process and verify portable downloads again before use.
-  Require approval for a new installation folder and an explicit restart.
-  Protect unfinished work and the running copy. Block releases that erase
+  notes distinct from an offer. **Update** must replace the running app in
+  place, including on channel switches. Keep shortcuts and the normal launch
+  path working. Reserve installer links for first installs and manual recovery
+  on the release page. Never hand an update to the browser or ask for another
+  installation folder. Resolve and verify assets in the main process. Use the
+  owning package manager for system packages. Require explicit restart approval,
+  preserve unfinished work and keep a recovery copy until startup succeeds.
+  Recheck the app, staged files and workspace before replacing anything. Restore
+  the previous app if startup fails. Block releases that erase
   desktop state or cannot read the workspace. Check compatibility before
   delivery and revalidate postponed installs before launch. Require explicit
   workspace list support in release metadata and the installed app. Require
@@ -255,7 +260,8 @@ For packaging changes, run `pnpm run desktop:package` and
 `pnpm run desktop:test:packaged` with a real or virtual display. Exercise both
 channels and the [offline installation check](scripts/verify-update.mjs) when
 update delivery changes. Keep the Windows, macOS and Linux x64/arm64 packaging jobs.
-Verify native installers and the portable archives used by existing updaters.
+Verify native installers and updater archives. Test the original executable
+path, rollback, changed files and postponed restart in a disposable profile.
 Keep both channels' installer links and expected files in
 [the release asset list](scripts/release-assets.mjs). Windows and macOS installers
 are unsigned. Mac apps use ad hoc signing without notarization. The manual

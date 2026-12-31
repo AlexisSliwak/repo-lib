@@ -1,13 +1,9 @@
-import path from 'node:path';
 import {readFile} from 'node:fs/promises';
 import {app, clipboard, dialog, shell, safeStorage, type BrowserWindow} from 'electron';
-import {isDeepStrictEqual} from 'node:util';
 import {
 	type ConfigFile,
 	activeConfig,
 	assertCanonicalConfig,
-	ConfigError,
-	loadConfigFile,
 	needsProjectArchives,
 	protectedWorkspaceRoots,
 } from '../src/core/config.js';
@@ -17,7 +13,7 @@ import type {WorkflowUi} from '../src/core/workflows.js';
 import {
 	canOpenWorkspace,
 	cacheRelease,
-	installation as reopenInstallation,
+	type InstallReceipt,
 	installRelease,
 	safeInstallParent,
 	type WorkspaceBuild,
@@ -31,6 +27,16 @@ import {
 	vaultFormat,
 	projectFormat,
 } from './releases.js';
+import {
+	applicationRoot,
+	bindUpdate,
+	discardUpdate,
+	isStagedUpdate,
+	readWorkspaceFile,
+	updateTarget,
+	workspaceSnapshot,
+} from './replacement.js';
+import {handoff} from './update-handoff.js';
 import {FormDrafts} from './drafts.js';
 import {Updater} from './updater.js';
 import {DesktopStore, diagnosticText} from './state.js';
@@ -46,16 +52,7 @@ const supportUrls: Record<SupportPage, string> = {
 	guide: repository + '#desktop-app',
 	releases: repository + '/releases',
 };
-type Installation = Awaited<ReturnType<typeof installRelease>>;
 
-export async function readWorkspaceFile() {
-	try {
-		return await loadConfigFile();
-	} catch (error) {
-		if (error instanceof ConfigError && error.code === 'CONFIG_NOT_FOUND') return null;
-		throw error;
-	}
-}
 async function workspaceConfig() {
 	const file = await readWorkspaceFile();
 	if (file) await assertCanonicalConfig(activeConfig(file));
@@ -79,12 +76,6 @@ async function compatibleWorkspace(build: WorkspaceBuild) {
 		);
 	return config;
 }
-function portableRoot() {
-	return process.platform === 'darwin'
-		? path.resolve(path.dirname(process.execPath), '../..')
-		: path.dirname(process.execPath);
-}
-
 // The OS uninstaller uses the same review as Help & logs. No directory
 // traversal, workspace cleanup, background checks or app launches are needed.
 export async function reviewRemoval(store: DesktopStore, window?: BrowserWindow, running = () => false) {
@@ -126,10 +117,18 @@ export async function startServices(
 	const {version} = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')) as {
 		version: string;
 	};
-	const roots = async (config: Awaited<ReturnType<typeof workspaceConfig>>) => [
-		portableRoot(),
-		...(config ? await protectedWorkspaceRoots(config) : []),
+	const currentApp = {executable: app.getPath('exe'), userData: app.getPath('userData'), version};
+	const roots = async (config: ConfigFile | null) => [
+		applicationRoot(currentApp.executable),
+		...(await workspaceSnapshot(config)).roots,
 	];
+	const discard = async (receipt: InstallReceipt) => {
+		try {
+			await discardUpdate(currentApp, receipt, (await workspaceSnapshot(await workspaceConfig())).roots);
+		} catch {
+			throw new UpdateError('The prepared files changed or could not be removed. Check the update folder in app data.');
+		}
+	};
 	let checking = false;
 	const updater = new Updater(
 		version,
@@ -151,14 +150,31 @@ export async function startServices(
 			return cacheRelease(release, app.getPath('userData'), await roots(config), signal, progress);
 		},
 	);
-	let installation: Installation | undefined;
+	let installation: InstallReceipt | undefined;
 	let restored = false;
 	const previous = store.pendingInstall;
-	if (previous && canUpdate(version, previous.version)) {
-		installation = reopenInstallation(previous);
+	if (
+		previous &&
+		app.isPackaged &&
+		isStagedUpdate(previous, currentApp.userData) &&
+		!(process.connected && app.commandLine.hasSwitch('update-failed')) &&
+		canUpdate(version, previous.version)
+	) {
+		installation = previous;
 		restored = true;
 		updater.installed(previous);
-	} else if (previous) await store.rememberInstallation(null);
+	} else if (previous) {
+		// An old, user-chosen installation remains independent. It must never
+		// become an update source, a relaunch destination or a cleanup target.
+		await store.rememberInstallation(null);
+		if (
+			process.connected &&
+			isStagedUpdate(previous, currentApp.userData) &&
+			((previous.version === version && app.commandLine.hasSwitch('update-restart')) ||
+				app.commandLine.hasSwitch('update-failed'))
+		)
+			process.once('disconnect', () => void discard(previous).catch(() => {}));
+	}
 	void store.note('launch', 'completed');
 	updater.configure(store.preferences);
 	app.once('before-quit', () => void updater.dispose());
@@ -222,21 +238,6 @@ export async function startServices(
 	handle('dismissUpdate', () => {
 		updater.dismiss();
 	});
-	handle('downloadInstaller', async (version, name, digest) => {
-		const release = updater.available;
-		const asset = release.installers.find(item => item.name === name && item.digest === digest);
-		if (release.version !== version || !asset || running())
-			throw new Error('This installer is no longer offered. Check for updates again.');
-		await compatibleWorkspace(release);
-		if (updater.available !== release || running()) throw new Error('The update changed. Check again.');
-		try {
-			await shell.openExternal(asset.url);
-		} catch {
-			throw new Error(
-				'The browser could not start the download. Open Releases and choose the installer for your system.',
-			);
-		}
-	});
 	handle('diagnostics', async action => {
 		if (action === 'clear') {
 			if (
@@ -268,140 +269,173 @@ export async function startServices(
 	handle('forgetInstalled', async version => {
 		const installed = installation;
 		if (!installed || running() || restarting || updater.status.installed !== version)
-			throw new Error('Check the installed version again.');
+			throw new Error('Check the update again.');
 		if (
 			!(await confirm(
-				'Forget this restart reminder?',
-				`Repo Lib ${installed.version} will stay in its installation folder. You can install a fresh copy from Updates.`,
-				'Forget reminder',
+				'Discard this update?',
+				`Remove the prepared update to Repo Lib ${installed.version}. Your current app and settings will stay in place.`,
+				'Discard update',
 			))
 		)
 			return;
-		if (installation !== installed || running() || restarting) return;
+		if (installation !== installed || running() || restarting || updater.status.installed !== version) return;
 		installation = undefined;
 		updater.installed();
 		await store.rememberInstallation(null);
+		await discard(installed);
 		if (store.current.warning) throw new Error(store.current.warning);
 	});
-	handle('openInstalled', async (relaunch, version) => {
+
+	handle('openInstalled', async offered => {
 		const installed = installation;
-		const valid = () => !running() && installation === installed && updater.status.installed === version;
-		if (typeof relaunch !== 'boolean' || !installed || !valid() || restarting)
-			throw new Error('Check the installed app before restarting.');
+		const valid = () =>
+			!running() &&
+			installation === installed &&
+			updater.status.installed === offered &&
+			owner()?.isDestroyed() === false;
+		if (!installed || !valid() || restarting || !app.isPackaged) throw new Error('Check the update before restarting.');
 		restarting = true;
+		let pending: Awaited<ReturnType<typeof handoff>> | undefined;
 		try {
 			if (
-				relaunch &&
 				restored &&
 				!(await confirm(
-					'Open this previously installed copy?',
-					`Repo Lib ${installed.version}\n${installed.directory}\nOnly continue if this is the folder you chose when installing.`,
+					'Replace this copy of Repo Lib and restart?',
+					`The previously prepared update to ${installed.version} will replace Repo Lib ${version} at its current location. Your settings and shortcuts will stay in place.`,
 					'Update and Restart',
 				))
 			)
 				return;
-			if (relaunch) await drafts.checkRestart();
+			await drafts.checkRestart();
 			const config = await compatibleWorkspace(installed);
-			const protectedRoots = await roots(config);
-			await safeInstallParent(installed.directory, [...protectedRoots, app.getPath('userData')]);
-			const executable = await installed.executable();
-			const current = await workspaceConfig();
-			if (!isDeepStrictEqual(config, current) || !isDeepStrictEqual(protectedRoots, await roots(current)))
-				throw new Error('The workspace changed. Check the installed app again.');
-			if (!valid()) throw new Error('Check the installed app before restarting.');
-			if (!relaunch) {
-				shell.showItemInFolder(installed.item);
-				return;
+			const plan = {
+				...currentApp,
+				receipt: installed,
+				workspace: (await workspaceSnapshot(config)).stamp,
+				customProfile: app.commandLine.hasSwitch('user-data-dir'),
+			};
+			if (!valid()) throw new Error('Check the update again.');
+			pending = await handoff(plan);
+			await drafts.checkRestart();
+			if (
+				!valid() ||
+				!pending.ready() ||
+				(await workspaceSnapshot(await compatibleWorkspace(installed))).stamp !== plan.workspace
+			)
+				throw new Error('The app or workspace changed. Check the update again.');
+			// Older builds protect unknown preference fields by opening read-only.
+			// Do not give them a pending receipt they cannot interpret.
+			if (!pending.supportsReceipt) {
+				await store.rememberInstallation(null);
+				if (store.current.warning)
+					throw new UpdateError(
+						'The update reminder could not be cleared safely. Check app data permissions and try again.',
+					);
 			}
-			const args = app.commandLine.hasSwitch('user-data-dir') ? ['--user-data-dir=' + app.getPath('userData')] : [];
-			app.relaunch({execPath: executable, args});
+			const prepared = pending;
+			app.once('will-quit', prepared.commit);
 			installation = undefined;
+			pending = undefined;
 			app.quit();
 		} finally {
-			restarting = false;
+			pending?.cancel();
+			if (installation) restarting = false;
 		}
 	});
 
 	async function install(ui: WorkflowUi) {
 		const release = updater.available;
 		const config = await compatibleWorkspace(release);
-		const choice = await dialog.showOpenDialog(owner()!, {
-			title: 'Choose a parent folder for the new portable app',
-			properties: ['openDirectory', 'createDirectory', 'dontAddToRecent'],
-		});
-		const parent = choice.filePaths[0];
-		if (choice.canceled || !parent) throw new CancelledError();
-		const destinations = await roots(config);
-		const protectedRoots = [...destinations, app.getPath('userData')];
-		const cached = updater.cached;
+		const snapshot = await workspaceSnapshot(config);
+		const parent = currentApp.userData;
+		const protectedRoots = [applicationRoot(currentApp.executable), ...snapshot.roots];
 		const approved = await safeInstallParent(parent, protectedRoots);
+		const cached = updater.cached;
+		const target = app.isPackaged ? await updateTarget(currentApp, snapshot.roots) : undefined;
 		const warning =
 			process.platform === 'win32'
 				? 'Windows builds are unsigned.'
 				: process.platform === 'darwin'
 					? 'macOS builds are ad hoc signed and have no notarization.'
-					: '';
+					: target?.owner
+						? 'Your system package manager may request authorization.'
+						: '';
 		if (
 			!(await ui.confirm(
 				[
-					`${cached ? 'Install the downloaded' : 'Download and install'} Repo Lib ${release.channel} ${release.version} in a new folder inside “${parent}”?`,
-					'Your current copy and shortcuts stay unchanged. Open the new copy to switch versions.',
+					`${cached ? 'Prepare the downloaded update to' : 'Download and prepare'} Repo Lib ${release.channel} ${release.version}?`,
+					'Update and Restart will replace this app in place. Your settings and existing shortcuts will keep working. You can restart later.',
 					warning,
 				]
 					.filter(Boolean)
 					.join('\n'),
-				'Install update',
+				'Prepare update',
 			))
 		)
 			throw new CancelledError();
-		const now = await workspaceConfig();
-		if (
-			!isDeepStrictEqual(now, config) ||
-			!isDeepStrictEqual(await roots(now), destinations) ||
-			updater.available !== release ||
-			updater.cached !== cached ||
-			updater.status.download?.phase === 'downloading'
-		)
-			throw new Error('The workspace or update changed. Check again.');
+		if (!target) throw new UpdateError('Updates require a packaged copy of Repo Lib.');
+		const stillCurrent = async () => {
+			const now = await compatibleWorkspace(release);
+			if (
+				(await workspaceSnapshot(now)).stamp !== snapshot.stamp ||
+				(await updateTarget(currentApp, snapshot.roots)).stamp !== target.stamp ||
+				updater.available !== release ||
+				updater.cached !== cached ||
+				updater.status.download?.phase === 'downloading'
+			)
+				throw new UpdateError('The app, workspace or update changed. Check again.');
+			ui.signal?.throwIfAborted();
+		};
+		await stillCurrent();
+		const progress = (message: string) => send({kind: 'busy', message});
 		const candidate = await installRelease(
 			release,
 			parent,
 			protectedRoots,
 			ui.signal!,
-			message => send({kind: 'busy', message}),
+			progress,
 			fetch,
 			approved,
 			cached,
 		);
-		// The archive is already unpacked. Keep the old restart reminder until the
-		// new folder and its manifest have passed the live workspace checks.
+		let ready: InstallReceipt;
 		try {
-			const current = await compatibleWorkspace(candidate);
-			await safeInstallParent(candidate.directory, [...(await roots(current)), app.getPath('userData')]);
-			ui.signal?.throwIfAborted();
+			await compatibleWorkspace(candidate);
+			await stillCurrent();
+			ready = await bindUpdate(candidate, target, release, ui.signal!, progress);
+			await candidate.executable();
+			await stillCurrent();
 		} catch (cause) {
-			throw new RecoveryRequiredError(
-				'The new copy could not be confirmed for this workspace. Keep using your current app. Check the separate folder before retrying.\n' +
-					candidate.directory,
-				ui.signal?.aborted ? 130 : 1,
-				{cause},
-			);
+			try {
+				await discard({...candidate, target: target.stamp});
+			} catch {
+				throw new RecoveryRequiredError(
+					'Your running app is unchanged. Inspect the unfinished update folder before removing it.\n' +
+						candidate.directory,
+					ui.signal?.aborted ? 130 : 1,
+					{cause},
+				);
+			}
+			throw cause;
 		}
-		installation = candidate;
+		const old = installation;
+		installation = ready;
 		restored = false;
-		updater.installed(installation);
-		await store.rememberInstallation(installation);
+		updater.installed(ready);
+		await store.rememberInstallation(ready);
 		if (store.current.warning)
-			ui.warn('Keep the installation folder. Restart will only be available from this window.');
+			ui.warn('The restart reminder could not be saved. Restart from this window to apply the update.');
+		if (old) await discard(old).catch(() => ui.warn('A previous update could not be removed from app data.'));
 		ui.success(
-			`Installed in ${installation.directory}. Keep the folder together. Pin the new copy to use it for future launches.`,
+			`Repo Lib ${ready.version} is ready. Restart now to replace this app, or choose Later and return to Updates when you are ready.`,
 		);
-		return {installed: {directory: installation.directory, version: release.version}};
+		return {installed: {version: ready.version}};
 	}
 	return {
 		store,
 		drafts,
 		install,
+		restarting: () => restarting,
 		workspaceChanged: (file: ConfigFile | null) => updater.workspaceChanged(file),
 		stopUpdates: () => updater.dispose(),
 	};

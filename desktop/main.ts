@@ -53,7 +53,8 @@ import {
 import type {FormDrafts} from './drafts.js';
 import {Operations, sameBinding, vaultView} from './operations.js';
 import {DesktopStore, profileKey, windowFrame, workspaceWithKeys} from './state.js';
-import {readWorkspaceFile, reviewRemoval, startServices} from './services.js';
+import {readWorkspaceFile} from './replacement.js';
+import {reviewRemoval, startServices} from './services.js';
 
 // Payload may itself be an .asar file. Use native filesystem semantics for the unpacked app.
 process.noAsar = true;
@@ -601,6 +602,11 @@ const handle: HandleRequest = (name, listener) => {
 		) {
 			throw new Error('Unexpected desktop window.');
 		}
+		if (
+			services.restarting() &&
+			['run', 'removeAppData', 'resetPreferences', 'savePreferences', 'edit', 'discardDraft'].includes(name)
+		)
+			throw new Error('An update restart is in progress.');
 		return listener(...args);
 	});
 };
@@ -728,6 +734,19 @@ function createWindow() {
 	win.once('ready-to-show', () => {
 		if (store.frame?.maximized) win.maximize();
 		win.show();
+		if (
+			process.connected &&
+			(app.commandLine.hasSwitch('update-restart') || app.commandLine.hasSwitch('update-failed'))
+		)
+			process.send?.('repo-lib-ready');
+		if (app.commandLine.hasSwitch('update-failed'))
+			void dialog.showMessageBox(win, {
+				type: 'warning',
+				message: 'The update could not be applied.',
+				detail:
+					'Repo Lib reopened your previous version. Check available disk space and installation permissions, then try again from Updates.',
+				buttons: ['OK'],
+			});
 	});
 	void win.loadURL(page);
 }

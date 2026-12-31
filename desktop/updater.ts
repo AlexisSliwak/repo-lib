@@ -26,7 +26,6 @@ export interface UpdateStatus {
 	projectFormat?: Release['projectFormat'];
 	incompatible?: string;
 	notes?: string;
-	installers?: Pick<Release['installers'][number], 'format' | 'digest' | 'name'>[];
 	message?: string;
 	download?: DownloadStatus;
 	installed?: string;
@@ -211,7 +210,6 @@ export class Updater {
 				...(release.projectFormat && {projectFormat: release.projectFormat}),
 				...(incompatible && {incompatible}),
 				notes: release.notes,
-				installers: release.installers.map(({format, digest, name}) => ({format, digest, name})),
 				phase: this.offer ? 'available' : 'current',
 				notify: this.shouldNotify(incompatible),
 			});

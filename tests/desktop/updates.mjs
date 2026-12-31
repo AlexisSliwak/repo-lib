@@ -4,24 +4,46 @@ import {createHash} from 'node:crypto';
 import {writeFileSync} from 'node:fs';
 import {mkdir, readFile, readdir, rename, writeFile} from 'node:fs/promises';
 import path from 'node:path';
-import {app, dialog, shell} from 'electron';
+import {app, dialog} from 'electron';
 import {release} from './release.mjs';
 
 const workspaceFormat = 'repo-lib-workspaces-1';
 const digest = data => createHash('sha256').update(data).digest('hex');
 
-async function testArchive(scratch, version) {
-	if (process.platform !== 'linux') return Buffer.from('Synthetic download for cancellation and verification');
-	const folder = 'Repo Lib-linux-' + process.arch;
-	const root = path.join(scratch, folder);
+async function testBundle(root, version, binary) {
 	const resources = path.join(root, 'resources', 'app');
 	await mkdir(path.join(resources, 'desktop'), {recursive: true});
-	await writeFile(path.join(root, 'Repo Lib'), 'Test fixture, never execute', {mode: 0o700});
+	await writeFile(path.join(root, 'Repo Lib'), binary, {mode: 0o700});
 	await writeFile(
 		path.join(resources, 'package.json'),
 		JSON.stringify({name: 'repo-lib-desktop', version, workspaceFormat, main: 'desktop/main.js'}),
 	);
 	await writeFile(path.join(resources, 'desktop', 'main.js'), '// synthetic fixture');
+	await writeFile(
+		path.join(root, 'repo-lib-files.json'),
+		JSON.stringify((await readdir(root, {recursive: true})).sort()),
+	);
+}
+async function testArchive(scratch, version) {
+	if (process.platform !== 'linux') return Buffer.from('Synthetic download for cancellation and verification');
+	const folder = 'Repo Lib-linux-' + process.arch;
+	const root = path.join(scratch, folder);
+	// The helper really replaces and launches this disposable executable. Fail
+	// unless the original shortcut and custom profile are still in effect.
+	await testBundle(
+		root,
+		version,
+		[
+			'#!/usr/bin/env node',
+			"const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');",
+			'const scratch=process.env.REPO_LIB_TEST_ROOT;',
+			"assert.equal(__filename,path.join(scratch,'installed','Repo Lib'));",
+			"assert.deepEqual(process.argv.slice(2),['--update-restart','--user-data-dir='+path.join(scratch,'profile')]);",
+			'assert.equal(process.env.ELECTRON_RUN_AS_NODE,undefined);',
+			"process.once('disconnect',()=>fs.writeFileSync(path.join(scratch,'relaunch'),'verified',{flag:'wx'}));",
+			"process.send('repo-lib-ready');",
+		].join('\n'),
+	);
 	return execFileSync('/usr/bin/tar', ['-czf', '-', '-C', scratch, folder]);
 }
 
@@ -84,6 +106,15 @@ export async function updateFixture(mode, scratch) {
 		);
 	};
 	const destination = path.join(scratch, 'installed');
+	const {version: runningVersion} = JSON.parse(
+		await readFile(path.join(process.env.REPO_LIB_TEST_APP, 'package.json'), 'utf8'),
+	);
+	if (process.platform === 'linux' && mode !== 'consent') {
+		if (mode === 'download') await testBundle(destination, runningVersion, 'Original app');
+		const getPath = app.getPath.bind(app);
+		app.getPath = name => (name === 'exe' ? path.join(destination, 'Repo Lib') : getPath(name));
+		Object.defineProperty(app, 'isPackaged', {value: true});
+	}
 	const config = await readFile(path.join(scratch, 'config.json'), 'utf8');
 	return async ({run, click, until, win}) => {
 		const saved = () => until("document.querySelector('.preference-status')?.textContent==='Saved on this device'");
@@ -190,7 +221,7 @@ export async function updateFixture(mode, scratch) {
 			await click('Workspace details');
 			await click('Updates');
 			await until("document.querySelector('#release-check').innerText.includes('multiple workspaces')");
-			assert.equal(await run("document.querySelectorAll('.installer-actions button, .portable-update').length"), 0);
+			assert.equal(await run("document.querySelectorAll('.installer-actions button, .app-update').length"), 0);
 			assert.equal(requests.length, 1);
 			// A blocked offer can still be read. The offer body never enters the settings search index.
 			await search('Review faster');
@@ -218,7 +249,7 @@ export async function updateFixture(mode, scratch) {
 				);
 				assert.equal(await run("document.querySelector('#offered-notes-content').scrollTop"), scroll);
 				assert.doesNotMatch(await run("document.querySelector('#offered-notes-content').textContent"), /backup flow/u);
-				assert.equal(await run("document.querySelectorAll('.installer-actions button,.portable-update').length"), 0);
+				assert.equal(await run("document.querySelectorAll('.installer-actions button,.app-update').length"), 0);
 			};
 			await click('Check now');
 			await until("window.repoLib.updateStatus().then(s=>s.phase==='checking')");
@@ -289,7 +320,7 @@ export async function updateFixture(mode, scratch) {
 		assert.equal(await run("document.querySelector('#update-consent').hidden"), true);
 		if (mode === 'download') {
 			// A hidden progress bar can still hold the cancelled transfer's value.
-			const started = () => until("document.querySelector('.portable-update progress:not([hidden])')?.value>0");
+			const started = () => until("document.querySelector('.app-update progress:not([hidden])')?.value>0");
 			await until("!document.querySelector('#update-notice').hidden");
 			assert.equal(requests.length, 1);
 			await click('Review update');
@@ -299,7 +330,7 @@ export async function updateFixture(mode, scratch) {
 			assert.equal(await run("document.querySelector('#automaticDownloads').checked"), false);
 			await run("document.querySelector('#automaticDownloads').click()");
 			await started();
-			await click('Reset Download portable updates automatically to Off');
+			await click('Reset Download updates automatically to Off');
 			await saved();
 			assert.equal(await run('document.activeElement.id'), 'automaticDownloads');
 			assert.equal(await run("document.querySelector('#automaticChecks').checked"), true);
@@ -319,25 +350,27 @@ export async function updateFixture(mode, scratch) {
 			assert.match(await run("document.querySelector('.download-status').textContent"), /verified/);
 			await screen('download');
 			assert.equal(requests.length, 5);
-			await mkdir(destination);
 			if (process.platform === 'linux') {
-				dialog.showOpenDialog = async () => ({canceled: false, filePaths: [destination]});
-				await click('Install in new folder…');
-				await until("document.querySelector('#operation-prompt').innerText.includes('Install the downloaded')");
-				// Replacing the chosen folder while approval is open must stop the install.
+				const staged = async () =>
+					(await readdir(app.getPath('userData'))).filter(name => name.startsWith('Repo Lib ' + version + '-'));
+				dialog.showOpenDialog = async () => assert.fail('An update must not prompt for a folder.');
+				await click('Update', '#release-check button');
+				await until("document.querySelector('#operation-prompt').innerText.includes('Prepare the downloaded')");
+				// Swapping the running app during approval must invalidate that approval.
 				await rename(destination, destination + '-original');
-				await mkdir(destination);
-				await click('Install update', 'dialog button');
+				await testBundle(destination, runningVersion, 'Unapproved app');
+				await click('Prepare update', 'dialog button');
 				await until("!!document.querySelector('#operation-state .failed')");
 				assert.match(
 					await run("document.querySelector('#operation-prompt').innerText"),
-					/folder or its contents changed/,
+					/app, workspace or update changed/,
 				);
 				await screen('install-failure');
-				assert.deepEqual(await readdir(destination), []);
-				assert.deepEqual(await readdir(destination + '-original'), []);
-				assert.equal(await readFile(path.join(scratch, 'config.json'), 'utf8'), config);
+				assert.equal(await readFile(path.join(destination, 'Repo Lib'), 'utf8'), 'Unapproved app');
+				assert.equal(await readFile(file, 'utf8'), config);
 				assert.equal(requests.length, 5);
+				await rename(destination, destination + '-unapproved');
+				await rename(destination + '-original', destination);
 				await click('Done', 'dialog button');
 				// Simulate a config change after the final approval and before extraction finishes.
 				const send = win.webContents.send;
@@ -347,15 +380,15 @@ export async function updateFixture(mode, scratch) {
 					return send.call(this, channel, event, ...rest);
 				};
 				try {
-					await click('Install in new folder…');
-					await click('Install update', 'dialog button');
+					await click('Update', '#release-check button');
+					await click('Prepare update', 'dialog button');
 					await until("!!document.querySelector('#operation-state .failed')");
-					const folders = await readdir(destination);
-					assert.equal(folders.length, 1);
+					const folders = await staged();
 					const notice = await run("document.querySelector('#operation-prompt').innerText");
+					assert.equal(folders.length, 2);
 					assert.ok(
-						notice.includes(path.join(destination, folders[0])),
-						'Report the separate folder even when the configuration becomes unreadable',
+						folders.some(name => notice.includes(path.join(app.getPath('userData'), name))),
+						'Report the unfinished update if its workspace is unreadable',
 					);
 					assert.equal(await run('window.repoLib.updateStatus().then(s=>s.installed)'), undefined);
 					assert.equal(requests.length, 5);
@@ -363,15 +396,13 @@ export async function updateFixture(mode, scratch) {
 					win.webContents.send = send;
 					await writeFile(file, config);
 				}
-				await rename(destination, destination + '-unconfirmed');
-				await mkdir(destination);
 				await click('Done', 'dialog button');
-				await click('Install in new folder…');
-				await click('Install update', 'dialog button');
+				await click('Update', '#release-check button');
+				await click('Prepare update', 'dialog button');
 				await until("!!document.querySelector('#operation-state .completed')");
 				await click('Later', 'dialog button');
 				await until("!document.querySelector('dialog[open]') && !document.querySelector('#ready-update').hidden");
-				assert.equal((await readdir(destination)).length, 1);
+				assert.equal(await readFile(path.join(destination, 'Repo Lib'), 'utf8'), 'Original app');
 				assert.equal(requests.length, 5);
 			}
 			await run("document.querySelector('#notifications').click()");
@@ -397,13 +428,7 @@ export async function updateFixture(mode, scratch) {
 		await click('Restart ready');
 		assert.equal(await run('document.activeElement.id'), 'pending-install');
 		await screen('restart');
-		let location = '';
-		shell.showItemInFolder = where => {
-			location = where;
-		};
-		await click('Show in folder');
-		const [folder] = await readdir(destination);
-		const expected = path.join(destination, folder, 'Repo Lib-linux-' + process.arch, 'Repo Lib');
+		assert.doesNotMatch(await run("document.querySelector('.pending-install').innerText"), /Show in folder/);
 		const confirmed = () =>
 			new Promise(resolve => {
 				dialog.showMessageBox = async (_win, options) => {
@@ -413,20 +438,16 @@ export async function updateFixture(mode, scratch) {
 				};
 			});
 		const keep = confirmed();
-		await click('Forget reminder');
-		assert.ok((await keep).includes('stay in its installation folder'));
+		await click('Discard update');
+		assert.ok((await keep).includes('current app and settings'));
 		assert.equal(await run("document.querySelector('#ready-update').hidden"), false);
 		const detail = confirmed();
 		await click('Update and Restart');
-		assert.ok((await detail).includes(folder));
-		assert.equal(location, expected);
+		assert.ok((await detail).includes('current location'));
+		assert.equal(await readFile(path.join(destination, 'Repo Lib'), 'utf8'), 'Original app');
 		dialog.showMessageBox = async () => ({response: 1});
-		app.relaunch = options => {
-			assert.deepEqual(options, {args: ['--user-data-dir=' + app.getPath('userData')], execPath: expected});
-			assert.equal(requests.length, 1);
-			writeFileSync(path.join(scratch, 'relaunch'), 'verified', {flag: 'wx'});
-			console.log('Confirmed muted startup, saved install and explicit restart into the verified executable.');
-		};
+		app.relaunch = () => assert.fail('Never relaunch directly into a downloaded folder.');
+		assert.equal(requests.length, 1);
 		await click('Update and Restart');
 	};
 }

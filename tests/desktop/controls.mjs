@@ -164,20 +164,10 @@ export async function checkDesktopControls({win, scratch, run, until, click, inp
 	await click('What’s New · 99.0.0', 'summary');
 	assert.match(await run("document.querySelector('#release-check').innerText"), /Review faster/);
 	assert.equal(await run("!!document.querySelector('#release-check img')"), false);
-	await run("document.querySelector('.installer-actions button').click()");
-	await until("document.querySelector('.preference-status')?.innerText.includes('Download requested')");
-	const installer = opened.pop();
-	assert.equal(installer.origin, 'https://github.com');
-	assert.ok(
-		installer.pathname.endsWith(
-			'/releases/download/v99.0.0/repo-lib-99.0.0-' +
-				{linux: 'linux', darwin: 'macos', win32: 'windows'}[process.platform] +
-				'-' +
-				process.arch +
-				'.' +
-				{linux: 'deb', darwin: 'pkg', win32: 'exe'}[process.platform],
-		),
-	);
+	assert.equal(await run("document.querySelector('#release-check .primary.install-download')?.innerText"), 'Update');
+	assert.doesNotMatch(await run("document.querySelector('#release-check').innerText"), /installer|new folder/iu);
+	assert.equal(await run('typeof window.repoLib.downloadInstaller'), 'undefined');
+	assert.equal(opened.length, 0);
 	await select('update-channel', 'Nightly');
 	await run("document.querySelector('#notifications').click()");
 	await saved();
@@ -199,12 +189,15 @@ export async function checkDesktopControls({win, scratch, run, until, click, inp
 	win.setSize(840, 580);
 	await until('window.innerWidth<=980');
 	await shot('compact');
-	selectFolder(files);
-	await click('Install in new folder…');
-	await until("document.querySelector('.prompt-title')?.innerText.includes('shortcuts stay unchanged')");
+	const choose = dialog.showOpenDialog;
+	dialog.showOpenDialog = async () => assert.fail('An update must use the running app location');
+	await click('Update', '#release-check button');
+	await until("document.querySelector('.prompt-title')?.innerText.includes('existing shortcuts')");
 	await click('No', 'dialog button');
 	await click('Done', 'dialog button');
 	await until("!document.querySelector('dialog[open]')");
+	dialog.showOpenDialog = choose;
+	selectFolder(files);
 	assert.deepEqual(await readdir(files), []);
 	assert.equal(requests.length, 3);
 	// The other channel may legitimately offer an earlier build. Exercise
@@ -221,18 +214,14 @@ export async function checkDesktopControls({win, scratch, run, until, click, inp
 	};
 	await click('Check now');
 	await until("document.querySelector('#release-check').innerText.includes('cannot read your profiles')");
-	assert.equal(await run("document.querySelectorAll('.installer-actions button,.portable-update').length"), 0);
+	assert.equal(await run("document.querySelectorAll('.installer-actions button,.app-update').length"), 0);
 	const blocked = await run(`(async()=>{
-		const {version,installers}=await window.repoLib.updateStatus();
-		const installer=installers[0];
-		const error=await window.repoLib.downloadInstaller(version,installer.name,installer.digest).then(()=>'',e=>e.message);
+		const {version}=await window.repoLib.updateStatus();
 		await window.repoLib.backgroundDownload(version,'start');
-		const result=await window.repoLib.run('installUpdate');
-		return [error,result.status,result.message];
+		return window.repoLib.run('installUpdate');
 	})()`);
-	assert.match(blocked[0], /cannot read your profiles/);
-	assert.equal(blocked[1], 'failed');
-	assert.match(blocked[2], /cannot read your profiles/);
+	assert.equal(blocked.status, 'failed');
+	assert.match(blocked.message, /cannot read your profiles/);
 	await until("window.repoLib.updateStatus().then(s=>s.download?.phase==='error')");
 	assert.equal(metadataOnly, 1);
 	if (legacyNightly) {
@@ -245,14 +234,10 @@ export async function checkDesktopControls({win, scratch, run, until, click, inp
 		};
 		await click('Check now');
 		await until("document.querySelector('#release-check').innerText.includes('erase unfinished drafts')");
-		assert.equal(await run("document.querySelectorAll('.installer-actions button,.portable-update').length"), 0);
-		const errors = await run(`(async()=>{
-			const {version,installers:[item]}=await window.repoLib.updateStatus();
-			const native = await window.repoLib.downloadInstaller(version,item.name,item.digest).then(()=>'',e=>e.message);
-			const portable = await window.repoLib.run('installUpdate');
-			return [native, portable.message];
-		})()`);
-		for (const error of errors) assert.match(error, /newer Nightly/);
+		assert.equal(await run("document.querySelectorAll('.installer-actions button,.app-update').length"), 0);
+		const unsafeUpdate = await run("window.repoLib.run('installUpdate')");
+		assert.equal(unsafeUpdate.status, 'failed');
+		assert.match(unsafeUpdate.message, /newer Nightly/);
 		assert.equal(metadataOnly, 2);
 	}
 	assert.equal(opened.length, 0);

@@ -1,5 +1,6 @@
 ## In this nightly
 
+- **Workspace details → Updates** now updates the app in place. Choose **Update**, then **Update and Restart** or **Later**. Keep using the same shortcuts. Checks and background downloads still need separate permission. If your current version only offers an installer or another folder, install this build once to get the new updater.
 - **Restore files only** or `repo-lib restore --path .env` reviews saved files offline, even with uncommitted work. Git and tracked copies stay unchanged. **Restore** and `pull` keep their normal Git checks.
 - Expand a file to **Restore file** or **Remove saved copy…**. The latter keeps your checkout file. Check the shared or profile scope carefully. There is no undo.
 - Recover a missing checkout with **Re-clone project…** or reconnect a project you moved. Archive unused projects to leave them out of sync and future backups. **Archiving or reconnecting requires version 3 support on every client.** The original copies stay saved.
@@ -35,7 +36,6 @@
 - **Restore** asks before an incoming fast-forward. If the check fails, open **Repository settings** from the result. Choose **Use as source** beside the intended fetch URL, then confirm. Changing a branch upstream requires separate approval.
 - **Discover new** suggests only new, untracked, non-ignored files. CLI `push` and `pull` ask before removing saved copies now tracked by Git. On a case-insensitive checkout, a different spelling cannot turn a tracked file into private payload. Both clients reject new restore addresses with hidden parameters or credentials.
 - The app remembers the layout and sidebar. Recover an interrupted form or edit a rejected entry without replaying approvals. **Help & logs** offers separate confirmation before removing desktop data.
-- **Workspace details → Updates** shows release notes and the installer for your system. Allow or decline automatic checks at launch. Background downloads need separate permission. Install a portable copy in a new folder, then choose **Update and Restart** or **Later**.
 
 **Before enabling encryption**, use a build with vault support on every client. Encrypted workspace lists require a newer format even for one worktree. The CLI needs Node.js 22.13 or newer with SQLite support.
 

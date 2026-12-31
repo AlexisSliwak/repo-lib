@@ -64,7 +64,7 @@ const titles: Record<Command, string> = {
 	workspace: 'Workspaces',
 	vault: 'Encrypted library',
 	lock: 'Lock library',
-	installUpdate: 'Install portable update',
+	installUpdate: 'Update Repo Lib',
 	exportWorkspace: 'Export workspace',
 	importWorkspace: 'Import workspace',
 	register: 'Add project',
@@ -1848,7 +1848,7 @@ async function execute(command: Command, request: CommandRequest | undefined, re
 	if (outcome.status === 'failed' && !outcome.retryRemote && !failedUnlock) {
 		const step =
 			command === 'installUpdate'
-				? 'Return to Updates to check again or download the installer from GitHub Releases.'
+				? 'Return to Updates to check again. Your current app is still running.'
 				: command === 'pull'
 					? 'Check Repository settings and review any completed Git changes before trying again.'
 					: command === 'importWorkspace' || command === 'exportWorkspace'
@@ -1903,19 +1903,18 @@ async function execute(command: Command, request: CommandRequest | undefined, re
 	}
 	if (outcome.installed) {
 		const {version} = outcome.installed;
-		const open = async (relaunch: boolean) => {
+		const open = async () => {
 			const controls = actions.querySelectorAll('button');
 			for (const control of controls) control.disabled = true;
 			try {
-				await api.openInstalled(relaunch, version);
+				await api.openInstalled(version);
 			} catch (error) {
 				$('operation-state').textContent = errorText(error);
 			} finally {
 				for (const control of controls) control.disabled = false;
 			}
 		};
-		actions.prepend(button('Show in folder', () => void open(false)));
-		actions.append(button('Update and Restart', () => void open(true), 'primary'));
+		actions.append(button('Update and Restart', () => void open(), 'primary'));
 	}
 	done.focus();
 }

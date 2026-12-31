@@ -223,6 +223,9 @@ function installReceipt(value: unknown): InstallReceipt | null {
 		(value.projectFormat !== undefined && value.projectFormat !== projectFormat) ||
 		(value.vaultFormat !== undefined &&
 			(value.vaultFormat !== vaultFormat || value.workspaceFormat !== workspaceFormat)) ||
+		(value.target !== undefined && (typeof value.target !== 'string' || !/^[a-f0-9]{64}$/u.test(value.target))) ||
+		(value.packageDigest !== undefined &&
+			(!value.target || typeof value.packageDigest !== 'string' || !/^[a-f0-9]{64}$/u.test(value.packageDigest))) ||
 		typeof value.stamp !== 'string' ||
 		!/^[a-f0-9]{64}$/u.test(value.stamp) ||
 		typeof value.directory !== 'string' ||
@@ -240,6 +243,8 @@ function installReceipt(value: unknown): InstallReceipt | null {
 	return {
 		version: value.version,
 		stamp: value.stamp,
+		...(value.target && {target: value.target}),
+		...(value.packageDigest && {packageDigest: value.packageDigest}),
 		directory: value.directory,
 		...(value.workspaceFormat && {workspaceFormat: value.workspaceFormat}),
 		...(value.vaultFormat && {vaultFormat: value.vaultFormat}),
@@ -319,6 +324,8 @@ function unsupportedState(data: Record<string, unknown>) {
 		unknownFields(data.pendingInstall, [
 			'version',
 			'stamp',
+			'target',
+			'packageDigest',
 			'directory',
 			'workspaceFormat',
 			'vaultFormat',

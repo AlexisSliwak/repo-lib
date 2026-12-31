@@ -1,5 +1,6 @@
 // Ship the same offline highlights with the desktop app and the npm CLI.
 export const highlights = [
+	'Choose Update in Workspace details to replace the running app in place. Choose Update and Restart or Later. Keep using your existing shortcuts.',
 	'Restore files only or repo-lib restore --path .env reviews private files without updating Git. Remove saved copy keeps your local file.',
 	'Re-clone a missing checkout, reconnect one you moved or archive an unused project. Archiving and reconnecting require version 3 support and exclude the original project from new backups.',
 	'Encrypted workspaces lock on sleep. Add several projects at once, right-click a checkout path, adjust zoom in View and check the last desktop backup date.',
@@ -27,5 +28,5 @@ export const highlights = [
 	'Use the quick switcher to find settings, change profiles or open the next project to review. Ctrl+Up and Ctrl+Down jump between groups.',
 	'Choose Edit entries to correct a form before approval. Recover an interrupted desktop form and review each step again.',
 	'Filter local diagnostics by date, action, outcome or reason. Help & logs lets you remove local desktop data separately.',
-	'The desktop app remembers your layout. Choose whether to check GitHub automatically and whether to download portable updates in the background.',
+	'The desktop app remembers your layout. Choose whether to check GitHub automatically and whether to download updates in the background.',
 ];

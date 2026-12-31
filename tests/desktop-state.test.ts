@@ -605,6 +605,36 @@ it('keeps only a validated portable install receipt across a reset and restart, 
 		expect(reopen.pendingInstall).toBeNull();
 	}
 });
+it('round-trips a bound update and refuses malformed target or package digests', async () => {
+	await using box = await createSandbox();
+	const store = new DesktopStore(box.root, box);
+	const receipt = {
+		version: '1.2.3',
+		directory: path.join(box.root, 'Repo Lib 1.2.3-X7KsrY'),
+		stamp: 'a'.repeat(64),
+		target: 'b'.repeat(64),
+		packageDigest: 'c'.repeat(64),
+	};
+	await store.rememberInstallation(receipt);
+	const file = path.join(box.root, 'repo-lib-desktop.json');
+	const saved = JSON.parse(await readFile(file, 'utf8'));
+	const reopened = new DesktopStore(box.root, box);
+	await reopened.load();
+	expect(reopened.pendingInstall).toEqual(receipt);
+	for (const invalid of [
+		{target: false},
+		{target: undefined},
+		{target: 'b'.repeat(63)},
+		{packageDigest: true},
+		{packageDigest: 'not-a-digest'},
+	]) {
+		await writeFile(file, JSON.stringify({...saved, pendingInstall: {...receipt, ...invalid}}));
+		const untrusted = new DesktopStore(box.root, box);
+		await untrusted.load();
+		expect(untrusted.pendingInstall).toBeNull();
+	}
+});
+
 it('retains supported workspace compatibility on a postponed install and rejects unknown formats on disk', async () => {
 	await using box = await createSandbox();
 	const file = path.join(box.root, 'repo-lib-desktop.json');

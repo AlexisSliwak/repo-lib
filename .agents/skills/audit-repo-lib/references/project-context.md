@@ -190,16 +190,22 @@ in Help & logs and the uninstall review. Replace the state file during approval
 and check that neither removal nor shutdown writes touch the replacement.
 
 Follow a channel change through `desktop/updater.ts`, `desktop/releases.ts`
-and `desktop/installer.ts`. Check both launch consent answers across restarts,
+and `desktop/installer.ts` into `desktop/replacement.ts`,
+`desktop/update-handoff.ts` and `desktop/update-worker.ts`. Check both launch
+consent answers across restarts,
 manual checks, independent notices and automatic download opt-in. Complete a
 check and download while typing. Verify withdrawal, cancellation, stale
 responses and focus in `tests/desktop/updates.mjs`. Compare running and offered
-release notes with `repo-lib whats-new` and the release bodies. Verify the native
-installer choice, metadata, redirects, checksums, cached bytes and archive paths
-before use. Exercise directory replacement, incompatible profiles, legacy
-desktop writers that drop drafts and consent, postponement and changes before
-relaunch. Use `tests/desktop-updates.test.ts` and the offline
-archive install in `scripts/verify-update.mjs`. Keep all test installs isolated.
+release notes with `repo-lib whats-new` and the release bodies. Check metadata,
+redirects, checksums, cached bytes and archive paths. Test Stable → Nightly →
+Stable with an existing shortcut. Manual and automatic offers must update the
+running copy without opening a browser, asking for a folder or switching to a
+second installation. Verify package ownership, unrelated files, explicit quit,
+interrupted preparation, rollback on startup failure and postponed restart.
+Try incompatible profiles, legacy desktop writers that drop drafts or consent,
+and changed files before relaunch. Use `tests/desktop-updates.test.ts`,
+`tests/desktop-replacement.test.ts` and the offline update in
+`scripts/verify-update.mjs`. Keep all test installs isolated.
 Compare the `repo-lib-workspaces-1`, `repo-lib-vaults-1` and `repo-lib-projects-3` markers in `scripts/release-assets.mjs`
 with the staged manifest, download and installation receipt. Convert a
 workspace while an offer is visible. The previous offer must be rechecked
@@ -757,7 +763,9 @@ and `tests/release.test.mjs`. Only the stable draft and nightly publish jobs
 need write access. Require the full matrix for the same commit, an unused tag,
 eight installers, six updater archives and one CLI with verified checksums.
 Check both channels' download links against the promoted files and verify that
-the desktop updater selects its exact native installer and portable archive.
+the updater checks the matching archive and any required system package.
+Check the app inventory and the original executable path after rollback and
+after a successful update.
 Check that Windows silent and elevated uninstall retain desktop data.
 Exercise missing,
 extra, linked and corrupt entries in synthetic fixtures. Stable and npm releases

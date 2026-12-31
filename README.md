@@ -27,9 +27,9 @@ Named workspaces, file checks, the quick switcher, profiles and change-aware
 Restore require a recent nightly or a build from current source. The **Nightly**
 badge identifies prereleases.
 **Workspace details → Updates** shows the running version, channel and
-**What’s New**. This guide follows current source. Older releases may lack
-the update prompt, form recovery or background downloads. If your copy has
-no **Updates** tab, use a newer installer from Releases.
+**What’s New**. Use [Update](#updating-the-app) for an existing installation.
+If your build only offers an installer or a separate folder, install a newer
+build once to get in-place updates.
 
 Choose your installer in the release's **Desktop installers** table. Use
 `x64` for Intel or AMD processors and `arm64` for Apple silicon or other
@@ -350,9 +350,8 @@ Open **Workspace details → Updates**. Choose **Stable** (the default) or
 or the offered release. Each has its own search. Use **Show context** to see
 the surrounding notes. Press Enter or Shift+Enter to move between matches.
 Checking the same version again keeps your search and position.
-Switching back can offer an older
-Stable version.
-The running build stays the same until you launch the new one. Repo Lib
+Switching back can offer an older Stable version.
+The running build stays the same until you choose **Update and Restart**. Repo Lib
 blocks builds that cannot read your profiles, version 3 project archives or
 workspace list, including inactive and archived entries. It also blocks
 four early 0.3.0 Nightlies that erase drafts and update choices on launch.
@@ -366,31 +365,31 @@ controls in-app alerts separately. **Review update** opens the offer and
 **Dismiss** hides that version for this session. Manual checks work with both
 switches off.
 
-- **Update the installed app.** Use the matching installer button to start
-  the download in your browser. Verify the [checksum](#desktop-app), quit
-  Repo Lib and run the installer. Stable and Nightly share the application
-  menu location. Linux package managers may ask you to approve a downgrade.
-- **Keep a separate portable copy.** Choose **Install in new folder…** and
-  select a private parent folder outside Git, all workspaces and app data.
-  Review the version and destination. Repo Lib downloads, verifies and
-  extracts the build there. The old app and its shortcuts stay in place.
-- **Download while you work.** Choose **Download in background** for one
-  portable update. With automatic checks enabled, you can separately allow
-  automatic downloads. Turning that option off stops automatic downloads.
-  Cancel a transfer or discard a verified download to start fresh. Downloads
-  last until installation or quit. Every installation needs approval.
-- **Switch when ready.** Choose **Update and Restart** or **Later**.
-  **Restart ready** in the sidebar and the Updates tab let you return after
-  closing the app. Check the folder when prompted. If the new copy moved or
-  changed, **Forget reminder** leaves it in place and lets you install again.
-  Keep the folder together and repin your shortcuts if you want to use it
-  by default.
+- **Update** prepares the selected build in app data. Check the version and
+  choose **Prepare update**. Repo Lib verifies the download and checks that
+  the new build can open your workspaces. You can keep using the current app
+  until you restart.
+- **Update and Restart** replaces the running app at the same location.
+  Keep using your existing shortcuts. **Later** leaves the update ready, even
+  after you quit. Return through **Restart ready** or **Updates**. Choose
+  **Discard update** to cancel a prepared update.
+- **Download in background** fetches a single update while you work.
+  Automatic downloads need separate permission and automatic checks.
+  Turning off permission stops automatic downloads. You can cancel or
+  discard a download. Downloads last until you prepare the update or quit.
 
-Repo Lib checks the portable archive against the GitHub release digest and
-`SHA256SUMS`. Extraction uses the system `tar` on Windows and Linux. macOS
-also uses `ditto` and `codesign`. If verification fails, check your connection
-and free space, then try again or use the [installer](#desktop-app). Inspect
-any reported unfinished folder before removing it.
+Repo Lib checks the release digest and `SHA256SUMS`, then uses the system
+`tar` to inspect the archive. macOS also uses `ditto` and `codesign`.
+Leave personal files outside the app folder. Repo Lib needs room to prepare
+a replacement and keep the previous copy until startup succeeds. If the new
+app fails to start, Repo Lib tries to restore the previous copy. Check free
+space and folder permissions before retrying. Inspect any reported unfinished
+folder before removing it.
+
+Linux system installations under `/opt/repo-lib` use PackageKit to apply the
+verified DEB or RPM. The package manager controls authorization and may
+decline a downgrade. If PackageKit is unavailable, ask your administrator to
+update the system package. Portable Linux copies use the app's own updater.
 
 ### Uninstalling
 
@@ -1616,7 +1615,9 @@ and uninstalls the app. macOS CI expands the package, checks the app signature
 and architecture, and launches the bundled executable with a disposable profile.
 Linux CI checks both package formats, the launcher and the installed files.
 Before upload, each job passes its portable archive through the updater offline,
-verifies the installed resources and checks that a changed app cannot relaunch.
+verifies the installed resources, simulates a failed startup, checks rollback
+and runs the replacement at the original path. A changed download must fail
+verification before launch.
 
 For a development build, open a successful `main` run and download the artifact
 for your platform. Artifacts expire after seven days. The Linux x64 artifact
@@ -1667,7 +1668,10 @@ reports, private files and local configuration out of Git.
   manages profile choices and `desktop/activity.ts` shows session results.
   `desktop/services.ts` connects local preferences, diagnostics and help to the
   renderer. `desktop/updater.ts` manages checks and offers. `desktop/installer.ts`
-  extracts verified downloads into a new portable app directory.
+  verifies and stages downloads. `desktop/replacement.ts` checks the running
+  app and prepares the swap. `desktop/update-handoff.ts` starts
+  `desktop/update-worker.ts` to finish after an approved quit and restore the
+  previous version if startup fails.
   `scripts/stage-desktop.mjs` lists the runtime files included in desktop builds.
 
 - `src/cli.tsx` dispatches commands. The CLI and desktop share workspace,

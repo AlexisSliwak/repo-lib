@@ -34,9 +34,8 @@ const api: DesktopApi = {
 	checkUpdates: () => ipcRenderer.invoke('repo:checkUpdates'),
 	backgroundDownload: (version, action) => ipcRenderer.invoke('repo:backgroundDownload', version, action),
 	dismissUpdate: () => ipcRenderer.invoke('repo:dismissUpdate'),
-	downloadInstaller: (version, name, digest) => ipcRenderer.invoke('repo:downloadInstaller', version, name, digest),
 	forgetInstalled: version => ipcRenderer.invoke('repo:forgetInstalled', version),
-	openInstalled: (relaunch, version) => ipcRenderer.invoke('repo:openInstalled', relaunch, version),
+	openInstalled: version => ipcRenderer.invoke('repo:openInstalled', version),
 	onUpdate: listener => {
 		const receive = (_event: Electron.IpcRendererEvent, value: Parameters<typeof listener>[0]) => listener(value);
 		ipcRenderer.on('repo:update', receive);

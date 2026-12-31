@@ -4,6 +4,7 @@ import {spawn, execFileSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {once} from 'node:events';
+import {setTimeout as delay} from 'node:timers/promises';
 import electron from 'electron';
 import {output, root} from './stage-desktop.mjs';
 import {packagedApp} from './verify-desktop.mjs';
@@ -87,6 +88,14 @@ try {
 		} finally {
 			clearTimeout(timer);
 		}
+		if (process.platform === 'linux' && mode === 'postpone') {
+			for (let attempt = 0; attempt < 200; attempt++) {
+				if ((await readFile(path.join(updates, 'relaunch'), 'utf8').catch(() => '')) === 'verified') break;
+				await delay(100);
+			}
+			assert.equal(await readFile(path.join(updates, 'relaunch'), 'utf8'), 'verified');
+			console.log('Verified the real update worker, original executable path and explicit restart.');
+		}
 		if (uninstall) {
 			assert.deepEqual(await readFile(path.join(fixture, 'config.json')), workspace);
 			assert.equal(await readFile(path.join(fixture, mode), 'utf8'), 'reviewed');
@@ -100,8 +109,6 @@ try {
 			console.log('Verified optional app data removal, preserving workspace and other files.');
 		}
 	}
-	if (process.platform === 'linux' && (await readFile(path.join(updates, 'relaunch'), 'utf8')) !== 'verified')
-		throw new Error('Restart was not requested.');
 } finally {
 	await rm(scratch, {recursive: true, force: true, maxRetries: 5, retryDelay: 150});
 }

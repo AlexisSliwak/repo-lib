@@ -1,5 +1,5 @@
 import {execFileSync} from 'node:child_process';
-import {mkdir, mkdtemp, rm, readFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, rm, readFile, readdir, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {packager} from '@electron/packager';
@@ -49,6 +49,12 @@ try {
 	if (targets.length !== 1) throw new Error('Expected a single desktop application.');
 	const [target] = targets;
 	await verifyDesktop(stage, packagedApp(target, platform));
+	// A portable directory may also contain personal files. Refuse to retire
+	// anything outside the package inventory. macOS seals its own bundle.
+	if (platform !== 'darwin') {
+		const files = (await readdir(target, {recursive: true})).map(name => name.split(path.sep).join('/')).sort();
+		await writeFile(path.join(target, 'repo-lib-files.json'), JSON.stringify(files), {flag: 'wx'});
+	}
 	console.log(`Verified desktop application: ${target}`);
 } finally {
 	await rm(scratch, {recursive: true, force: true});

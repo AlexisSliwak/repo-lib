@@ -50,7 +50,7 @@ export function downloadNotes(site, version) {
 		'<!-- repo-lib-projects-3 -->',
 		'## Desktop installers',
 		'',
-		'Download and run the installer for your system. Git must be on your PATH.',
+		'For first installs and recovery, use the installer for your system. Git must be on your PATH.',
 		'',
 		'| System | Intel / AMD | Arm / Apple silicon |',
 		'| --- | --- | --- |',
