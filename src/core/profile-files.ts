@@ -147,7 +147,6 @@ export async function applyProfileSwitch(
 		if (inspect.length)
 			throw new ProfileRecoveryError(
 				`${errorMessage(error)} The profile switch could not be fully undone. Check these worktree files before syncing:\n${inspect.join('\n')}`,
-				1,
 				{cause: error},
 			);
 		throw error;

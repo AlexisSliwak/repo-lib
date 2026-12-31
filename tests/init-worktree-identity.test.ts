@@ -27,7 +27,8 @@ it.each(['replaced', 'redirected'].flatMap(change => [false, true].map(existing 
 		if (existing) await mkdir(sandbox.library);
 		await mkdir(path.dirname(sandbox.configPath));
 		const ui = new FakeUi({select: ['existing'], text: [sandbox.library, sandbox.worktree]});
-		ui.confirm = async () => {
+		ui.confirm = async message => {
+			if (message.startsWith('Create your local library')) return true;
 			await writeFile(sandbox.configPath, 'previous configuration');
 			const original = path.join(sandbox.root, 'original');
 			await rename(sandbox.worktree, original);
@@ -56,7 +57,7 @@ it('preserves the published library and previous configuration if the worktree c
 			await mkdir(sandbox.worktree);
 		}
 	};
-	const ui = new FakeUi({select: ['existing'], confirm: [true], text: [sandbox.library, sandbox.worktree]});
+	const ui = new FakeUi({select: ['existing'], confirm: [true, true], text: [sandbox.library, sandbox.worktree]});
 	await expect(initWorkflow(ui, sandbox)).rejects.toThrow(/worktree directory changed/iu);
 	expect(await readFile(sandbox.configPath, 'utf8')).toBe('previous configuration');
 	expect(await readdir(sandbox.library)).toEqual(['project']);

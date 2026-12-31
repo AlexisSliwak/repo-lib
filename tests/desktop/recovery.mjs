@@ -56,7 +56,7 @@ export async function checkRecovery({scratch, win, run, until, click, input}) {
 	assert.equal(await readFile(configFile, 'utf8'), config);
 	assert.deepEqual(await readdir(worktreeRoot), before);
 	assert.doesNotMatch(await run("window.repoLib.diagnostics('read')"), /example\.invalid|unsaved-name|corrected-name/);
-	// A CLI switch after launch should bind a new form to the freshly opened profile.
+	// A profile switch outside the window after launch should bind a new form to the freshly opened profile.
 	const changed = JSON.parse(config);
 	changed.profiles[0].active = false;
 	await writeFile(configFile, JSON.stringify(changed));

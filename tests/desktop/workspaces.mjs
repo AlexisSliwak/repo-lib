@@ -167,7 +167,7 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 	await click('app', '#project-nav button');
 	await until("document.querySelector('.file-row .path')?.textContent==='personal-only'");
 
-	// Use the staged CLI workflow while a same-named desktop project is open.
+	// Switch the active workspace from a second client while a same-named project is open.
 	await visitProjectHistory({run, until, click});
 	const {workspaceWorkflow} = await import(
 		pathToFileURL(path.join(process.env.REPO_LIB_TEST_APP, 'src/core/workflows.js')).href
@@ -192,7 +192,7 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 	await ready('Personal');
 	assert.equal(JSON.parse(await readFile(configPath, 'utf8')).active, 'Personal');
 
-	// Create a third pair from a backup through the same questions as the CLI.
+	// Import a backup as a third workspace.
 	const backups = path.join(scratch, 'backups');
 	const copy = path.join(scratch, 'copy');
 	await mkdir(backups);
@@ -878,5 +878,7 @@ async function checkEncryptedLibraries({scratch, win, run, until, click, input, 
 	assert.doesNotMatch(diagnostics + state, /personal-only|checkout edit/);
 	const recorded = diagnostics + state + (await readFile(configPath, 'utf8'));
 	assert.equal(recorded.includes(phrase) || recorded.includes(backupPhrase), false);
-	console.log('Verified masked setup, lock, unlock, file linking, stale reviews, CLI switches and crash isolation.');
+	console.log(
+		'Verified masked setup, lock, unlock, file linking, stale reviews, external workspace switches and crash isolation.',
+	);
 }

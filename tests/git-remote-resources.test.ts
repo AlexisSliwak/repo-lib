@@ -151,7 +151,7 @@ it.each([false, true])('bounds initialization across repositories and drains can
 	Object.assign(measured, {active: 0, peak: 0, total: 0});
 	if (cancelled) measured.cancel = new AbortController();
 	const ui = Object.assign(
-		new FakeUi({select: ['existing'], text: [sandbox.library, sandbox.worktree]}),
+		new FakeUi({confirm: [true], select: ['existing'], text: [sandbox.library, sandbox.worktree]}),
 		measured.cancel === undefined ? {} : {signal: measured.cancel.signal},
 	);
 	const result = initWorkflow(ui, {configPath: sandbox.configPath});

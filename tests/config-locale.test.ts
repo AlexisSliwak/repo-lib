@@ -36,7 +36,7 @@ it('registers and copies a new project using a legacy locale-ordered configurati
 	const config = await createConfig({libraryRoot: sandbox.library, worktreeRoot: sandbox.worktree});
 	await writeFile(sandbox.configPath, JSON.stringify({...config, projects: ['z', 'ä']}));
 	await writeFile(path.join(project, 'private.env'), 'synthetic-private-data');
-	await addWorkflow(new FakeUi(), ['private.env'], sandbox.options(project));
+	await addWorkflow(new FakeUi({confirm: [true]}), ['private.env'], sandbox.options(project));
 	expect((await loadConfig(sandbox)).projects).toEqual(['new', 'z', 'ä']);
 	expect(await readText(sandbox.library, 'new', 'private.env')).toBe('synthetic-private-data');
 });

@@ -137,7 +137,6 @@ jobs:
             delivery/repo-lib-*.rpm
             delivery/repo-lib-*.tar.gz
             delivery/repo-lib-*.zip
-            delivery/repo-lib-*.tgz
             delivery/SHA256SUMS
           if-no-files-found: error
           retention-days: 7

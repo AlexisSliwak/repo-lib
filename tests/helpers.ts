@@ -3,7 +3,7 @@ import {mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile} from 'node:f
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {promisify} from 'node:util';
-import type {SelectOption, WorkflowUi} from '../src/core/workflows.js';
+import type {ReadReviewFile, SelectOption, SyncReview, TransferReview, WorkflowUi} from '../src/core/workflows.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -113,6 +113,7 @@ export async function shortFilename(directory: string, name: string): Promise<st
 export class FakeUi implements WorkflowUi {
 	readonly signal?: AbortSignal;
 	readonly messages: Array<{kind: string; message: string}> = [];
+	readonly reviews: SyncReview[] = [];
 	readonly textAnswers: string[];
 	readonly selectAnswers: string[];
 	readonly confirmAnswers: boolean[];
@@ -148,6 +149,15 @@ export class FakeUi implements WorkflowUi {
 	async confirm(message: string): Promise<boolean> {
 		this.messages.push({kind: 'prompt:confirm', message});
 		return this.confirmAnswers.shift() ?? false;
+	}
+
+	async reviewSync(plan: SyncReview, _read: ReadReviewFile): Promise<boolean | string[]> {
+		this.reviews.push(plan);
+		return this.confirmAnswers.shift() ?? false;
+	}
+
+	reviewTransfer(message: string, _label: string, _plan: TransferReview) {
+		return this.confirm(message);
 	}
 
 	info(message: string): void {

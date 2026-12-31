@@ -15,7 +15,6 @@ import {
 	configureRemoteWorkflow,
 	inspectProjectWorkflow,
 	profileWorkflow,
-	projectFilesWorkflow,
 	registerWorkflow,
 	repositoryInfoWorkflow,
 	vaultWorkflow,
@@ -40,7 +39,7 @@ async function fixture(box: Sandbox, origin?: string) {
 	await vaultWorkflow(setup, {action: 'create'}, options);
 	const local = (text: string) => writeFile(path.join(options.cwd, file), text);
 	const profile = (request: ProfileRequest, ui: WorkflowUi = client()) => profileWorkflow(ui, request, options);
-	const view = async () => (await projectFilesWorkflow(client(), options)).profile;
+	const view = async () => (await inspectProjectWorkflow(client(), options)).profile;
 	await local(base);
 	await addWorkflow(client(), [file], options);
 
@@ -54,7 +53,7 @@ async function fixture(box: Sandbox, origin?: string) {
 		return other;
 	}
 	const link = (action: 'share' | 'join', selected: typeof options) =>
-		vaultWorkflow(client(), {action, file}, selected);
+		vaultWorkflow(client(), action === 'join' ? {action, file: ''} : {action, file}, selected);
 	return {client, options, local, profile, view, peer, link};
 }
 
@@ -269,7 +268,7 @@ it('rolls an interrupted profile switch back even if the desktop locks during sh
 	}
 	expect(await readText(options.cwd, file)).toBe(customized);
 	await expect(view()).rejects.toThrow(/unlock/iu);
-	await projectFilesWorkflow(Object.assign(client(), {secret: async () => passphrase}), options);
+	await inspectProjectWorkflow(Object.assign(client(), {secret: async () => passphrase}), options);
 	expect(await view()).toMatchObject({current: 'Development', overrides: [file]});
 });
 
@@ -335,10 +334,10 @@ it('keeps overrides private until a reviewed publication updates a linked base w
 	const publish = {action: 'share', target: file} as const;
 	const decline = client(false);
 	await expect(profile(publish, decline)).rejects.toThrow(/cancel/iu);
-	expect(decline.messagesOf('warning').join(' ')).toMatch(/every worktree/iu);
+	expect(decline.reviews.at(-1)?.notice).toMatch(/every worktree/iu);
 	expect(await before.read(file, signal)).toMatchObject({after: base});
 	expect(await view()).toMatchObject({overrides: [file]});
-	const review: NonNullable<WorkflowUi['reviewSync']> = async (plan, preview) => {
+	const review: WorkflowUi['reviewSync'] = async (plan, preview) => {
 		expect(plan.profileChange?.operation).toBe('share');
 		expect(plan.linkedFiles).toEqual([file]);
 		expect(plan.notice).toMatch(/every worktree/iu);
@@ -392,7 +391,7 @@ it('rejects a stale profile publication when another member updates the linked b
 	await local(customized);
 	await profile({action: 'customize', target: file});
 	await writeFile(path.join(other.cwd, file), updated);
-	const review: NonNullable<WorkflowUi['reviewSync']> = async (_, preview) => {
+	const review: WorkflowUi['reviewSync'] = async (_, preview) => {
 		const {signal} = new AbortController();
 		expect(await preview(file, signal)).toMatchObject({before: base, after: customized});
 		await addWorkflow(client(), [file], other);
@@ -431,6 +430,6 @@ it('persists approved restore addresses privately for members with identical pro
 	await expect(vaultWorkflow(client(), {action: 'share', file: 'remote-repo.txt'}, options)).rejects.toThrow(
 		/reserved/iu,
 	);
-	expect((await projectFilesWorkflow(client(), options)).files).toEqual([file]);
+	expect((await inspectProjectWorkflow(client(), options)).rows.map(row => row.file)).toEqual([file]);
 	await expectEncrypted(box.library, origin, second, mirror, 'remote-repo.txt');
 });

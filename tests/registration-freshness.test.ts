@@ -10,7 +10,7 @@ it('honors a concurrent first import lock before publishing the initial library'
 	await using box = await createSandbox();
 	await mkdir(path.dirname(box.configPath));
 	await using _writer = await lockWorkspace(box);
-	const ui = new FakeUi({text: [box.library, box.worktree], select: ['empty']});
+	const ui = new FakeUi({confirm: [true], text: [box.library, box.worktree], select: ['empty']});
 	await expect(initWorkflow(ui, box)).rejects.toThrow(/another Repo Lib operation/i);
 	await expect(readFile(box.configPath)).rejects.toMatchObject({code: 'ENOENT'});
 	await expect(readdir(box.library)).rejects.toMatchObject({code: 'ENOENT'});
@@ -77,7 +77,8 @@ it('rechecks the local-only choice before first setup publishes an empty marker 
 	const project = path.join(box.worktree, 'app');
 	await initRepository(project);
 	const ui = new FakeUi({select: ['existing'], text: [box.library, box.worktree]});
-	ui.confirm = async () => {
+	ui.confirm = async message => {
+		if (message.startsWith('Create your local library')) return true;
 		await choices(project);
 		return true;
 	};
@@ -101,7 +102,7 @@ it.each(['cancel', 'replace'] as const)(
 			await mkdir(worktree);
 			return true;
 		};
-		await expect(initWorkflow(ui, {configPath: box.configPath, reviewFolders: true})).rejects.toThrow(
+		await expect(initWorkflow(ui, {configPath: box.configPath})).rejects.toThrow(
 			mode === 'cancel' ? /cancelled/iu : /worktree appeared/iu,
 		);
 		await expect(readFile(box.configPath)).rejects.toMatchObject({code: 'ENOENT'});

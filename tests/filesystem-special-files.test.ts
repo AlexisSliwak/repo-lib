@@ -51,7 +51,7 @@ it.each(['push', 'pull'].flatMap(command => ['entry', 'directory'].map(shape => 
 			special.path = sentinel;
 			const ui = new FakeUi({confirm: [true]});
 			const options = sandbox.options(project);
-			const result = command === 'push' ? await pushWorkflow(ui, false, options) : await pullWorkflow(ui, options);
+			const result = command === 'push' ? await pushWorkflow(ui, options) : await pullWorkflow(ui, options);
 			expect(special.removed).toBe(false);
 			expect(result.removed).toEqual([]);
 			expect(result.skipped).toContain('tracked.txt (special)');

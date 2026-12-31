@@ -2,9 +2,8 @@ import {mkdir, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {afterEach, expect, it, vi} from 'vitest';
 import {CancelledError} from '../src/core/errors.js';
-import {listWorkflow} from '../src/core/workflows.js';
 import {createSandbox, FakeUi, initRepository} from './helpers.js';
-import {registerProjects} from './workflow-fixture.js';
+import {registerProjects, savedFiles} from './workflow-fixture.js';
 
 const inspection = vi.hoisted(() => ({target: '', controller: undefined as AbortController | undefined}));
 vi.mock('node:fs/promises', async importOriginal => {
@@ -36,13 +35,13 @@ it.each([false, true])('checks cancellation before publishing the final listing 
 	const ui = new FakeUi({signal: controller.signal});
 	inspection.target = path.join(sandbox.worktree, 'payload');
 	if (cancel) inspection.controller = controller;
-	const operation = listWorkflow(ui, sandbox.options(sandbox.worktree));
+	const operation = savedFiles(ui, sandbox.options(sandbox.worktree));
 	if (cancel) {
 		await expect(operation).rejects.toBeInstanceOf(CancelledError);
 		await expect(operation).rejects.toBe(controller.signal.reason);
 		expect(ui.messages).toEqual([]);
 	} else {
 		expect(await operation).toEqual(['payload']);
-		expect(ui.messages).toEqual([{kind: 'info', message: 'payload'}]);
+		expect(ui.messages).toEqual([]);
 	}
 });

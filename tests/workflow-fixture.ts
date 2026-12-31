@@ -1,7 +1,15 @@
 import {mkdir} from 'node:fs/promises';
 import path from 'node:path';
 import {saveConfig} from '../src/core/config.js';
-import {addWorkflow, pullWorkflow, pushWorkflow, type WorkflowOptions, type WorkflowUi} from '../src/core/workflows.js';
+import {
+	addWorkflow,
+	discoverWorkflow,
+	inspectProjectWorkflow,
+	pullWorkflow,
+	pushWorkflow,
+	type WorkflowOptions,
+	type WorkflowUi,
+} from '../src/core/workflows.js';
 import {initRepository, type Sandbox} from './helpers.js';
 
 export function registerProjects(sandbox: Sandbox, projects: string[]) {
@@ -19,18 +27,23 @@ export async function createProjectPair(sandbox: Sandbox, name = 'project', opti
 export const syncCommands = ['add', 'push', 'pull'] as const;
 
 export function runSync(
-	command: (typeof syncCommands)[number],
+	command: (typeof syncCommands)[number] | 'discover',
 	ui: WorkflowUi,
 	options: WorkflowOptions,
 	paths: readonly string[],
-	includeAll = false,
 ) {
 	switch (command) {
+		case 'discover':
+			return discoverWorkflow(ui, options);
 		case 'add':
 			return addWorkflow(ui, paths, options);
 		case 'push':
-			return pushWorkflow(ui, includeAll, options);
+			return pushWorkflow(ui, options);
 		case 'pull':
 			return pullWorkflow(ui, options);
 	}
+}
+
+export async function savedFiles(ui: WorkflowUi, options: WorkflowOptions) {
+	return (await inspectProjectWorkflow(ui, options)).rows.map(row => row.file);
 }

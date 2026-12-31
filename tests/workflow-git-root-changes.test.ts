@@ -2,7 +2,7 @@ import {mkdir, rename, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {expect, it} from 'vitest';
 import {getRemotes, getTrackedFileSet} from '../src/core/git.js';
-import {pullWorkflow, pushWorkflow} from '../src/core/workflows.js';
+import {discoverWorkflow, pullWorkflow, pushWorkflow} from '../src/core/workflows.js';
 import {createSandbox, FakeUi, git, initRepository, publishToBareRemote, readText} from './helpers.js';
 import {createProjectPair, registerProjects} from './workflow-fixture.js';
 
@@ -13,13 +13,14 @@ it('preserves a nested project library when its Git metadata disappears during a
 	await writeFile(path.join(sandbox.worktree, 'saved.txt'), 'parent source');
 	await git(sandbox.worktree, 'add', 'saved.txt');
 	await writeFile(path.join(library, 'saved.txt'), 'child payload');
+	await writeFile(path.join(project, 'saved.txt'), 'child edit');
 	await registerProjects(sandbox, ['project']);
 	const ui = new FakeUi();
-	ui.confirm = async () => {
+	ui.reviewSync = async () => {
 		await rename(path.join(project, '.git'), path.join(sandbox.root, 'saved-child-metadata'));
 		return true;
 	};
-	await expect(pushWorkflow(ui, false, sandbox.options(project))).rejects.toThrow();
+	await expect(pushWorkflow(ui, sandbox.options(project))).rejects.toThrow();
 	expect(await readText(library, 'saved.txt')).toBe('child payload');
 	expect(ui.messagesOf('success')).toEqual([]);
 });
@@ -67,7 +68,7 @@ it.each(['ordinary', 'linked worktree', 'separate Git directory'])(
 		expect(await getTrackedFileSet(subdirectory)).toEqual(new Set(['tracked.txt']));
 		expect(await getRemotes(subdirectory)).toEqual([{name: 'origin', url: remote}]);
 		const ui = new FakeUi({confirm: [true]});
-		expect((await pushWorkflow(ui, true, sandbox.options(subdirectory))).copied).toEqual(['deeper/local.dat']);
+		expect((await discoverWorkflow(ui, sandbox.options(subdirectory))).copied).toEqual(['deeper/local.dat']);
 		expect(await readText(sandbox.library, 'project', 'deeper', 'local.dat')).toBe('synthetic');
 	},
 );

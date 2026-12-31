@@ -10,13 +10,13 @@ export default defineConfig({
 	test: {
 		environment: 'node',
 		setupFiles: ['tests/setup.ts'],
-		include: ['tests/**/*.test.{ts,tsx,mjs}'],
+		include: ['tests/**/*.test.{ts,mjs}'],
 		...windowsWorkers,
 		testTimeout: 60_000,
 		hookTimeout: 60_000,
 		coverage: {
 			provider: 'v8',
-			include: ['src/core/**/*.{ts,tsx}'],
+			include: ['src/core/**/*.ts'],
 			exclude: ['src/core/types.ts'],
 			reporter: ['text', 'json-summary'],
 			thresholds: {

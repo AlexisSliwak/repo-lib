@@ -566,7 +566,7 @@ function checkedConfigPath(configPath: string): string {
 	return configPath;
 }
 
-/** Serialize the short write phase across the CLI and desktop. Never hold the
+/** Serialize the short write phase across app instances. Never hold the
  * lock while waiting for input. A crash leaves a visible stop for inspection. */
 export async function lockWorkspace(options: ConfigPathOptions = {}) {
 	const directory = getConfigPath(options) + '.sync-lock';
@@ -676,7 +676,7 @@ async function readConfig(options: ConfigPathOptions): Promise<unknown> {
 		if (error instanceof ConfigError) throw error;
 		if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
 			throw new ConfigError(
-				`No repo-lib configuration exists at "${configPath}". Run "repo-lib init" first.`,
+				`No repo-lib configuration exists at "${configPath}". Set up a library first.`,
 				'CONFIG_NOT_FOUND',
 				{cause: error},
 			);

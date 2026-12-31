@@ -1,14 +1,12 @@
 import {mkdir, readFile, readdir, rename, rm, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {expect, it, vi} from 'vitest';
-import {parseCliArguments} from '../src/core/cli-args.js';
 import {loadConfig, saveConfig, validateConfig} from '../src/core/config.js';
 import * as configStore from '../src/core/config.js';
 import {registry, snapshot} from '../src/core/backups.js';
 import {CancelledError, RecoveryRequiredError} from '../src/core/errors.js';
 import {profileRoot} from '../src/core/profiles.js';
 import {
-	listWorkflow,
 	registerWorkflow,
 	projectWorkflow,
 	profileWorkflow,
@@ -25,7 +23,7 @@ import {
 	readText,
 	type Sandbox,
 } from './helpers.js';
-import {createProjectPair, registerProjects} from './workflow-fixture.js';
+import {createProjectPair, registerProjects, savedFiles} from './workflow-fixture.js';
 
 const yes = () => new FakeUi({confirm: Array<boolean>(8).fill(true)});
 const archive = {action: 'archive', target: 'project'} as const;
@@ -49,22 +47,6 @@ async function setup(box: Sandbox) {
 	};
 }
 
-it('parses only explicit project operations with the required project names', () => {
-	expect(parseCliArguments(['project'])).toEqual({name: 'project', request: {action: 'list'}});
-	for (const request of [archive, unarchive, reclone, move]) {
-		const args = [
-			'project',
-			request.action,
-			request.target,
-			...('destination' in request ? [request.destination] : []),
-		];
-		expect(parseCliArguments(args)).toEqual({name: 'project', request});
-		expect(() => parseCliArguments(args.slice(0, -1))).toThrow();
-		expect(() => parseCliArguments([...args, 'more'])).toThrow();
-	}
-	expect(() => parseCliArguments(['project', 'remove', 'project'])).toThrow();
-});
-
 it('archives without deleting, blocks sync and implicit registration and reverses the version change', async () => {
 	await using box = await createSandbox();
 	const {config, options, saved, project} = await setup(box);
@@ -77,14 +59,12 @@ it('archives without deleting, blocks sync and implicit registration and reverse
 	expect(await readText(saved)).toBe('saved');
 	expect(await readText(project, 'tracked.txt')).toBe('tracked\n');
 	await expect(registerWorkflow(ui, options)).rejects.toThrow(/archived/);
-	await expect(listWorkflow(ui, options)).rejects.toThrow(/archived/);
-	await projectWorkflow(ui, {action: 'list'}, box);
-	expect(ui.messagesOf('info')).toContain('project · archived');
+	await expect(savedFiles(ui, options)).rejects.toThrow(/archived/);
 	await expect(projectWorkflow(ui, archive, box)).rejects.toThrow(/exact project/);
 	await expect(projectWorkflow(ui, unarchive, box, config)).rejects.toThrow();
 	await projectWorkflow(ui, unarchive, box);
 	expect(await loadConfig(box)).toEqual(config);
-	expect(await listWorkflow(ui, options)).toEqual(['.env']);
+	expect(await savedFiles(ui, options)).toEqual(['.env']);
 });
 
 it('validates archived projects, distinct identities and approval-time workspace state', async () => {
@@ -123,7 +103,7 @@ it('keeps a missing archived child and its profiles outside parent scans and ver
 	const config = await loadConfig(box);
 	expect(config.profiles).toHaveLength(1);
 	expect(registry(config)).toEqual({schemaVersion: 1, projects: ['project']});
-	expect(await listWorkflow(ui, box.options(project))).toEqual(['.env']);
+	expect(await savedFiles(ui, box.options(project))).toEqual(['.env']);
 	expect((await snapshot(config)).entries.map(e => e.file)).toEqual(['.env']);
 	const parent = path.join(box.root, 'backups');
 	await mkdir(parent);

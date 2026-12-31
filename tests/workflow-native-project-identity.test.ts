@@ -3,9 +3,9 @@ import {mkdir, readFile, readdir, realpath, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {promisify} from 'node:util';
 import {expect, it} from 'vitest';
-import {addWorkflow, listWorkflow, pullWorkflow, pushWorkflow} from '../src/core/workflows.js';
+import {addWorkflow, pullWorkflow, pushWorkflow} from '../src/core/workflows.js';
 import {readText, createSandbox, FakeUi, initRepository} from './helpers.js';
-import {registerProjects} from './workflow-fixture.js';
+import {registerProjects, savedFiles} from './workflow-fixture.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -37,10 +37,10 @@ it
 			command === 'add'
 				? addWorkflow(ui, ['private'], options)
 				: command === 'push'
-					? pushWorkflow(ui, false, options)
+					? pushWorkflow(ui, options)
 					: command === 'pull'
 						? pullWorkflow(ui, options)
-						: listWorkflow(ui, options);
+						: savedFiles(ui, options);
 		const result: unknown = await operation.catch(error => error);
 		expect(await readFile(stored, 'utf8')).toBe('registered mirror payload');
 		expect(await readText(project, 'private')).toBe('worktree private payload');
@@ -77,10 +77,10 @@ it.runIf(process.platform === 'win32').each(['add', 'push', 'pull', 'list'])(
 			command === 'add'
 				? addWorkflow(ui, ['private'], options)
 				: command === 'push'
-					? pushWorkflow(ui, false, options)
+					? pushWorkflow(ui, options)
 					: command === 'pull'
 						? pullWorkflow(ui, options)
-						: listWorkflow(ui, options);
+						: savedFiles(ui, options);
 		const result: unknown = await operation.catch(error => error);
 		expect(await readFile(stored, 'utf8')).toBe('registered project private payload');
 		expect(await readText(distinct, 'private')).toBe('distinct project private payload');
@@ -107,10 +107,10 @@ it.runIf(process.platform === 'win32').each(['add', 'push', 'pull', 'list'])(
 			command === 'add'
 				? await addWorkflow(ui, ['private'], options)
 				: command === 'push'
-					? await pushWorkflow(ui, false, options)
+					? await pushWorkflow(ui, options)
 					: command === 'pull'
 						? await pullWorkflow(ui, options)
-						: await listWorkflow(ui, options);
+						: await savedFiles(ui, options);
 		expect(result).toEqual(command === 'list' ? ['private'] : {copied: [], removed: [], skipped: []});
 		expect(await readFile(stored, 'utf8')).toBe('same project payload');
 		expect(await readText(project, 'private')).toBe('same project payload');

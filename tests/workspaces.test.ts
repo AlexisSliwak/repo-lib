@@ -19,7 +19,6 @@ import {
 	cloneRepositoryWorkflow,
 	initWorkflow,
 	inspectProjectWorkflow,
-	listWorkflow,
 	profileWorkflow,
 	pullWorkflow,
 	pushWorkflow,
@@ -28,7 +27,7 @@ import {
 	workspaceWorkflow,
 } from '../src/core/workflows.js';
 import {createSandbox, FakeUi, git, initRepository, linkDirectory, readText, type Sandbox} from './helpers.js';
-import {createProjectPair, registerProjects} from './workflow-fixture.js';
+import {createProjectPair, registerProjects, savedFiles} from './workflow-fixture.js';
 
 async function fixture(box: Sandbox) {
 	const first = await createProjectPair(box, 'app');
@@ -49,10 +48,7 @@ it('lists the original configuration without rewriting it and requires approval 
 	await using box = await createSandbox();
 	const f = await fixture(box);
 	const original = await readFile(box.configPath);
-	const ui = new FakeUi();
-	await f.command({action: 'list'}, ui);
-	expect(ui.messagesOf('info')).toEqual([expect.stringContaining('Default (active)')]);
-	expect(ui.messagesOf('info')[0]).toContain(JSON.stringify(box.library));
+	expect(await f.entries()).toMatchObject([{name: 'Default', active: true, libraryRoot: box.library}]);
 	await f.select('DEFAULT');
 	await expect(f.command({action: 'rename', target: 'Default', name: 'Home'})).rejects.toThrow(/cancel/i);
 	const add = new FakeUi({text: ['Work', f.library, f.worktree]});
@@ -124,18 +120,16 @@ it('keeps the same project name independent across discovery, profile upgrades, 
 		projects: ['app'],
 	});
 	expect(await readdir(f.mirror)).toEqual([]);
-	await expect(initWorkflow(new FakeUi(), box)).rejects.toThrow(/workspace add/);
+	await expect(initWorkflow(new FakeUi(), box)).rejects.toThrow(/Add workspace/);
 	await expect(addWorkflow(new FakeUi(), ['.env'], home)).rejects.toThrow(/outside the configured worktree/);
-	await addWorkflow(new FakeUi(), ['.env', 'tracked.txt'], work);
+	await addWorkflow(new FakeUi({confirm: [true]}), ['.env', 'tracked.txt'], work);
 	expect(await readdir(f.mirror)).toEqual(['.env']);
 	expect(await readText(f.mirror, '.env')).toBe('work');
 	await writeFile(path.join(f.project, '.env'), 'changed at work');
-	const push = new FakeUi({confirm: [true, true]});
-	await pushWorkflow(push, false, work);
-	expect(push.messagesOf('prompt:confirm')).toEqual([
-		expect.stringContaining('untracked library payload'),
-		expect.stringContaining('Overwrite'),
-	]);
+	const push = new FakeUi({confirm: [true]});
+	await pushWorkflow(push, work);
+	expect(push.messagesOf('warning')).toContainEqual(expect.stringContaining('Tracked source code is not backed up'));
+	expect(push.reviews).toMatchObject([{direction: 'store', replace: ['.env']}]);
 	expect(await readText(f.mirror, '.env')).toBe('changed at work');
 	const another = path.join(f.worktree, 'another');
 	await initRepository(another);
@@ -152,7 +146,7 @@ it('keeps the same project name independent across discovery, profile upgrades, 
 	expect(await readText(f.project, '.env')).toBe('changed at work');
 	await f.select('WORK');
 	expect(await loadConfig(box)).toEqual(saved);
-	expect(await listWorkflow(new FakeUi(), work)).toEqual(['.env']);
+	expect(await savedFiles(new FakeUi(), work)).toEqual(['.env']);
 });
 
 it('renames and archives without moving files, reusing names or activating an archive', async () => {
@@ -169,11 +163,9 @@ it('renames and archives without moving files, reusing names or activating an ar
 	await expect(f.command({action: 'rename', target: 'Café', name: 'Home'})).rejects.toThrow(/unique/i);
 	await expect(f.command({action: 'archive', target: 'home'})).rejects.toThrow(/already/);
 	await expect(f.select('Other')).rejects.toThrow(/not found/);
-	const ui = new FakeUi();
-	await f.command({action: 'list'}, ui);
-	expect(ui.messagesOf('info')).toEqual([
-		expect.stringContaining('Home (archived)'),
-		expect.stringContaining('Café (active)'),
+	expect(await f.entries()).toMatchObject([
+		{name: 'Home', archived: true},
+		{name: 'Café', active: true},
 	]);
 	await f.command({action: 'unarchive', target: 'home'});
 	await f.select('HOME');
@@ -403,9 +395,7 @@ it('lists and switches away from an unavailable active drive without touching it
 	await f.add();
 	await rename(f.library, f.library + '-offline');
 	await rename(f.worktree, f.worktree + '-offline');
-	const ui = new FakeUi();
-	await f.command({action: 'list'}, ui);
-	expect(ui.messagesOf('info')[1]).toContain('Work (active)');
+	expect((await f.entries())[1]).toMatchObject({name: 'Work', active: true});
 	await f.select('Default');
 	expect(await loadConfig(box)).toEqual(f.original);
 	await expect(f.select('Work')).rejects.toThrow(/unavailable/);
@@ -524,7 +514,7 @@ it('revokes comparison access and stale sync approvals when another process swit
 			return true;
 		},
 	});
-	await expect(pushWorkflow(review, false, options)).rejects.toThrow(/workspace changed/i);
+	await expect(pushWorkflow(review, options)).rejects.toThrow(/workspace changed/i);
 	await expect(comparison.read('local', new AbortController().signal)).rejects.toThrow();
 	expect(await readText(f.mirror, 'local')).toBe('saved');
 	expect(await readText(f.mirror, 'tracked.txt')).toBe('keep me');

@@ -3,7 +3,14 @@ import {mkdir, rename, writeFile} from 'node:fs/promises';
 import {expect, it} from 'vitest';
 import {Operations} from '../desktop/operations.js';
 import type {Progress} from '../desktop/contracts.js';
-import {addWorkflow, pullWorkflow, pushWorkflow, type ReadReviewFile, type SyncReview} from '../src/core/workflows.js';
+import {
+	addWorkflow,
+	discoverWorkflow,
+	pullWorkflow,
+	pushWorkflow,
+	type ReadReviewFile,
+	type SyncReview,
+} from '../src/core/workflows.js';
 import {maxReviewBytes} from '../src/core/filesystem.js';
 import {createSandbox, FakeUi, git, linkDirectory} from './helpers.js';
 import {createProjectPair, registerProjects} from './workflow-fixture.js';
@@ -19,38 +26,52 @@ it.each(['store', 'restore'] as const)(
 		await writeFile(path.join(library, 'edit'), 'library');
 		await writeFile(path.join(direction === 'store' ? project : library, 'new'), '');
 		await writeFile(path.join(library, 'tracked.txt'), 'library only');
-		const reviewSync = async (_plan: SyncReview, preview: ReadReviewFile) => {
+		const reviews: SyncReview[] = [];
+		const reviewSync = async (plan: SyncReview, preview: ReadReviewFile) => {
+			reviews.push(plan);
 			const signal = new AbortController().signal;
 			const old = direction === 'store' ? 'library' : 'worktree';
 			const next = direction === 'store' ? 'worktree' : 'library';
-			expect(await preview('edit', signal)).toEqual({
-				kind: 'text',
-				before: old,
-				after: next,
-				beforeBytes: old.length,
-				afterBytes: next.length,
-			});
-			expect(await preview('new', signal)).toEqual({
-				kind: 'text',
-				before: '',
-				after: '',
-				beforeBytes: null,
-				afterBytes: 0,
-			});
-			expect(await preview('tracked.txt', signal)).toEqual({
-				kind: 'text',
-				before: 'library only',
-				after: '',
-				beforeBytes: 12,
-				afterBytes: null,
-			});
+			if (plan.replace.length)
+				expect(await preview('edit', signal)).toEqual({
+					kind: 'text',
+					before: old,
+					after: next,
+					beforeBytes: old.length,
+					afterBytes: next.length,
+				});
+			if (plan.create.length)
+				expect(await preview('new', signal)).toEqual({
+					kind: 'text',
+					before: '',
+					after: '',
+					beforeBytes: null,
+					afterBytes: 0,
+				});
+			if (plan.removeFromLibrary.length)
+				expect(await preview('tracked.txt', signal)).toEqual({
+					kind: 'text',
+					before: 'library only',
+					after: '',
+					beforeBytes: 12,
+					afterBytes: null,
+				});
 			for (const other of ['../file', 'remote-repo.txt', '.', '/outside'])
 				await expect(preview(other, signal)).rejects.toThrow(/outside the current review/);
 			return false;
 		};
 		const ui = Object.assign(new FakeUi(), {reviewSync});
-		await expect(direction === 'store' ? pushWorkflow(ui, true, options) : pullWorkflow(ui, options)).rejects.toThrow(
+		if (direction === 'store') await expect(pushWorkflow(ui, options)).rejects.toThrow(/cancelled/i);
+		await expect(direction === 'store' ? discoverWorkflow(ui, options) : pullWorkflow(ui, options)).rejects.toThrow(
 			/cancelled/i,
+		);
+		expect(reviews).toMatchObject(
+			direction === 'store'
+				? [
+						{create: [], replace: ['edit'], removeFromLibrary: ['tracked.txt']},
+						{create: ['new'], replace: [], removeFromLibrary: []},
+					]
+				: [{create: ['new'], replace: ['edit'], removeFromLibrary: ['tracked.txt']}],
 		);
 	},
 );
@@ -136,7 +157,7 @@ it('discards outstanding content after a newer selection or an answer and keeps 
 		finish = resolve;
 	});
 	const op = ops.run(async ui => {
-		await ui.reviewSync!(plan, async file => {
+		await ui.reviewSync(plan, async file => {
 			if (file === 'a') await gate;
 			return {kind: 'text', before: '', after: 'private document', beforeBytes: null, afterBytes: 16};
 		});

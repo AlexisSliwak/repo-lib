@@ -41,7 +41,7 @@ export async function readRemoteMarker(libraryProjectRoot: string): Promise<stri
 			return undefined;
 		}
 		if (error instanceof RepoLibError) {
-			throw new RepoLibError(`Invalid remote marker at "${marker}": ${error.message}`, 1, {
+			throw new RepoLibError(`Invalid remote marker at "${marker}": ${error.message}`, {
 				cause: error,
 			});
 		}

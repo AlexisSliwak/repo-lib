@@ -38,9 +38,9 @@ it('stops between a completed fetch and the fast-forward when cancelled', async 
 	await git(primary, 'push');
 	const incoming = await git(primary, 'rev-parse', 'HEAD');
 	interruption.controller = new AbortController();
-	await expect(pullFastForward(secondary, remote, interruption.controller.signal)).rejects.toBeInstanceOf(
-		CancelledError,
-	);
+	await expect(
+		pullFastForward(secondary, remote, async () => {}, interruption.controller.signal),
+	).rejects.toBeInstanceOf(CancelledError);
 	expect(await git(secondary, 'rev-parse', 'FETCH_HEAD')).toBe(incoming);
 	expect(await git(secondary, 'rev-parse', 'HEAD')).toBe(head);
 	expect(await readText(secondary, 'tracked.txt')).toBe('tracked\n');

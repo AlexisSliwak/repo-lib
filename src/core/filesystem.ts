@@ -476,7 +476,7 @@ async function directoryFromRecord(
 	try {
 		record = await read();
 	} catch (error) {
-		throw new RepoLibError(`${label} does not exist: "${target}".`, 1, {cause: error});
+		throw new RepoLibError(`${label} does not exist: "${target}".`, {cause: error});
 	}
 	if (record.entry === 'missing') throw new RepoLibError(`${label} does not exist: "${target}".`);
 	if (!record.directory) {
@@ -627,7 +627,7 @@ async function walkWithinBoundaries(
 
 		signal?.throwIfAborted();
 		for (const [index, entry] of entries.entries()) {
-			// A flat directory can contain no further I/O. Give queued Ctrl-C
+			// A flat directory can contain no further I/O. Give queued cancellation
 			// events a turn even while processing a long run of regular files.
 			if (signal && index > 0 && index % 256 === 0) await yieldToEventLoop();
 			signal?.throwIfAborted();

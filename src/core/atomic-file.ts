@@ -1,9 +1,9 @@
 import {randomUUID} from 'node:crypto';
 import {link, rename, rm} from 'node:fs/promises';
 import path from 'node:path';
-import {errorMessage, exitCodeForError, RepoLibError} from './errors.js';
+import {errorMessage, RepoLibError} from './errors.js';
 
-/** Keep the primary failure and status while exposing an incomplete cleanup. */
+/** Keep the primary failure while exposing an incomplete cleanup. */
 export class AtomicCleanupError extends RepoLibError {
 	constructor(
 		readonly temporaryPath: string,
@@ -12,7 +12,6 @@ export class AtomicCleanupError extends RepoLibError {
 	) {
 		super(
 			`${errorMessage(primaryError)} Temporary file cleanup also failed at "${temporaryPath}": ${errorMessage(cleanupError)}. Staged data may remain there.`,
-			exitCodeForError(primaryError),
 			{cause: primaryError},
 		);
 		this.name = 'AtomicCleanupError';

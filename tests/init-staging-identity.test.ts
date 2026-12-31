@@ -15,7 +15,8 @@ it.each(['directory', 'junction', 'ancestor'].flatMap(change => [false, true].ma
 		let preservedSentinel = '';
 		let staging = '';
 		const ui = new FakeUi({select: ['existing'], text: [library, sandbox.worktree]});
-		ui.confirm = async () => {
+		ui.confirm = async message => {
+			if (message.startsWith('Create your local library')) return true;
 			const name = (await readdir(parent)).find(value => value.startsWith('.repo-lib-init-'))!;
 			staging = path.join(parent, name);
 			if (change === 'ancestor') {

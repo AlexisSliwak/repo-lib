@@ -1,8 +1,16 @@
-import {mkdir, rm, writeFile} from 'node:fs/promises';
+import {mkdir, readFile, rm, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {expect, it} from 'vitest';
 import {packagedApp, verifyDesktop} from '../scripts/verify-desktop.mjs';
 import {createSandbox, linkDirectory} from './helpers.js';
+
+it('keeps the development manifest private with no installable executable or publication hook', async () => {
+	const project = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+	expect(project.private).toBe(true);
+	expect(project).not.toHaveProperty('bin');
+	expect(project).not.toHaveProperty('publishConfig');
+	expect(project.scripts).not.toHaveProperty('prepack');
+});
 
 const manifest = {name: 'synthetic', private: true, main: 'desktop/main.js'};
 

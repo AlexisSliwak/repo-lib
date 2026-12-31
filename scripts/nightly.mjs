@@ -76,7 +76,7 @@ export async function verifyUploaded(release, directory, sha, version, draft) {
 		assets.size !== files.length ||
 		release.assets.length !== files.length
 	)
-		throw new Error('Expected every installer, updater archive, CLI package and SHA256SUMS.');
+		throw new Error('Expected every installer, updater archive and SHA256SUMS.');
 	for (const name of files) {
 		const file = path.join(directory, name);
 		const asset = assets.get(name);

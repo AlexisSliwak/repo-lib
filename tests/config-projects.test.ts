@@ -458,9 +458,7 @@ describe('project mapping', () => {
 		expect(isRegisteredProject(config, '.')).toBe(true);
 		expect(isRegisteredProject(config, 'other')).toBe(false);
 		expect(getRegisteredProject(config, 'packages/child').relativePath).toBe('packages/child');
-		expect(() => getRegisteredProject(config, 'other')).toThrow(
-			/not registered.*repo-lib add.*repo-lib push.*repo-lib pull/u,
-		);
+		expect(() => getRegisteredProject(config, 'other')).toThrow(/not registered.*Add project/u);
 	});
 
 	it('provides nested boundaries so parent walks cannot enter child projects', async () => {

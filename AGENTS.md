@@ -1,10 +1,10 @@
 # Project goal
 
-`repo-lib` preserves private, machine-local, untracked project files in a separate
+Repo Lib is an Electron desktop app. It preserves private, machine-local, untracked project files in a separate
 encrypted or legacy plaintext library and restores them beside source managed by Git. Prioritize
 preventing data loss and accidental secret exposure over sync convenience. The
 library is not a tracked-source backup or a secret manager; never commit or
-publish real library payload. See [README.md](README.md) for command semantics.
+publish real library payload. See [README.md](README.md) for desktop workflows.
 
 ## Boundaries that must survive changes
 
@@ -14,7 +14,7 @@ publish real library payload. See [README.md](README.md) for command semantics.
   boundaries, including submodules and linked worktrees.
 - A **workspace** pairs one worktree with a library view. Keep all roots
   disjoint, including archived pairs, except for the exact same encrypted
-  library path and vault ID with distinct member IDs. The CLI and desktop share the active selection.
+  library path and vault ID with distinct member IDs. Windows using one configuration share the active selection.
   Ask before converting a single configuration to a list. Preserve other
   workspaces on every write and export only the active pair. Switching changes
   selection without syncing files. Invalidate old reviews and private results
@@ -24,20 +24,20 @@ publish real library payload. See [README.md](README.md) for command semantics.
 - Default to encrypted setup. Convert plaintext only by reviewed, verified
   copy to a new destination. Preserve the original. Keep credentials and
   private results out of configuration, logs, Git, arguments and drafts.
-  Protect automation files outside all registered roots. Keep the key cache
+  Keep protected key files outside all registered roots. Keep the key cache
   in the main process and invalidate stale operations on lock or selection
   changes. A passphrase unlocks the entire vault. A worktree starts private.
   Only a reviewed share and join link a saved base file. Never auto-join,
   overwrite a private slot or link profile overrides and restore addresses.
-  Choose a shared file before registering a new checkout. Review registration
-  and its restore address separately from the link. Canceling a picker never
-  registers a project. Detach keeps the current bytes. Tracked cleanup removes only that binding.
+  Register a project separately before joining. Offer only files shared with
+  the selected project. Canceling the picker never changes a registration or
+  creates a link. Detach keeps the current bytes. Tracked cleanup removes only that binding.
   Keep ordinary files in checkouts. Linked sync reviews both directions
   against the member's own encrypted last match. Never infer a winner from
   timestamps, propagate deletion, update Git or write to another checkout.
   Leave conflicts and unknown differences for a single-file choice and
   fresh approval. Report native restores even if vault publication fails.
-  Keep `vault verify` read-only. Check this member’s files, profiles and
+  Keep **Verify saved files** read-only. Check this member’s files, profiles and
   restore addresses, and reject stale results before announcing success.
   Never include filenames, credentials or contents in verification totals.
 - Use `src/core/vault-io.ts` for logical library operations. Keep physical
@@ -54,15 +54,13 @@ publish real library payload. See [README.md](README.md) for command semantics.
   Reserve metadata segments in every letter case. Never copy tracked files as payload.
   `remote-repo.txt` is reserved fetch-URL metadata, never payload. Reject
   addresses with credentials or hidden parameters before creating a marker.
-  Keep raw Git errors out of terminal output and desktop diagnostics.
-- `init` registers projects without importing payload. `add` explicitly selects
-  untracked files, including ignored files. Default `push` refreshes existing
-  payload and preserves library files missing from the worktree; `push --all`
-  discovers only non-ignored additions and requires confirmation before copying
-  them. Recheck reviewed additions and ignore rules before tracked cleanup.
-  Desktop **Discover new** is additions only. Exclude ignored, tracked and
-  already stored files. Leave refreshes and tracked cleanup to the sync actions.
-  Do not turn missing source files into library deletions.
+  Keep raw Git errors out of the interface and desktop diagnostics.
+- Setup registers projects without importing payload. **Add files** and **Add
+  folder** explicitly select untracked files, including ignored files.
+  **Refresh stored** updates known copies and preserves library files missing
+  from the worktree. **Discover new** is additions only. Exclude ignored,
+  tracked and already stored files. Recheck reviewed additions and ignore
+  rules before copying. Leave tracked cleanup to Refresh and Restore.
 - Keep the library outside every Git checkout. Shared files remain in the project
   mirror. Reserve `.repo-lib-profiles` for profile overrides with validated IDs.
   Approve the first profile before adopting version 2. Require a separate
@@ -94,44 +92,35 @@ publish real library payload. See [README.md](README.md) for command semantics.
   Keep preview metadata separate from the manifest and transfer every reviewed file.
   Preserve the former configuration and library. Never restore into a checkout
   as a side effect of import. Report private folders left by interrupted work.
-- Remote-backed `pull` requires clean tracked state, an attached branch, and a
+- Remote-backed **Restore** requires clean tracked state, an attached branch, and a
   matching upstream URL. Desktop Restore checks the live branch and requests
   Git approval only for a genuine incoming fast-forward. Preserve local-ahead
   commits. Divergence, unavailable remotes and failed Git updates stop overlay.
   Re-read tracked paths after Git updates. Reject type conflicts and confirm
-  differing overwrites on `add`, `push` and `pull`. Review tracked removals
-  alongside overwrites on `push` and `pull`, even without profiles. Recheck the
+  differing overwrites when adding, refreshing or restoring files. Review tracked
+  removals alongside overwrites on Refresh and Restore, even without profiles. Recheck the
   index, files and project boundaries after approval. Prune approved tracked
   copies before copying. Apply only checked desktop changes. Leave unchecked
   library copies eligible for later cleanup.
   Cancellation after Git updates does not undo Git. Keep local-only warnings
   explicit about tracked source not being backed up or restored.
-- Keep `restore` separate from `pull`. Review private copies, including
+- Keep **Restore files only** separate from **Restore**. Review private copies, including
   creations, against the local index. Never fetch, register or clean up
-  tracked copies in this flow. `remove` requires explicit approval for one
+  tracked copies in this flow. **Remove saved copy** requires explicit approval for one
   effective saved copy and leaves the checkout and other members alone.
   Recheck the binding, active scope, fallback, index and both copies.
-  Keep `diff` interactive and bounded. Revalidate after approval and escape
-  control characters before showing private text.
+  Keep comparisons bounded and show private text only on request.
 - Desktop clone reserves a new checkout and mirrored library entry. Keep each
   project's approved restore URL independent of its named Git remotes. Changing
   a branch upstream requires a separate confirmation and must preserve HEAD.
   Recheck the exact selected remote name and fetch URL after approval.
   Repository settings must stay offline even for partial clones. Local
   ahead and behind counts never replace Restore’s live branch check.
-- Desktop browsing and `repo-lib status` compare only the effective saved files
-  with a registered checkout. Never fetch, register, discover additions or
-  modify payload during a check. Keep `status --json` machine-readable on
-  stdout, with errors on stderr. Never include contents in the status report.
-  Apply `--path` to the validated inventory, never to filesystem traversal.
-  Select paths and linked files before spending the comparison budget.
-  JSON counts must match the emitted rows. Only `status --check` returns 3
-  for differences or incomplete comparisons in the selection. Keep filenames
-  out of `--summary` and private paths out of filtered report errors.
-  Keep all-project reports ordered and include unavailable projects in
-  incomplete checks. Check the workspace before each desktop batch and
-  before releasing a buffered CLI report. Preserve operational errors and
-  cancellation. Refuse incomplete sparse
+- Desktop browsing compares only the effective saved files with a registered
+  checkout. Never fetch, register, discover additions or modify payload during
+  a check. Keep project ordering stable and report unavailable projects.
+  Check the workspace before each batch and discard stale results.
+  Preserve operational errors and cancellation. Refuse incomplete sparse
   indexes without fetching. Never fetch just to check a local commit.
   Keep search results in memory. Revalidate both copies, scope and Git index
   before showing private contents. A comparison never grants approval. A new
@@ -140,7 +129,7 @@ publish real library payload. See [README.md](README.md) for command semantics.
   matching copies with the same action, scope and link status. Count
   selections hidden by filters and pagination.
   Keep range selection within a group and page. Never bulk-select a linked
-  overwrite that requires individual approval. Gate terminal answers on the
+  overwrite that requires individual approval. Bind each approval to the
   visible review and require a fresh gesture for consecutive approvals.
   Share only in-flight directory checks. The source and destination of a copy
   may share a single live traversal, never one from before staging or approval.
@@ -199,7 +188,8 @@ publish real library payload. See [README.md](README.md) for command semantics.
 - Keep Git execution shell-free and file replacement in the shared safety
   helpers. Preserve portable path handling and Windows behavior. Keep workflow
   decisions in [src/core/workflows.ts](src/core/workflows.ts), behind `WorkflowUi`,
-  and terminal rendering in [src/ui/workflow-app.tsx](src/ui/workflow-app.tsx).
+  and desktop review handling in [desktop/operations.ts](desktop/operations.ts)
+  and [desktop/review.ts](desktop/review.ts).
 
 ## Change discipline
 
@@ -239,10 +229,10 @@ When changing vault behavior, check the protocol against the implementation
 and run `bash verification/check.sh` with Node and Z3. Cover concurrent
 clients, interrupted publication and uncommitted reads with isolated databases.
 
-Before committing, run new and relevant existing tests and all required checks
-from the repository root: `pnpm run typecheck`, `pnpm test`, `pnpm run coverage`,
-`pnpm run build`, and `pnpm run pack:verify`. Use `pnpm run check` to run these
-checks with `pnpm run format:check`, `pnpm run lint`, and `pnpm run desktop:build`.
+Before committing, run new and relevant existing tests and `pnpm run check`
+from the repository root. This runs `pnpm run format:check`, `pnpm run lint`,
+`pnpm run typecheck`, `pnpm test`, `pnpm run coverage` and the Electron build
+(`pnpm run desktop:build`, also available as `pnpm run build`).
 Use `pnpm run format` to apply the Oxfmt configuration and review the resulting
 diff. For dependency changes, also run `pnpm audit --audit-level high`.
 Preserve the coverage thresholds in
@@ -252,8 +242,8 @@ blockers and do not commit or claim success when they cannot run. Never weaken
 valid assertions, skip failures, or bypass checks. Documentation-only authoring
 needs link/content/diff review, not new application tests; commit gates still apply.
 
-Stable releases and npm publication are manual. Keep the npm package restricted to compiled output, README,
-license, and package metadata. Preserve [package verification](scripts/verify-pack.mjs).
+Stable releases are manual. Keep the root project private. Deliver the desktop
+installers, updater archives and combined checksums through GitHub Releases.
 Keep desktop files on the [staging allowlist](scripts/stage-desktop.mjs) and
 verify packaged resources with [the desktop verifier](scripts/verify-desktop.mjs).
 For packaging changes, run `pnpm run desktop:package` and
@@ -292,7 +282,7 @@ and generated installers and archives out of the index.
   valid improvements outside scope. Resolve threads only after addressing the
   concern or recording a justified dismissal. Avoid repetitive status comments
   and claims about tests not run.
-- For visible terminal UI changes, include before/after images and short video
+- For visible desktop UI changes, include before/after images and short video
   when timing matters, using the supported PR upload mechanism. Keep PR-only
   media out of source control and disclose unavailable evidence.
 - These rules do not authorize opening PRs or posting messages; apply them only

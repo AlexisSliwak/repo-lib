@@ -6,9 +6,8 @@ import {
 	addWorkflow,
 	discoverWorkflow,
 	initWorkflow,
-	listWorkflow,
 	profileWorkflow,
-	projectFilesWorkflow,
+	inspectProjectWorkflow,
 	pullWorkflow,
 	pushWorkflow,
 	registerWorkflow,
@@ -17,9 +16,8 @@ import {
 } from '../src/core/workflows.js';
 import {profileRoot} from '../src/core/profiles.js';
 import {isProfileRequest, type ProfileRequest} from '../src/core/requests.js';
-import {parseCliArguments} from '../src/core/cli-args.js';
 import {createSandbox, FakeUi, git, linkDirectory, readText, type Sandbox} from './helpers.js';
-import {createProjectPair, registerProjects} from './workflow-fixture.js';
+import {createProjectPair, registerProjects, savedFiles} from './workflow-fixture.js';
 
 function desktop(
 	review: (plan: SyncReview, preview: ReadReviewFile) => Promise<boolean | string[]> = async () => true,
@@ -41,7 +39,7 @@ async function fixture(sandbox: Sandbox, name = 'project') {
 			config.profiles!.find(item => item.name === name)!,
 		);
 	};
-	const inspect = () => projectFilesWorkflow(new FakeUi(), options);
+	const inspect = () => inspectProjectWorkflow(new FakeUi(), options);
 	const local = (name: string, content: string) => writeFile(path.join(project, name), content);
 	const store = (name: string, content: string) => writeFile(path.join(library, name), content);
 	const customize = (target: string) => profile({action: 'customize', target});
@@ -99,13 +97,13 @@ it('keeps existing projects on schema one until explicit creation, persists inde
 		expect(plan.replace).toEqual(['common']);
 		return true;
 	});
-	await pushWorkflow(ui, false, f.options);
+	await pushWorkflow(ui, f.options);
 	expect(await readText(f.library, 'common')).toBe('v2');
 	await f.switchTo('Development');
 	expect(await readText(f.project, '.env')).toBe('development');
 	expect(await readText(f.project, 'common')).toBe('v2');
 	await f.local('.env', 'updated dev');
-	await pushWorkflow(desktop(), false, f.options);
+	await pushWorkflow(desktop(), f.options);
 	expect(await readText(await f.saved('Development'), '.env')).toBe('updated dev');
 	expect(await readText(await f.saved('Production'), '.env')).toBe('production');
 	await f.switchTo('Shared');
@@ -120,7 +118,7 @@ it('keeps existing projects on schema one until explicit creation, persists inde
 		overrides: ['.env'],
 		current: 'Production',
 	});
-	expect(await listWorkflow(new FakeUi(), f.options)).toEqual(['.env', 'common']);
+	expect(await savedFiles(new FakeUi(), f.options)).toEqual(['.env', 'common']);
 });
 
 it('reviews profile-only removal from disk, keeps it in the library and recreates it on return without touching a different project', async () => {
@@ -149,8 +147,8 @@ it('reviews profile-only removal from disk, keeps it in the library and recreate
 	await f.switchTo('Shared', ui);
 	await expect(readText(f.project, 'private.txt')).rejects.toMatchObject({code: 'ENOENT'});
 	expect(await readText(root, 'private.txt')).toBe('private');
-	expect((await f.inspect()).files).toEqual(['shared.txt']);
-	expect((await projectFilesWorkflow(new FakeUi(), box.options(other.project))).profile.current).toBe('QA');
+	expect((await f.inspect()).rows.map(row => row.file)).toEqual(['shared.txt']);
+	expect((await inspectProjectWorkflow(new FakeUi(), box.options(other.project))).profile.current).toBe('QA');
 	await f.local('private.txt', 'unrelated content');
 	await expect(f.switchTo('QA')).rejects.toThrow(/unsaved/);
 	expect(await readText(f.project, 'private.txt')).toBe('unrelated content');
@@ -249,11 +247,15 @@ it('duplicates only independent files and keeps names independent of location th
 	await f.switchTo('Preview', ui);
 	expect(ui.reviewSync).not.toHaveBeenCalled();
 	expect(ui.messagesOf('prompt:confirm')).toEqual([]);
-	const cli = new FakeUi();
-	await profileWorkflow(cli, {action: 'list'}, f.options);
-	expect(cli.messagesOf('info')).toEqual(['  Shared', '  QA', '* Preview']);
+	expect((await f.inspect()).profile).toMatchObject({
+		current: 'Preview',
+		profiles: [
+			{name: 'QA', active: false},
+			{name: 'Preview', active: true},
+		],
+	});
 	await f.local('.env', 'preview');
-	await pushWorkflow(desktop(), false, f.options);
+	await pushWorkflow(desktop(), f.options);
 	expect(await readText(await f.saved('QA'), '.env')).toBe('qa');
 	expect(await readText(root, '.env')).toBe('preview');
 });
@@ -322,7 +324,7 @@ it('keeps a new workspace selection from redirecting an operation that showed an
 	await expect(
 		profileWorkflow(desktop(), {action: 'create', name: 'Wrong'}, {...f.options, selectedProject}),
 	).rejects.toThrow(/profile changed/);
-	expect((await f.inspect()).files).toEqual([]);
+	expect((await f.inspect()).rows.map(row => row.file)).toEqual([]);
 });
 
 it('refuses a desktop profile switch if a name was reused for a different saved profile', async () => {
@@ -364,15 +366,15 @@ it('treats profile storage as reserved in a root checkout, inside selections, in
 	await discoverWorkflow(ui, f.options);
 	await addWorkflow(ui, ['.repo-lib-profiles', 'remote-repo.txt'], f.options);
 	expect(ui.reviewSync).not.toHaveBeenCalled();
-	expect((await f.inspect()).files).toEqual(['unique']);
+	expect((await f.inspect()).rows.map(row => row.file)).toEqual(['unique']);
 	await f.switchTo('Shared');
-	expect((await f.inspect()).files).toEqual([]);
+	expect((await f.inspect()).rows.map(row => row.file)).toEqual([]);
 	await git(f.project, 'add', '.repo-lib-profiles/trap');
-	await pushWorkflow(desktop(), false, f.options);
+	await pushWorkflow(desktop(), f.options);
 	expect(await readText(await f.saved('QA'), 'unique')).toBe('qa');
 });
 
-it('names each library scope in one CLI removal decision and preserves every copy on refusal', async () => {
+it('names each library scope in one removal review and preserves every copy on refusal', async () => {
 	await using box = await createSandbox();
 	const f = await fixture(box);
 	await f.create('QA');
@@ -386,11 +388,12 @@ it('names each library scope in one CLI removal decision and preserves every cop
 	await git(f.project, 'add', 'config.env');
 	const ui = new FakeUi({confirm: [false]});
 	await expect(pullWorkflow(ui, f.options)).rejects.toThrow(/cancelled/i);
-	expect(ui.messagesOf('prompt:confirm')).toEqual([expect.stringMatching(/permanently remove 3 library copies/i)]);
-	const preview = ui.messagesOf('warning').join('\n');
-	for (const name of ['Shared', 'QA', 'Previous']) expect(preview).toContain('"config.env" · ' + name);
-	expect(preview).toContain('"config.env" · Previous (archived)');
-	expect(preview).toContain('"shared.env" · Shared');
+	expect(ui.reviews).toHaveLength(1);
+	const review = ui.reviews[0]!;
+	expect(review.removeFromLibrary).toHaveLength(3);
+	const preview = Object.values(review.labels ?? {}).join('\n');
+	for (const name of ['Shared', 'QA', 'Previous']) expect(preview).toContain('config.env · ' + name);
+	expect(preview).toContain('shared.env · Shared');
 	expect(await readText(f.project, 'shared.env')).toBe('local');
 	expect(preview).not.toContain('private QA data');
 	expect(preview).not.toContain('private shared data');
@@ -435,7 +438,7 @@ it('reviews tracked cleanup independently for shared, active and archived profil
 	await expect(readText(qa, 'key')).rejects.toMatchObject({code: 'ENOENT'});
 	expect(await readText(f.library, 'key')).toBe('shared');
 	expect(await readText(old, 'key')).toBe('qa');
-	expect((await pushWorkflow(desktop(), false, f.options)).removed).toEqual(['key', 'key · Old']);
+	expect((await pushWorkflow(desktop(), f.options)).removed).toEqual(['key', 'key · Old']);
 	expect(await readText(f.project, 'key')).toBe('qa');
 	await expect(readText(old, 'key')).rejects.toMatchObject({code: 'ENOENT'});
 });
@@ -454,7 +457,7 @@ it('declines a stale tracked cleanup in an inactive profile before removing any 
 		await writeFile(path.join(other, 'x'), 'changed');
 		return true;
 	});
-	await expect(pushWorkflow(ui, false, f.options)).rejects.toThrow(/changed/);
+	await expect(pushWorkflow(ui, f.options)).rejects.toThrow(/changed/);
 	expect(await readText(f.library, 'x')).toBe('shared');
 	expect(await readText(await f.saved('QA'), 'x')).toBe('qa');
 });
@@ -613,33 +616,6 @@ it('normalizes display names, rejects duplicate identities and fails closed on i
 		expect(isProfileRequest(bad)).toBe(false);
 });
 
-it('parses CLI profile operations with strict arity and literal filenames', () => {
-	expect(parseCliArguments(['profile'])).toEqual({name: 'profile', request: {action: 'list'}});
-	expect(parseCliArguments(['profile', 'create', 'Build A'])).toEqual({
-		name: 'profile',
-		request: {action: 'create', name: 'Build A'},
-	});
-	expect(parseCliArguments(['profile', 'rename', 'QA', 'Demo'])).toEqual({
-		name: 'profile',
-		request: {action: 'rename', target: 'QA', name: 'Demo'},
-	});
-	expect(parseCliArguments(['profile', 'customize', '--', '-file'])).toEqual({
-		name: 'profile',
-		request: {action: 'customize', target: '-file'},
-	});
-	for (const args of [
-		['list', 'extra'],
-		['delete', 'Prod'],
-		['switch'],
-		['create', ' '],
-		['rename', 'old'],
-		['archive', 'old', 'extra'],
-		['share'],
-	]) {
-		expect(() => parseCliArguments(['profile', ...args])).toThrow(/profile command/);
-	}
-});
-
 it('refuses a second writer, releases the lock after failure and keeps the profile registry across init', async () => {
 	await using box = await createSandbox();
 	const f = await fixture(box);
@@ -649,7 +625,7 @@ it('refuses a second writer, releases the lock after failure and keeps the profi
 	{
 		await using _busy = await lockWorkspace(f.options);
 		await expect(f.customize('.env')).rejects.toThrow(/still be writing/);
-		await expect(pushWorkflow(desktop(), false, f.options)).rejects.toThrow(/still be writing/);
+		await expect(pushWorkflow(desktop(), f.options)).rejects.toThrow(/still be writing/);
 		await expect(f.create('New')).rejects.toThrow(/still be writing/);
 		expect(await readText(f.library, '.env')).toBe('shared');
 		expect((await f.inspect()).profile.overrides).toEqual([]);

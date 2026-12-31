@@ -16,7 +16,7 @@ it.each(syncCommands.flatMap(command => ['source', 'destination'].map(side => ({
 		await writeFile(source, 'original source');
 		await writeFile(destination, 'original destination');
 		const ui = new FakeUi();
-		ui.confirm = async () => {
+		ui.reviewSync = async () => {
 			await writeFile(side === 'source' ? source : destination, 'new data written while confirming');
 			return true;
 		};
@@ -32,7 +32,7 @@ it.each(syncCommands.flatMap(command => ['source', 'destination'].map(side => ({
 	},
 );
 
-it.each(syncCommands)(
+it.each(['add', 'discover', 'pull'] as const)(
 	'%s preserves a newly appeared destination and copies nothing when approval becomes stale',
 	async command => {
 		await using sandbox = await createSandbox();
@@ -44,12 +44,14 @@ it.each(syncCommands)(
 		for (const name of ['a-first', 'b-new', 'z-confirm']) await writeFile(path.join(source, name), 'incoming');
 		await writeFile(path.join(destination, 'z-confirm'), 'preserve');
 		const ui = new FakeUi();
-		ui.confirm = async message => {
-			if (message.startsWith('Overwrite')) await writeFile(path.join(destination, 'b-new'), 'new local file');
+		ui.reviewSync = async plan => {
+			expect(plan.create).toEqual(['a-first', 'b-new']);
+			expect(plan.replace).toEqual(command === 'discover' ? [] : ['z-confirm']);
+			await writeFile(path.join(destination, 'b-new'), 'new local file');
 			return true;
 		};
 		const options = sandbox.options(project);
-		await expect(runSync(command, ui, options, ['a-first', 'b-new', 'z-confirm'], true)).rejects.toThrow(/changed/u);
+		await expect(runSync(command, ui, options, ['a-first', 'b-new', 'z-confirm'])).rejects.toThrow(/changed/u);
 		expect(await readText(destination, 'b-new')).toBe('new local file');
 		expect(await readText(destination, 'z-confirm')).toBe('preserve');
 		await expect(stat(path.join(destination, 'a-first'))).rejects.toMatchObject({code: 'ENOENT'});

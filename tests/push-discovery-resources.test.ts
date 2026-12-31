@@ -1,7 +1,7 @@
 import {mkdir, readFile, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {afterEach, expect, it, vi} from 'vitest';
-import {pushWorkflow} from '../src/core/workflows.js';
+import {discoverWorkflow, pushWorkflow} from '../src/core/workflows.js';
 import {readText, linkDirectory, createSandbox, FakeUi, initRepository} from './helpers.js';
 import {registerProjects} from './workflow-fixture.js';
 
@@ -20,7 +20,7 @@ afterEach(() => {
 	measured.enabled = false;
 });
 
-it('bulk push does not rescan known payload as prospective additions', async () => {
+it('discovery inspects known payload within the cost of a refresh', async () => {
 	const sandbox = await createSandbox();
 	try {
 		await initRepository(sandbox.worktree);
@@ -32,15 +32,16 @@ it('bulk push does not rescan known payload as prospective additions', async () 
 		}
 		await registerProjects(sandbox, ['.']);
 		const counts: number[] = [];
-		for (const includeAll of [false, true]) {
+		for (const run of [pushWorkflow, discoverWorkflow]) {
 			const ui = new FakeUi({confirm: [true]});
 			measured.enabled = true;
 			measured.inspections = 0;
-			const result = await pushWorkflow(ui, includeAll, sandbox.options(sandbox.worktree));
+			const result = await run(ui, sandbox.options(sandbox.worktree));
 			counts.push(measured.inspections);
 			measured.enabled = false;
 			expect(result).toEqual({copied: [], removed: [], skipped: []});
-			expect(ui.messagesOf('prompt:confirm')).toHaveLength(1);
+			expect(ui.reviews).toEqual([]);
+			expect(ui.messagesOf('prompt:confirm')).toEqual([]);
 		}
 		// All candidates are already represented. Bulk discovery may add a little
 		// fixed work, but should not repeat a second per-file eligibility pass.
@@ -52,7 +53,7 @@ it('bulk push does not rescan known payload as prospective additions', async () 
 });
 
 it.each(['changed file', 'empty directory', 'junction', 'ignored junction', 'nested project'])(
-	'bulk discovery still validates known payload with a worktree %s alongside new files',
+	'discovery leaves a known copy alone until refresh with a worktree %s',
 	async kind => {
 		await using sandbox = await createSandbox();
 		await initRepository(sandbox.worktree);
@@ -77,9 +78,9 @@ it.each(['changed file', 'empty directory', 'junction', 'ignored junction', 'nes
 		}
 		await registerProjects(sandbox, ['.']);
 		const ui = new FakeUi({confirm: [true, true, true]});
-		const operation = pushWorkflow(ui, true, sandbox.options(sandbox.worktree));
+		const operation = discoverWorkflow(ui, sandbox.options(sandbox.worktree));
 		if (junction && process.platform === 'win32') {
-			// Stop before Git can expand the junction or a partial refresh can copy new files.
+			// Stop before Git can expand the junction or a partial discovery can copy new files.
 			await expect(operation).rejects.toThrow(/junctions are not followed/u);
 			expect(await readText(sandbox.library, 'known')).toBe('library original');
 			expect(await readText(sandbox.root, 'external', 'sentinel')).toBe('external data');
@@ -88,14 +89,20 @@ it.each(['changed file', 'empty directory', 'junction', 'ignored junction', 'nes
 			return;
 		}
 		const result = await operation;
-		expect(result.copied).toEqual(kind === 'changed file' ? ['known', 'new'] : ['new']);
-		expect(await readText(sandbox.library, 'known')).toBe(
-			kind === 'changed file' ? 'worktree update' : 'library original',
-		);
+		expect(result.copied).toEqual(['new']);
+		expect(await readText(sandbox.library, 'known')).toBe('library original');
 		expect(await readText(sandbox.library, 'new')).toBe('new payload');
-		expect(ui.messages.some(message => message.message === 'New untracked files to add:\nnew')).toBe(true);
-		expect(ui.messagesOf('prompt:confirm')).toHaveLength(kind === 'changed file' ? 3 : 2);
-		if (kind !== 'changed file') expect(result.skipped.some(value => value.startsWith('known'))).toBe(true);
+		expect(ui.reviews).toMatchObject([{create: ['new'], replace: [], removeFromLibrary: []}]);
+		const refresh = await pushWorkflow(ui, sandbox.options(sandbox.worktree));
+		if (kind === 'changed file') {
+			expect(refresh.copied).toEqual(['known']);
+			expect(ui.reviews[1]).toMatchObject({replace: ['known'], create: []});
+			expect(await readText(sandbox.library, 'known')).toBe('worktree update');
+		} else {
+			expect(refresh.copied).toEqual([]);
+			expect(refresh.skipped.some(value => value.startsWith('known'))).toBe(true);
+			expect(await readText(sandbox.library, 'known')).toBe('library original');
+		}
 		if (junction) expect(await readText(sandbox.root, 'external', 'sentinel')).toBe('external data');
 	},
 );

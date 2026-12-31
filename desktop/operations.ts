@@ -1,7 +1,7 @@
 import {isReviewSelection, type ReadReviewFile, type WorkflowUi} from '../src/core/workflows.js';
 import {GitCommandError} from '../src/core/git.js';
 import {CancelledError} from '../src/core/errors.js';
-import {workflowFailure} from '../src/ui/workflow-failure.js';
+import {workflowFailure} from './workflow-failure.js';
 import type {VaultKeyring} from '../src/core/vault-keyring.js';
 import {record} from './preferences.js';
 import {
@@ -27,7 +27,7 @@ export function sameBinding(a: Binding | null, b: Binding | null) {
 }
 
 // A key authenticates a whole library. Only the explicitly opened member may
-// use it, even if the CLI changes the selection to another member of that vault.
+// use it, even if another member of that vault becomes active.
 export function vaultView(
 	next: Workspace,
 	previous: Workspace | null,
@@ -239,12 +239,7 @@ export class Operations {
 						...((error.reason === 'authentication' || error.reason === 'network or ref') && {retryRemote: true}),
 					};
 				}
-				const failure = workflowFailure(error, signal);
-				return {
-					status: failure.code === 130 ? 'cancelled' : 'failed',
-					message: failure.message,
-					...('reason' in failure && {reason: failure.reason}),
-				};
+				return workflowFailure(error, signal);
 			} finally {
 				this.previewController?.abort();
 				await this.previewFinished;

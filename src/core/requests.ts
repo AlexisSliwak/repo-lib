@@ -1,6 +1,7 @@
 export type VaultRequest =
-	| {action: 'create' | 'encrypt' | 'link' | 'info' | 'verify' | 'backup' | 'recover'; name?: string}
-	| {action: 'share' | 'join' | 'detach' | 'sync'; file: string};
+	| {action: 'create' | 'encrypt' | 'link' | 'info' | 'verify' | 'backup' | 'recover'}
+	| {action: 'join'; file: ''}
+	| {action: 'share' | 'detach' | 'sync'; file: string};
 
 export function isVaultRequest(value: unknown): value is VaultRequest {
 	if (!value || typeof value !== 'object' || !('action' in value) || typeof value.action !== 'string') return false;
@@ -9,29 +10,25 @@ export function isVaultRequest(value: unknown): value is VaultRequest {
 		return (
 			'file' in value &&
 			typeof value.file === 'string' &&
-			(value.file.length > 0 || action === 'join' || action === 'sync') &&
+			(action === 'join' ? value.file === '' : value.file.length > 0 || action === 'sync') &&
 			Object.keys(value).every(key => key === 'action' || key === 'file')
 		);
-	if (!['create', 'encrypt', 'link', 'info', 'verify', 'backup', 'recover'].includes(action)) return false;
 	return (
-		(!('name' in value) || (['create', 'link', 'recover'].includes(action) && typeof value.name === 'string')) &&
-		Object.keys(value).every(key => key === 'action' || key === 'name')
+		['create', 'encrypt', 'link', 'info', 'verify', 'backup', 'recover'].includes(action) &&
+		Object.keys(value).every(key => key === 'action')
 	);
 }
 
 export type ProjectRequest =
-	| {action: 'list'}
 	| {action: 'reclone' | 'archive' | 'unarchive'; target: string}
 	| {action: 'move'; target: string; destination: string};
 
 export type WorkspaceRequest =
-	| {action: 'list'}
 	| {action: 'add'; name?: string}
 	| {action: 'switch' | 'archive' | 'unarchive'; target: string}
 	| {action: 'rename'; target: string; name?: string};
 
-export const profileActions = [
-	'list',
+const profileActions = [
 	'create',
 	'duplicate',
 	'rename',
@@ -42,7 +39,7 @@ export const profileActions = [
 	'share',
 	'reset',
 ] as const;
-export type ProfileAction = (typeof profileActions)[number];
+type ProfileAction = (typeof profileActions)[number];
 export interface ProfileRequest {
 	action: ProfileAction;
 	/** A profile name, or an exact portable filename for a file operation. */
@@ -62,7 +59,7 @@ export function isProfileRequest(value: unknown): value is ProfileRequest {
 		return false;
 	const named = action === 'create' || action === 'duplicate' || action === 'rename';
 	if (name !== undefined && (!named || typeof name !== 'string')) return false;
-	return action === 'create' || action === 'duplicate' || action === 'list'
+	return action === 'create' || action === 'duplicate'
 		? target === undefined
 		: typeof target === 'string' && target.length > 0;
 }

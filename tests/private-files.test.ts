@@ -1,14 +1,11 @@
 import {mkdir, readFile, rename, rm, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {expect, it} from 'vitest';
-import {showDiff} from '../src/ui/diff.js';
-import {parseCliArguments} from '../src/core/cli-args.js';
 import {loadConfig} from '../src/core/config.js';
 import {CancelledError} from '../src/core/errors.js';
 import {
 	addWorkflow,
-	diffWorkflow,
-	listWorkflow,
+	inspectProjectWorkflow,
 	profileWorkflow,
 	pullWorkflow,
 	removeWorkflow,
@@ -26,7 +23,7 @@ import {
 	readText,
 	type Sandbox,
 } from './helpers.js';
-import {createProjectPair, registerProjects} from './workflow-fixture.js';
+import {createProjectPair, registerProjects, savedFiles} from './workflow-fixture.js';
 
 async function fixture(box: Sandbox) {
 	const {project, library} = await createProjectPair(box);
@@ -37,77 +34,39 @@ async function fixture(box: Sandbox) {
 	return {project, library, local, saved, options: box.options(project)};
 }
 
-it('parses only explicit saved paths for files-only restore and removal', () => {
-	expect(parseCliArguments(['restore'])).toEqual({name: 'restore'});
-	expect(parseCliArguments(['restore', '--path', './client/', '--path=.env'])).toEqual({
-		name: 'restore',
-		paths: ['client', '.env'],
-	});
-	expect(parseCliArguments(['remove', '--', '-key'])).toEqual({name: 'remove', file: '-key'});
-	for (const args of [
-		['remove'],
-		['remove', '.'],
-		['remove', '../file'],
-		['remove', 'config/'],
-		['remove', '.git/HEAD'],
-		['remove', 'x', 'y'],
-		['remove', '--all'],
-		['restore', 'extra'],
-		['restore', '--path', '../x'],
-		['pull', '--path', '.env'],
-	])
-		expect(() => parseCliArguments(args)).toThrow();
-});
-
-it('reviews a single exact private diff, escapes directional controls and refuses redirections through usage flags', async () => {
+it('limits private previews to changed, untracked files in the inspected project', async () => {
 	await using box = await createSandbox();
 	const {saved, local, options, library} = await fixture(box);
 	await writeFile(local, 'old\n');
 	await writeFile(saved, 'new\u202e\r\n');
-	const ui = new FakeUi({confirm: [true]});
-	expect(parseCliArguments(['diff', '.env'])).toEqual({name: 'diff', file: '.env'});
-	expect(() => parseCliArguments(['diff', '--json', '.env'])).toThrow();
-	expect(() => parseCliArguments(['diff', '../.env'])).toThrow();
-	expect(() => parseCliArguments(['list', '--all-projects'])).toThrow();
-	const diff = await diffWorkflow(ui, '.env', options);
-	showDiff(ui, diff);
-	const report = ui.messagesOf('info').join('');
-	expect(report).toContain('-old [LF]');
-	expect(report).toContain('+new\\u202e [CRLF]');
-	expect(report).not.toContain('\u202e');
-	expect(ui.messagesOf('prompt:confirm')[0]).toContain('scrollback');
 	await writeFile(path.join(library, 'tracked.txt'), 'never display');
-	await expect(diffWorkflow(ui, 'tracked.txt', options)).rejects.toThrow(/tracked/);
-	await expect(diffWorkflow(ui, 'unknown', options)).rejects.toThrow(/exact/);
+	const ui = new FakeUi();
+	const signal = new AbortController().signal;
+	const {read} = await inspectProjectWorkflow(ui, options);
+	expect(await read('.env', signal)).toMatchObject({kind: 'text', before: 'old\n', after: 'new\u202e\r\n'});
+	for (const file of ['tracked.txt', 'unknown']) await expect(read(file, signal)).rejects.toThrow();
 	expect(JSON.stringify(ui.messages)).not.toContain('never display');
 	await writeFile(saved, 'old\n');
-	expect(await diffWorkflow(ui, '.env', options)).toBeUndefined();
+	await expect((await inspectProjectWorkflow(ui, options)).read('.env', signal)).rejects.toThrow();
 	await rm(local);
-	await expect(diffWorkflow(ui, '.env', options)).rejects.toBeInstanceOf(CancelledError);
 	await writeFile(saved, Buffer.from([0, 1, 2]));
-	expect(await diffWorkflow(new FakeUi({confirm: [true]}), '.env', options)).toMatchObject({kind: 'binary'});
+	expect(await (await inspectProjectWorkflow(ui, options)).read('.env', signal)).toMatchObject({kind: 'binary'});
 	await writeFile(saved, Buffer.alloc(256 * 1024 + 1));
-	expect(await diffWorkflow(ui, '.env', options)).toMatchObject({kind: 'large'});
-	// Even equal-size copies over the preview limit should be rejected from metadata alone.
-	await writeFile(local, Buffer.alloc(256 * 1024 + 1));
-	expect(await diffWorkflow(ui, '.env', options)).toEqual({kind: 'large', beforeBytes: 262145, afterBytes: 262145});
+	expect(await (await inspectProjectWorkflow(ui, options)).read('.env', signal)).toMatchObject({kind: 'large'});
 });
 
-it('rechecks file state and index after the terminal preview approval', async () => {
+it('rechecks file state and the index between browsing and opening a preview', async () => {
 	await using box = await createSandbox();
 	const {options, project, local, saved} = await fixture(box);
 	await writeFile(local, 'local');
 	const ui = new FakeUi();
-	ui.confirm = async () => {
-		await writeFile(saved, 'changed during review');
-		return true;
-	};
-	await expect(diffWorkflow(ui, '.env', options)).rejects.toThrow(/changed/);
-	ui.confirm = async () => {
-		await git(project, 'add', '.env');
-		return true;
-	};
-	await expect(diffWorkflow(ui, '.env', options)).rejects.toThrow(/tracking/);
+	const signal = new AbortController().signal;
+	const first = await inspectProjectWorkflow(ui, options);
+	await writeFile(saved, 'changed during review');
+	await expect(first.read('.env', signal)).rejects.toThrow(/changed/);
+	const second = await inspectProjectWorkflow(ui, options);
+	await git(project, 'add', '.env');
+	await expect(second.read('.env', signal)).rejects.toThrow(/tracking/);
 	expect(ui.messagesOf('info')).toEqual([]);
 });
 
@@ -126,14 +85,20 @@ it('restores a missing ignored file offline with dirty tracked files, a detached
 	const ui = new FakeUi({confirm: [true]});
 	await expect(pullWorkflow(ui, options)).rejects.toThrow(/commit|stash/iu);
 	await git(project, 'remote', 'remove', 'origin');
-	expect(await restoreWorkflow(ui, options, ['.env'])).toEqual({copied: ['.env'], removed: [], skipped: []});
+	expect(await restoreWorkflow(ui, options, {file: '.env', override: false, linked: false})).toEqual({
+		copied: ['.env'],
+		removed: [],
+		skipped: [],
+	});
 	expect(await readText(local)).toBe('saved');
 	expect(await readText(project, 'tracked.txt')).toBe('dirty');
 	expect(await git(project, 'rev-parse', 'HEAD')).toBe(head);
 	expect(await git(project, 'remote')).toBe('');
 	expect(await readText(library, 'remote-repo.txt')).toBe(remote + '\n');
 	await expect(readFile(path.join(project, 'other'))).rejects.toMatchObject({code: 'ENOENT'});
-	await expect(restoreWorkflow(ui, options, ['unknown'])).rejects.toThrow(/No saved files/);
+	await expect(restoreWorkflow(ui, options, {file: 'unknown', override: false, linked: false})).rejects.toThrow(
+		/saved copy changed/,
+	);
 });
 
 it('reviews only private files, restores the checked subset, and never prunes tracked copies', async () => {
@@ -184,7 +149,7 @@ it.each(['restore', 'remove'] as const)(
 			const {local, saved, options, project, library} = await fixture(box);
 			await writeFile(local, 'local');
 			const ui = new FakeUi();
-			ui.confirm = async () => {
+			const changeDuringReview = async () => {
 				if (change === 'local') await writeFile(local, 'race');
 				if (change === 'saved') await writeFile(saved, 'race');
 				if (change === 'index') await git(project, 'add', '.env');
@@ -199,6 +164,8 @@ it.each(['restore', 'remove'] as const)(
 				if (change === 'lock') await mkdir(box.configPath + '.sync-lock');
 				return true;
 			};
+			if (action === 'restore') ui.reviewSync = changeDuringReview;
+			else ui.confirm = changeDuringReview;
 			await expect(
 				action === 'restore' ? restoreWorkflow(ui, options) : removeWorkflow(ui, '.env', options),
 			).rejects.toThrow();
@@ -223,7 +190,7 @@ it('keeps the checkout and any shared fallback when removing an active override'
 	expect(ui.messagesOf('prompt:confirm').at(-1)).toMatch(/Dev.*\n.*shared version/u);
 	expect(await readText(local)).toBe('newer edit');
 	expect(await readText(saved)).toBe('saved');
-	expect(await listWorkflow(ui, options)).toEqual(['.env']);
+	expect(await savedFiles(ui, options)).toEqual(['.env']);
 	await rm(local);
 	await restoreWorkflow(ui, options);
 	expect(await readText(local)).toBe('saved');
@@ -243,7 +210,8 @@ it('will not delete on cancel, for tracked or unknown paths, or beyond a project
 	await writeFile(path.join(library, 'tracked.txt'), 'tracked');
 	for (const file of ['.git', 'remote-repo.txt', '../x', 'nested/secret', 'tracked.txt', 'unknown'])
 		await expect(removeWorkflow(ui, file, options)).rejects.toThrow();
-	expect(ui.messagesOf('prompt:confirm')).toHaveLength(2);
+	expect(ui.messagesOf('prompt:confirm')).toHaveLength(1);
+	expect(ui.reviews).toMatchObject([{direction: 'restore', create: ['.env']}]);
 	expect(await readText(library, 'nested', 'secret')).toBe('child');
 	expect(await readText(library, 'tracked.txt')).toBe('tracked');
 });
@@ -251,7 +219,7 @@ it('will not delete on cancel, for tracked or unknown paths, or beyond a project
 it('a deliberate saved removal stops future pulls and leaves the file available to add again', async () => {
 	await using box = await createSandbox();
 	const {local, saved, options} = await fixture(box);
-	const ui = new FakeUi({confirm: [true, true]});
+	const ui = new FakeUi({confirm: [true, true, true]});
 	await writeFile(local, 'keep');
 	await removeWorkflow(ui, '.env', options);
 	expect(await readText(local)).toBe('keep');

@@ -1,3 +1,4 @@
+import {CancelledError} from '../src/core/errors.js';
 import {createHash} from 'node:crypto';
 import {renameSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
@@ -7,7 +8,7 @@ import * as filesystem from '../src/core/filesystem.js';
 import {Operations} from '../desktop/operations.js';
 import type {Progress} from '../desktop/contracts.js';
 import {createSandbox, FakeUi, git, initRepository, linkDirectory, type Sandbox} from './helpers.js';
-import {workflowFailure} from '../src/ui/workflow-failure.js';
+import {workflowFailure} from '../desktop/workflow-failure.js';
 import {AtomicCleanupError} from '../src/core/atomic-file.js';
 import {loadConfig, loadConfigFile, saveConfig, saveWorkspaceRegistry, workspaceRegistry} from '../src/core/config.js';
 import {readRemoteMarker, writeRemoteMarker} from '../src/core/markers.js';
@@ -74,7 +75,7 @@ it('reviews only display metadata for every scope and leaves no transfer folder 
 		return false;
 	});
 	const ui = Object.assign(new FakeUi({text: [box.root]}), {reviewTransfer});
-	await expect(transferWorkflow(ui, 'export', options)).rejects.toMatchObject({exitCode: 130});
+	await expect(transferWorkflow(ui, 'export', options)).rejects.toBeInstanceOf(CancelledError);
 	expect(reviewTransfer).toHaveBeenCalledOnce();
 	expect(ui.messagesOf('prompt:confirm')).toEqual([]);
 	expect(await readdir(box.root)).toEqual(before);
@@ -185,7 +186,7 @@ it('lists all projects and restore addresses once in bounded groups, including e
 	await writeRemoteMarker(path.join(box.library, projects[10]!), remote);
 	await saveConfig({libraryRoot: box.library, worktreeRoot: box.worktree, projects}, box, null);
 	const ui = new FakeUi({text: [box.root]});
-	await expect(transferWorkflow(ui, 'export', box)).rejects.toMatchObject({exitCode: 130});
+	await expect(transferWorkflow(ui, 'export', box)).rejects.toBeInstanceOf(CancelledError);
 	const prompts = ui.messagesOf('prompt:confirm');
 	expect(prompts).toHaveLength(1);
 	const review = prompts[0]!;
@@ -207,7 +208,7 @@ it('counts hidden overrides separately and reports empty, inactive and archived 
 	await rm(path.join(profileRoot(config, profiles[1]!), '.env'));
 	await writeFile(path.join(shared, '.env'), 'shared');
 	const ui = new FakeUi({text: [box.root]});
-	await expect(transferWorkflow(ui, 'export', options)).rejects.toMatchObject({exitCode: 130});
+	await expect(transferWorkflow(ui, 'export', options)).rejects.toBeInstanceOf(CancelledError);
 	const review = ui.messagesOf('prompt:confirm')[0]!;
 	expect(review).toContain('2 projects · 5 saved files · 25 B');
 	expect(review).toContain('Shared · 4 files · 17 B');
@@ -222,7 +223,7 @@ it('shows destination, scope and plaintext risks and honors cancellation without
 	const {options, make, receive, config} = await fixture(box);
 	const before = await readdir(box.root);
 	const ui = new FakeUi({text: [box.root]});
-	await expect(transferWorkflow(ui, 'export', options)).rejects.toMatchObject({exitCode: 130});
+	await expect(transferWorkflow(ui, 'export', options)).rejects.toBeInstanceOf(CancelledError);
 	expect(await readdir(box.root)).toEqual(before);
 	const confirm = ui.messagesOf('prompt:confirm')[0]!;
 	expect(confirm).toContain('plaintext');
@@ -238,7 +239,7 @@ it('shows destination, scope and plaintext risks and honors cancellation without
 	expect(confirm).not.toMatch(/common\.bin|\.env|only-authorized-child|unsaved in checkout|\.repo-lib-profiles/u);
 	const from = await make();
 	const existing = await readdir(box.root);
-	await expect(receive(from, false)).rejects.toMatchObject({exitCode: 130});
+	await expect(receive(from, false)).rejects.toBeInstanceOf(CancelledError);
 	expect(await readdir(box.root)).toEqual(existing);
 	expect(await loadConfig(options)).toEqual(config);
 });
@@ -459,7 +460,7 @@ it.each(['export', 'import'] as const)(
 			progress.push(done);
 			controller.abort(new Error('untrusted raw cancellation reason'));
 		}).catch(error => workflowFailure(error, controller.signal));
-		expect(failure).toMatchObject({code: 130, message: expect.stringContaining(target)});
+		expect(failure).toMatchObject({status: 'cancelled', message: expect.stringContaining(target)});
 		expect(failure).toMatchObject({reason: 'partial output', message: expect.stringContaining('plaintext')});
 		expect(failure).toMatchObject({message: expect.not.stringContaining('untrusted raw cancellation reason')});
 		expect(failure).toMatchObject({
@@ -615,7 +616,11 @@ it.each([
 			if (code === 'CLEANUP') throw new AtomicCleanupError(path.join(destination, 'staged-private-file'), error, error);
 			throw error;
 		}).catch(error => workflowFailure(error, controller.signal));
-		expect(outcome).toMatchObject({code: 1, reason: 'partial output', message: expect.stringContaining(destination)});
+		expect(outcome).toMatchObject({
+			status: 'failed',
+			reason: 'partial output',
+			message: expect.stringContaining(destination),
+		});
 		expect(outcome).toMatchObject({message: expect.stringMatching(advice)});
 		expect(outcome).toMatchObject({message: expect.not.stringContaining('private diagnostic detail')});
 		expect(await readdir(destination)).not.toContain('repo-lib-backup.json');
@@ -639,7 +644,11 @@ it.each(['source', 'copy'] as const)(
 					Buffer.alloc(binary.length),
 				);
 		}).catch(error => workflowFailure(error, controller.signal));
-		expect(outcome).toMatchObject({code: 1, reason: 'partial output', message: expect.stringContaining('changed')});
+		expect(outcome).toMatchObject({
+			status: 'failed',
+			reason: 'partial output',
+			message: expect.stringContaining('changed'),
+		});
 		expect(outcome).toMatchObject({message: expect.stringContaining(destination)});
 		expect(await loadConfig(options)).toEqual(config);
 		expect(await readFile(path.join(project, '.env'), 'utf8')).toBe('unsaved in checkout');
@@ -667,9 +676,9 @@ it('points to the dated backup folder and never echoes an untrusted manifest val
 	description.registry.schemaVersion = 'https://user:private-token@example.test/project';
 	await writeFile(manifest, JSON.stringify(description));
 	const failure = await receive(backup);
-	expect(failure).toMatchObject({code: 1, message: expect.not.stringContaining('private-token')});
+	expect(failure).toMatchObject({status: 'failed', message: expect.not.stringContaining('private-token')});
 	await truncate(manifest, 16 * 1024 * 1024 + 1);
-	expect(await receive(backup)).toMatchObject({code: 1, message: expect.stringContaining('too large')});
+	expect(await receive(backup)).toMatchObject({status: 'failed', message: expect.stringContaining('too large')});
 	await writeRemoteMarker(shared, 'https://user:private-token@example.test/project');
 	const ui = new FakeUi({text: [box.root], confirm: [true]});
 	const refusal = transferWorkflow(ui, 'export', options);

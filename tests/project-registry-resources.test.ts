@@ -3,9 +3,8 @@ import path from 'node:path';
 import {afterEach, expect, it, vi} from 'vitest';
 import {createConfig, type RepoLibConfig} from '../src/core/config.js';
 import {getNestedProjects, isRegisteredProject, projectPaths} from '../src/core/projects.js';
-import {listWorkflow} from '../src/core/workflows.js';
 import {createSandbox, FakeUi, git, initRepository} from './helpers.js';
-import {registerProjects} from './workflow-fixture.js';
+import {registerProjects, savedFiles} from './workflow-fixture.js';
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -117,7 +116,7 @@ it('maps each registered child just once while listing alongside indexed submodu
 		await git(sandbox.worktree, 'update-index', '--add', '--cacheinfo', '160000,' + head + ',submodule');
 
 		const resolve = vi.spyOn(path, 'resolve');
-		const visible = await listWorkflow(new FakeUi(), sandbox.options(sandbox.worktree));
+		const visible = await savedFiles(new FakeUi(), sandbox.options(sandbox.worktree));
 		const childNames = new Set(children);
 		const mappings = resolve.mock.calls.filter(
 			args => args.length === 2 && args[0] === sandbox.library && childNames.has(args[1]!),

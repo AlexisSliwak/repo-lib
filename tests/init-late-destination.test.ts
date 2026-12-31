@@ -35,7 +35,8 @@ it.each(['empty', 'nonempty'])(
 			await initRepository(path.join(sandbox.worktree, 'project'), {commit: false});
 			let identity: Awaited<ReturnType<typeof stat>> | undefined;
 			const ui = new FakeUi({select: ['existing'], text: [sandbox.library, sandbox.worktree]});
-			ui.confirm = async () => {
+			ui.confirm = async message => {
+				if (message.startsWith('Create your local library')) return true;
 				await mkdir(sandbox.library);
 				if (contents === 'nonempty') await writeFile(path.join(sandbox.library, 'external'), 'preserve');
 				identity = await stat(sandbox.library);

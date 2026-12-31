@@ -355,7 +355,9 @@ describe('pull preflight and execution', () => {
 				other,
 			);
 			const before = await git(secondary, 'rev-parse', 'HEAD');
-			await expect(pullFastForward(secondary, selected)).rejects.toMatchObject({reason: 'remote-url-mismatch'});
+			await expect(pullFastForward(secondary, selected, async () => {})).rejects.toMatchObject({
+				reason: 'remote-url-mismatch',
+			});
 			expect(await git(secondary, 'rev-parse', 'HEAD')).toBe(before);
 			expect(await readText(secondary, 'tracked.txt')).toBe('one\n');
 			await expect(readFile(path.join(secondary, '.git', 'FETCH_HEAD'))).rejects.toMatchObject({code: 'ENOENT'});
@@ -379,7 +381,7 @@ describe('pull preflight and execution', () => {
 			}
 			await commitFile(primary, 'tracked.txt', 'correct update\n');
 			await git(primary, 'push');
-			await pullFastForward(secondary, selected);
+			await pullFastForward(secondary, selected, async () => {});
 			expect(await readText(secondary, 'tracked.txt')).toBe('correct update\n');
 			expect(await git(secondary, 'rev-parse', 'HEAD')).toBe(await git(primary, 'rev-parse', 'HEAD'));
 		},
@@ -439,7 +441,13 @@ describe('pull preflight and execution', () => {
 		await commitFile(primary, 'tracked.txt', 'two\n', 'second');
 		await git(primary, 'push');
 
-		const result = await pullFastForward(secondary, bare);
+		const reviewed: string[] = [];
+		const result = await pullFastForward(secondary, bare, async update => {
+			expect(await readText(secondary, 'tracked.txt')).toBe('one\n');
+			expect(update.commits).toBe(1);
+			reviewed.push(...update.changes);
+		});
+		expect(reviewed).toEqual(['Modify "tracked.txt"']);
 		expect(result.branch).toBe('main');
 		expect(await readText(secondary, 'tracked.txt')).toBe('two\n');
 	});
@@ -458,7 +466,11 @@ describe('pull preflight and execution', () => {
 			await mkdir(path.dirname(path.join(secondary, payload)), {recursive: true});
 			await writeFile(path.join(secondary, payload), 'local payload');
 			const head = await git(secondary, 'rev-parse', 'HEAD');
-			await expect(pullFastForward(secondary, bare)).rejects.toBeInstanceOf(GitCommandError);
+			await expect(
+				pullFastForward(secondary, bare, async () => {
+					throw new Error('Unexpected approval');
+				}),
+			).rejects.toThrow(/Git would replace an untracked/);
 			expect(await readText(secondary, payload)).toBe('local payload');
 			expect(await git(secondary, 'rev-parse', 'HEAD')).toBe(head);
 			expect(await getTrackedFiles(secondary)).not.toContain('private.env');
@@ -471,7 +483,7 @@ describe('pull preflight and execution', () => {
 		await git(primary, 'push');
 		await commitFile(secondary, 'local.txt', 'local\n');
 
-		await expect(pullFastForward(secondary, bare)).rejects.toBeInstanceOf(GitCommandError);
+		await expect(pullFastForward(secondary, bare, async () => {})).rejects.toBeInstanceOf(GitCommandError);
 	});
 
 	it('does not merge an earlier FETCH_HEAD when the current fetch fails', async () => {
@@ -481,7 +493,7 @@ describe('pull preflight and execution', () => {
 		await git(secondary, 'fetch', 'origin');
 		const head = await git(secondary, 'rev-parse', 'HEAD');
 		await rename(bare, `${bare}-offline`);
-		await expect(pullFastForward(secondary, bare)).rejects.toBeInstanceOf(GitCommandError);
+		await expect(pullFastForward(secondary, bare, async () => {})).rejects.toBeInstanceOf(GitCommandError);
 		expect(await git(secondary, 'rev-parse', 'HEAD')).toBe(head);
 		expect(await readText(secondary, 'tracked.txt')).toBe('one\n');
 	});
@@ -502,7 +514,7 @@ describe('pull preflight and execution', () => {
 		expect(await getUpstream(secondary)).toBe('origin/renamed');
 		await commitFile(primary, 'tracked.txt', 'mapped update\n');
 		await git(primary, 'push');
-		await pullFastForward(secondary, bare);
+		await pullFastForward(secondary, bare, async () => {});
 		expect(await readText(secondary, 'tracked.txt')).toBe('mapped update\n');
 	});
 
@@ -517,7 +529,7 @@ describe('pull preflight and execution', () => {
 	it('rejects multiple upstream merge refs instead of selecting one implicitly', async () => {
 		const {bare, secondary} = await createRemoteFixture();
 		await git(secondary, 'config', '--add', 'branch.main.merge', 'refs/heads/another');
-		await expect(pullFastForward(secondary, bare)).rejects.toThrow('Exactly one upstream');
+		await expect(pullFastForward(secondary, bare, async () => {})).rejects.toThrow('Exactly one upstream');
 	});
 
 	it('does not fetch or update Git when cancellation was already requested', async () => {
@@ -527,7 +539,9 @@ describe('pull preflight and execution', () => {
 		const head = await git(secondary, 'rev-parse', 'HEAD');
 		const controller = new AbortController();
 		controller.abort(new Error('cancelled before pull'));
-		await expect(pullFastForward(secondary, bare, controller.signal)).rejects.toThrow('cancelled before pull');
+		await expect(pullFastForward(secondary, bare, async () => {}, controller.signal)).rejects.toThrow(
+			'cancelled before pull',
+		);
 		expect(await git(secondary, 'rev-parse', 'HEAD')).toBe(head);
 	});
 });

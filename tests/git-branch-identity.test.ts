@@ -19,7 +19,7 @@ it.each(['main', 'topic/feature', 'heads/main', '(null)'])(
 		await writeFile(path.join(sandbox.worktree, 'tracked.txt'), 'updated source');
 		await git(sandbox.worktree, 'commit', '-am', 'advance main');
 		await git(sandbox.worktree, 'push');
-		await pullFastForward(consumer, remote);
+		await pullFastForward(consumer, remote, async () => {});
 		expect(await git(consumer, 'rev-parse', 'HEAD')).toBe(await git(sandbox.worktree, 'rev-parse', 'HEAD'));
 	},
 );
@@ -50,5 +50,5 @@ it('preserves Unicode whitespace in remote names, branch names and merge refs', 
 		upstream: `${name}/${branch}`,
 		mergeRef: `refs/heads/${branch}`,
 	});
-	await expect(pullFastForward(sandbox.worktree, remote)).resolves.toMatchObject({branch});
+	await expect(pullFastForward(sandbox.worktree, remote, async () => {})).resolves.toMatchObject({branch});
 });

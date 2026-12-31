@@ -106,8 +106,6 @@ export interface FastForwardPreview extends PullPreflight {
 export interface PullResult extends PullPreflight {
 	readonly head: string;
 	readonly status: 'current' | 'ahead' | 'updated';
-	readonly stdout: string;
-	readonly stderr: string;
 }
 
 export type PullReadinessReason =
@@ -1065,7 +1063,6 @@ async function checkIncomingProjectBoundaries(
 	incoming: string,
 	registeredChildren: readonly string[],
 	signal?: AbortSignal,
-	checkUntracked = false,
 ): Promise<string[]> {
 	const diff = await runGit(
 		root,
@@ -1081,7 +1078,7 @@ async function checkIncomingProjectBoundaries(
 		const entry = records[i]!;
 		const target = path.join(root.gitRoot, fromPortablePath(records[i + 1]!));
 		if (entry.startsWith(':160000 ')) childRoots.push(target);
-		if (checkUntracked && entry.split(' ')[1] === '000000') removed.add(payloadPathIdentity(target));
+		if (entry.split(' ')[1] === '000000') removed.add(payloadPathIdentity(target));
 		if (entry.startsWith(':120000 000000 ')) removedTrackedSymlinks.add(target);
 	}
 	const isNested = createNestedProjectMatcher(childRoots);
@@ -1113,8 +1110,7 @@ async function checkIncomingProjectBoundaries(
 				`Git update would change "${relative}" inside a nested project. The parent branch was not updated.`,
 			);
 		}
-		if (checkUntracked && !pointer && oldMode === '000000')
-			await assertIncomingPathFree(root.gitRoot, relative, removed, signal);
+		if (!pointer && oldMode === '000000') await assertIncomingPathFree(root.gitRoot, relative, removed, signal);
 	}
 	return changes;
 }
@@ -1145,9 +1141,9 @@ async function readHead(root: SelectedWorktree, signal?: AbortSignal) {
 export async function pullFastForward(
 	repoRoot: GitLocation,
 	expectedRemoteUrl: string,
+	review: (update: FastForwardPreview) => Promise<void>,
 	signal?: AbortSignal,
 	readRegisteredChildren?: () => Promise<readonly string[]>,
-	review?: (update: FastForwardPreview) => Promise<void>,
 	reserveUpdate?: () => Promise<AsyncDisposable>,
 ): Promise<PullResult> {
 	const root = await resolveGitLocation(repoRoot, signal);
@@ -1156,72 +1152,53 @@ export async function pullFastForward(
 		...preflight,
 		head,
 		status,
-		stdout: '',
-		stderr: '',
 	});
 
 	// Check the actual remote, never a potentially stale remote-tracking ref.
 	// A current desktop checkout needs no fetch, merge, or approval.
-	let advertised: string | undefined;
-	if (review) {
-		const result = await runGit(
-			root,
-			['ls-remote', '--refs', '--exit-code', '--', expectedRemoteUrl, preflight.mergeRef],
-			{signal},
-		);
-		const ref = pathOutput(result)
-			.split('\n')
-			.map(line => line.split('\t'))
-			.find(([, name]) => name === preflight.mergeRef);
-		advertised = ref?.[0];
-		if (!advertised || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(advertised))
-			throw new Error('Cannot identify the upstream commit.');
-		if (advertised === head) {
-			await readRegisteredChildren?.();
-			await assertPullSnapshot(preflight, head, signal);
-			return unchanged('current');
-		}
+	const result = await runGit(
+		root,
+		['ls-remote', '--refs', '--exit-code', '--', expectedRemoteUrl, preflight.mergeRef],
+		{signal},
+	);
+	const ref = pathOutput(result)
+		.split('\n')
+		.map(line => line.split('\t'))
+		.find(([, name]) => name === preflight.mergeRef);
+	const advertised = ref?.[0];
+	if (!advertised || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(advertised))
+		throw new Error('Cannot identify the upstream commit.');
+	if (advertised === head) {
+		await readRegisteredChildren?.();
+		await assertPullSnapshot(preflight, head, signal);
+		return unchanged('current');
 	}
 
-	const fetched = await runGit(
+	await runGit(
 		root,
 		['fetch', '--no-recurse-submodules', '--no-tags', '--refmap=', '--', expectedRemoteUrl, preflight.mergeRef],
 		{signal},
 	);
 	signal?.throwIfAborted();
 	const incoming = pathOutput(await runGit(root, ['rev-parse', '--verify', 'FETCH_HEAD^{commit}'], {signal}));
-	if (advertised && incoming !== advertised)
-		throw new Error('The upstream commit changed during fetch. Retry Restore.');
-	let local = 0;
-	let remote = 0;
-	// Identical commits have no distance to measure.
-	if (incoming !== head) {
-		const range = ['rev-list', '--left-right', '--count', `${head}...${incoming}`, '--'];
-		const counts = await runGit(root, range, {signal});
-		[local = NaN, remote = NaN] = pathOutput(counts).split(/\s+/u).map(Number);
-		if (local && remote) {
-			throw new GitCommandError(root.gitRoot, range, {...counts, exitCode: 1}, 'diverged');
-		}
+	if (incoming !== advertised) throw new Error('The upstream commit changed during fetch. Retry Restore.');
+	const range = ['rev-list', '--left-right', '--count', `${head}...${incoming}`, '--'];
+	const counts = await runGit(root, range, {signal});
+	const [local = NaN, remote = NaN] = pathOutput(counts).split(/\s+/u).map(Number);
+	if (local && remote) {
+		throw new GitCommandError(root.gitRoot, range, {...counts, exitCode: 1}, 'diverged');
 	}
 	const children = (await readRegisteredChildren?.()) ?? [];
 	await assertPullSnapshot(preflight, head, signal);
-	if (!remote) return unchanged(local ? 'ahead' : 'current');
-	const changes = await checkIncomingProjectBoundaries(root, incoming, children, signal, Boolean(review));
-	await review?.({...preflight, head, incoming, commits: remote, changes});
+	if (!remote) return unchanged('ahead');
+	const changes = await checkIncomingProjectBoundaries(root, incoming, children, signal);
+	await review({...preflight, head, incoming, commits: remote, changes});
 	signal?.throwIfAborted();
 	// Do not hold a workspace lock during network I/O or human review.
 	await using _reservation = await reserveUpdate?.();
-	if (review || reserveUpdate) {
-		await checkIncomingProjectBoundaries(
-			root,
-			incoming,
-			(await readRegisteredChildren?.()) ?? [],
-			signal,
-			Boolean(review),
-		);
-		await assertPullSnapshot(preflight, head, signal);
-	}
-	const result = await runGit(
+	await checkIncomingProjectBoundaries(root, incoming, (await readRegisteredChildren?.()) ?? [], signal);
+	await assertPullSnapshot(preflight, head, signal);
+	await runGit(
 		root,
 		[
 			'-c',
@@ -1240,8 +1217,6 @@ export async function pullFastForward(
 		...preflight,
 		head: incoming,
 		status: 'updated',
-		stdout: Buffer.concat([fetched.stdout, result.stdout]).toString('utf8'),
-		stderr: Buffer.concat([fetched.stderr, result.stderr]).toString('utf8'),
 	};
 }
 

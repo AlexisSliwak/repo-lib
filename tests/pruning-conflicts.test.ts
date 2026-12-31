@@ -21,7 +21,7 @@ it.each(['push', 'pull'])(
 		await writeFile(path.join(library, 'a-safe'), 'library');
 		const options = sandbox.options(project);
 		const ui = new FakeUi({confirm: [true, true]});
-		await expect(command === 'push' ? pushWorkflow(ui, false, options) : pullWorkflow(ui, options)).rejects.toThrow(
+		await expect(command === 'push' ? pushWorkflow(ui, options) : pullWorkflow(ui, options)).rejects.toThrow(
 			/directory.*tracked|tracked.*directory/u,
 		);
 		expect(await readText(library, 'private', '.env')).toBe('only surviving copy');
@@ -50,7 +50,9 @@ it('preserves conflicting library descendants after a successful remote fast-for
 	await git(primary, 'commit', '-m', 'track private parent');
 	await git(primary, 'push');
 	const incoming = await git(primary, 'rev-parse', 'HEAD');
-	await expect(pullWorkflow(new FakeUi(), sandbox.options(project))).rejects.toThrow(/directory.*tracked/u);
+	await expect(pullWorkflow(new FakeUi({confirm: [true]}), sandbox.options(project))).rejects.toThrow(
+		/directory.*tracked/u,
+	);
 	expect(await git(project, 'rev-parse', 'HEAD')).toBe(incoming);
 	expect(await readText(project, 'private')).toBe('incoming tracked file');
 	expect(await readText(library, 'private', '.env')).toBe('only surviving copy');

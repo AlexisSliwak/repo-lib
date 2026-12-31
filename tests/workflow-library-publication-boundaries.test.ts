@@ -1,7 +1,7 @@
 import {readFile, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {afterEach, expect, it, vi} from 'vitest';
-import {pushWorkflow} from '../src/core/workflows.js';
+import {discoverWorkflow} from '../src/core/workflows.js';
 import {readText, createSandbox, FakeUi, git} from './helpers.js';
 import {createProjectPair, registerProjects, runSync, syncCommands} from './workflow-fixture.js';
 
@@ -53,17 +53,18 @@ it.each(syncCommands)('%s stops before the next copy when the mapped library bec
 	}
 });
 
-it('bulk push rejects a mapped library Git boundary created during new-file approval', async () => {
+it('discovery rejects a mapped library Git boundary created during new-file approval', async () => {
 	await using sandbox = await createSandbox();
 	const {project, library} = await createProjectPair(sandbox);
 	await registerProjects(sandbox, ['project']);
 	await writeFile(path.join(project, 'payload'), 'new payload');
 	const ui = new FakeUi();
-	ui.confirm = async message => {
-		if (message.startsWith('Add ')) await git(library, 'init', '-b', 'main');
+	ui.reviewSync = async plan => {
+		expect(plan.create).toEqual(['payload']);
+		await git(library, 'init', '-b', 'main');
 		return true;
 	};
-	await expect(pushWorkflow(ui, true, sandbox.options(project))).rejects.toThrow(/nested Git/u);
+	await expect(discoverWorkflow(ui, sandbox.options(project))).rejects.toThrow(/nested Git/u);
 	expect(state.copies).toBe(0);
 	await expect(readFile(path.join(library, 'payload'))).rejects.toMatchObject({code: 'ENOENT'});
 });

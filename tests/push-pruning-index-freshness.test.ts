@@ -89,7 +89,7 @@ it.each(['ordinary', 'linked'] as const)('detects staging after the locked bound
 		failures.afterBoundaries = undefined;
 		await git(project, 'add', '.env');
 	};
-	await expect(pushWorkflow(review(), false, box.options(project))).rejects.toThrow(/became tracked/);
+	await expect(pushWorkflow(review(), box.options(project))).rejects.toThrow(/became tracked/);
 	expect(await readText(library, '.env')).toBe('saved');
 	expect(failures.indexReads).toBeGreaterThan(1);
 });
@@ -105,9 +105,7 @@ it('stops if the registry adds a project below the checkout during the locked in
 		failures.afterBoundaries = undefined;
 		await writeFile(box.configPath, JSON.stringify({...config, projects: ['project', 'project/child']}));
 	};
-	await expect(pushWorkflow(review(), false, box.options(project))).rejects.toThrow(
-		/workspace changed|nested project/iu,
-	);
+	await expect(pushWorkflow(review(), box.options(project))).rejects.toThrow(/workspace changed|nested project/iu);
 	expect(await readText(library, 'child/.env')).toBe('saved');
 });
 
@@ -125,7 +123,7 @@ it.each(['unchanged', 'unstaged', 'missing'] as const)(
 			if (kind === 'unstaged') await git(project, 'rm', '--cached', 'tracked.txt');
 			if (kind === 'missing') await unlink(path.join(project, '.git', 'index'));
 		};
-		const run = pushWorkflow(review(), false, box.options(project));
+		const run = pushWorkflow(review(), box.options(project));
 		if (kind === 'unchanged') {
 			expect((await run).removed).toEqual(['tracked.txt']);
 			await expect(readFile(path.join(library, 'tracked.txt'))).rejects.toMatchObject({code: 'ENOENT'});
@@ -154,13 +152,14 @@ it.each(['cancel', 'index', 'boundaries'])(
 			await writeFile(path.join(sandbox.library, 'private.env'), 'only remaining private copy');
 			const controller = new AbortController();
 			const ui = new FakeUi({signal: controller.signal});
-			ui.confirm = async () => {
+			ui.reviewSync = async plan => {
+				expect(plan.removeFromLibrary).toEqual(['private.env']);
 				await git(sandbox.worktree, 'rm', '--cached', '--', 'private.env');
 				if (failure === 'cancel') controller.abort(new Error('cancelled before pruning'));
 				else failures.reader = failure;
 				return true;
 			};
-			await expect(pushWorkflow(ui, false, sandbox.options(sandbox.worktree))).rejects.toThrow(
+			await expect(pushWorkflow(ui, sandbox.options(sandbox.worktree))).rejects.toThrow(
 				failure === 'cancel' ? 'cancelled before pruning' : `fresh ${failure} unavailable`,
 			);
 			expect(await readText(sandbox.library, 'private.env')).toBe('only remaining private copy');
@@ -172,7 +171,7 @@ it.each(['cancel', 'index', 'boundaries'])(
 );
 
 it.each(
-	['local-only approval', 'remote selection'].flatMap(prompt =>
+	['file review', 'remote selection'].flatMap(prompt =>
 		['removed', 'added', 'gitlink'].map(change => ({prompt, change})),
 	),
 )('push reads index membership $change during $prompt before pruning', async ({prompt, change}) => {
@@ -208,15 +207,25 @@ it.each(
 				'child',
 			);
 	};
-	ui.confirm = async message => {
-		if (prompt === 'local-only approval' && message.startsWith('Continue')) await mutateIndex();
+	ui.reviewSync = async plan => {
+		if (prompt === 'file review') {
+			expect(change === 'removed' ? plan.removeFromLibrary : plan.replace).toEqual([payload]);
+			await mutateIndex();
+		} else expect(plan.removeFromLibrary).toEqual([payload]);
 		return true;
 	};
 	ui.select = async () => {
 		await mutateIndex();
 		return '0';
 	};
-	const result = await pushWorkflow(ui, false, sandbox.options(sandbox.worktree));
+	const operation = pushWorkflow(ui, sandbox.options(sandbox.worktree));
+	if (prompt === 'file review') {
+		await expect(operation).rejects.toThrow(/changed|became tracked|nested project/iu);
+		expect(await readText(sandbox.library, payload)).toBe('only remaining private copy');
+		expect(ui.messagesOf('success')).toEqual([]);
+		return;
+	}
+	const result = await operation;
 	if (change === 'added')
 		await expect(readFile(path.join(sandbox.library, payload))).rejects.toMatchObject({code: 'ENOENT'});
 	else expect(await readText(sandbox.library, payload)).toBe('only remaining private copy');

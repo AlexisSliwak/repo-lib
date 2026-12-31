@@ -1,6 +1,6 @@
-import {ProfileRecoveryError} from '../core/profile-files.js';
-import {AtomicCleanupError} from '../core/atomic-file.js';
-import {errorMessage, exitCodeForError, RecoveryRequiredError, RepoLibError} from '../core/errors.js';
+import {ProfileRecoveryError} from '../src/core/profile-files.js';
+import {AtomicCleanupError} from '../src/core/atomic-file.js';
+import {CancelledError, errorMessage, RecoveryRequiredError, RepoLibError} from '../src/core/errors.js';
 
 function hasCleanupFailure(error: unknown): boolean {
 	const visited = new Set<Error>();
@@ -64,13 +64,12 @@ function systemFailure(error: unknown) {
 
 /** Preserve diagnostics for staged private data even when cancellation owns the status. */
 export function workflowFailure(error: unknown, signal: AbortSignal) {
-	if (hasCleanupFailure(error))
-		return {
-			code: signal.aborted ? 130 : exitCodeForError(error),
-			message: errorMessage(error),
-			reason: 'partial output' as const,
-		};
-	if (signal.aborted) return {code: 130, message: errorMessage(signal.reason)};
-	const advice = systemFailure(error);
-	return {code: exitCodeForError(error), ...(advice ?? {message: errorMessage(error)})};
+	const cancelled =
+		signal.aborted ||
+		error instanceof CancelledError ||
+		(error instanceof AtomicCleanupError && error.cause instanceof CancelledError);
+	const status = cancelled ? ('cancelled' as const) : ('failed' as const);
+	if (hasCleanupFailure(error)) return {status, message: errorMessage(error), reason: 'partial output' as const};
+	if (signal.aborted) return {status, message: errorMessage(signal.reason)};
+	return {status, ...(systemFailure(error) ?? {message: errorMessage(error)})};
 }

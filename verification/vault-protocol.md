@@ -263,7 +263,7 @@ missing chunk under the same head fails authentication. Unauthenticated
 chunks always fail the read, and the final snapshot check rejects stale results.
 A permissible read does not pin a transaction during a user prompt.
 
-`vault verify` uses the same read protocol. It authenticates each distinct
+**Verify saved files** uses the same read protocol. It authenticates each distinct
 blob reachable from the active member, including archived profile files and
 restore addresses. It checks the workspace selection again, then returns
 through the session’s final freshness check before reporting totals.
@@ -340,7 +340,7 @@ in its access token. A domain administrator can also have RID 500.
 
 The passphrase unlocks one entire library. Member boundaries govern sync
 behavior. They do not isolate users who have the key. The separate config,
-worktree, CLI output, filenames chosen for outer folders, storage sizes
+worktree, desktop previews, filenames chosen for outer folders, storage sizes
 and timing are outside the encrypted payload. The optional credential file
 contains the passphrase and must be kept separate. Buffers are cleared
 where practical. JavaScript strings, process memory, swap and OS caches

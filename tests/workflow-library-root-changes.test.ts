@@ -43,13 +43,12 @@ it.each(syncCommands.flatMap(command => ['project', 'ancestor'].map(boundary => 
 		await writeFile(path.join(library, 'payload'), 'protected library source');
 		const ui = new FakeUi();
 		let created = false;
-		ui.confirm = async message => {
-			if (message.startsWith('Overwrite')) {
-				const repository = boundary === 'project' ? library : path.dirname(library);
-				await initRepository(repository);
-				await git(repository, 'add', path.relative(repository, path.join(library, 'payload')));
-				created = true;
-			}
+		ui.reviewSync = async plan => {
+			expect(plan.replace).toEqual(['payload']);
+			const repository = boundary === 'project' ? library : path.dirname(library);
+			await initRepository(repository);
+			await git(repository, 'add', path.relative(repository, path.join(library, 'payload')));
+			created = true;
 			return true;
 		};
 		const options = sandbox.options(project);
@@ -65,20 +64,20 @@ it.each(syncCommands.flatMap(command => ['project', 'ancestor'].map(boundary => 
 );
 
 it.each(['project', 'ancestor'])(
-	'does not prune a library %s repository created during local-only push confirmation',
+	'does not prune a library %s repository created during tracked cleanup review',
 	async boundary => {
 		await using sandbox = await createSandbox();
 		const {project, library} = await createProjectPair(sandbox, 'group/project');
 		await registerProjects(sandbox, ['group/project']);
 		await writeFile(path.join(library, 'tracked.txt'), 'protected source');
 		const ui = new FakeUi();
-		ui.confirm = async () => {
+		ui.reviewSync = async () => {
 			const repository = boundary === 'project' ? library : path.dirname(library);
 			await git(repository, 'init', '-b', 'main');
 			await git(repository, 'add', path.relative(repository, path.join(library, 'tracked.txt')));
 			return true;
 		};
-		const failure: unknown = await pushWorkflow(ui, false, sandbox.options(project)).catch(error => error);
+		const failure: unknown = await pushWorkflow(ui, sandbox.options(project)).catch(error => error);
 		expect(await readText(library, 'tracked.txt')).toBe('protected source');
 		expect(failure).toBeInstanceOf(Error);
 		expect((failure as Error).message).toMatch(/nested Git/u);

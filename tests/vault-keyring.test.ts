@@ -64,8 +64,8 @@ it('invalidates a late unlock even when the keyring was empty, without discardin
 it('requires a private prompt and never reuses a cached key for creation or a different library', async () => {
 	const vaultKeys = new VaultKeyring();
 	vaultKeys.remember(first, key(), vaultKeys.generation);
-	await expect(vaultKey({vaultKeys}, first, [], {}, 'create')).rejects.toThrow(/private terminal prompt/);
-	await expect(vaultKey({vaultKeys}, second, [], {})).rejects.toThrow(/private terminal prompt/);
+	await expect(vaultKey({vaultKeys}, first, [], {}, 'create')).rejects.toThrow(/Unlock the library/);
+	await expect(vaultKey({vaultKeys}, second, [], {})).rejects.toThrow(/Unlock the library/);
 	const cancelled = new AbortController();
 	cancelled.abort(new Error('cancelled before unlock'));
 	await expect(vaultKey({vaultKeys, signal: cancelled.signal}, first, [], {})).rejects.toThrow(

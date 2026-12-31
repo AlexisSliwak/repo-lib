@@ -23,7 +23,7 @@ it.runIf(process.platform === 'win32').each([false, true])(
 		}
 		expect(await realpath(path.join(sandbox.worktree, 'a'))).not.toBe(await realpath(path.join(sandbox.worktree, 'A')));
 		if (existing) await mkdir(sandbox.library);
-		const ui = new FakeUi({select: ['existing'], text: [sandbox.library, sandbox.worktree]});
+		const ui = new FakeUi({confirm: [true], select: ['existing'], text: [sandbox.library, sandbox.worktree]});
 		await expect(initWorkflow(ui, {configPath: sandbox.configPath})).rejects.toThrow(/duplicate project/iu);
 		if (existing) expect(await readdir(sandbox.library)).toEqual([]);
 		else await expect(readdir(sandbox.library)).rejects.toMatchObject({code: 'ENOENT'});
@@ -43,7 +43,11 @@ it.runIf(process.platform === 'win32').each([false, true])(
 		await initRepository(path.join(sandbox.worktree, 'A'));
 		expect(await realpath(path.join(sandbox.worktree, 'a'))).not.toBe(await realpath(path.join(sandbox.worktree, 'A')));
 		if (existing) await mkdir(sandbox.library);
-		const ui = new FakeUi({select: ['existing'], text: [sandbox.library, sandbox.worktree], confirm: [true, false]});
+		const ui = new FakeUi({
+			select: ['existing'],
+			text: [sandbox.library, sandbox.worktree],
+			confirm: [true, true, false],
+		});
 		await initWorkflow(ui, {configPath: sandbox.configPath});
 		const config = await loadConfig(sandbox);
 		expect(config.projects).toHaveLength(1);

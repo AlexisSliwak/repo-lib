@@ -9,7 +9,13 @@ import {
 	getUntrackedNonIgnoredFiles,
 } from '../src/core/git.js';
 import {writeRemoteMarker} from '../src/core/markers.js';
-import {addWorkflow, cloneRepositoryWorkflow, inspectProjectWorkflow, pushWorkflow} from '../src/core/workflows.js';
+import {
+	addWorkflow,
+	cloneRepositoryWorkflow,
+	discoverWorkflow,
+	inspectProjectWorkflow,
+	pushWorkflow,
+} from '../src/core/workflows.js';
 import {createSandbox, FakeUi, git, initRepository, publishToBareRemote, readText, type Sandbox} from './helpers.js';
 import {createProjectPair, registerProjects} from './workflow-fixture.js';
 
@@ -88,7 +94,8 @@ it('stops status, add and bulk refresh before an incomplete index can expose tra
 	const ui = new FakeUi({confirm: [true, true]});
 	await expect(inspectProjectWorkflow(ui, options)).rejects.toThrow(incomplete);
 	await expect(addWorkflow(ui, ['omitted/tracked'], options)).rejects.toThrow(incomplete);
-	await expect(pushWorkflow(ui, true, options)).rejects.toThrow(incomplete);
+	await expect(discoverWorkflow(ui, options)).rejects.toThrow(incomplete);
+	await expect(pushWorkflow(ui, options)).rejects.toThrow(incomplete);
 	expect(await readText(library, 'omitted', 'tracked')).toBe('saved copy');
 	expect(await readText(project, 'omitted', 'tracked')).toBe('local copy');
 	await assertNoFetch();
@@ -100,7 +107,7 @@ it('stops a reviewed overwrite when the index becomes incomplete after review', 
 	await writeFile(path.join(library, 'private'), 'saved');
 	await writeFile(path.join(project, 'private'), 'changed');
 	const ui = new FakeUi();
-	ui.confirm = async () => {
+	ui.reviewSync = async () => {
 		await hideTree();
 		return true;
 	};

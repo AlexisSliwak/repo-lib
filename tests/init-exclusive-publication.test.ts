@@ -27,7 +27,8 @@ it.each(['nonempty', 'replaced'])(
 		await mkdir(sandbox.library);
 		await initRepository(path.join(sandbox.worktree, 'project'), {commit: false});
 		const ui = new FakeUi({select: ['existing'], text: [sandbox.library, sandbox.worktree]});
-		ui.confirm = async () => {
+		ui.confirm = async message => {
+			if (message.startsWith('Create your local library')) return true;
 			if (change === 'replaced') {
 				await rename(sandbox.library, path.join(sandbox.root, 'original-library'));
 				await mkdir(sandbox.library);
@@ -61,7 +62,12 @@ it.each([
 			await git(project, 'remote', 'add', 'origin', `https://example.invalid/${name}`);
 		}
 		const controller = new AbortController();
-		const ui = new FakeUi({select: ['existing'], text: [sandbox.library, sandbox.worktree], signal: controller.signal});
+		const ui = new FakeUi({
+			confirm: [true],
+			select: ['existing'],
+			text: [sandbox.library, sandbox.worktree],
+			signal: controller.signal,
+		});
 		const first = path.join(sandbox.library, 'a', 'remote-repo.txt');
 		const second = path.join(sandbox.library, 'b', 'remote-repo.txt');
 		mutation.beforeWrite = async filename => {

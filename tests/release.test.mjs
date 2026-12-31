@@ -12,7 +12,7 @@ import {createSandbox, linkDirectory} from './helpers.js';
 const sha = 'b'.repeat(40);
 const version = '2.3.4';
 const targets = {
-	'linux-x64': ['linux-x64.deb', 'linux-x64.rpm', 'linux-x64.tar.gz', 'cli.tgz'],
+	'linux-x64': ['linux-x64.deb', 'linux-x64.rpm', 'linux-x64.tar.gz'],
 	'linux-arm64': ['linux-arm64.deb', 'linux-arm64.rpm', 'linux-arm64.tar.gz'],
 	'win32-x64': ['windows-x64.exe', 'windows-x64.zip'],
 	'win32-arm64': ['windows-arm64.exe', 'windows-arm64.zip'],
@@ -24,9 +24,7 @@ it.each(Object.entries(targets))('simulates native installers and portable updat
 	const [platform, arch] = target.split('-');
 	for (const nightly of [false, true]) {
 		const {assets, tag_name} = desktopRelease(nightly, undefined, {platform, arch});
-		const names = suffixes
-			.filter(suffix => suffix !== 'cli.tgz')
-			.map(suffix => 'repo-lib-' + tag_name.slice(1) + '-' + suffix);
+		const names = suffixes.map(suffix => 'repo-lib-' + tag_name.slice(1) + '-' + suffix);
 		expect(assets.map(asset => asset.name).sort()).toEqual([...names, 'SHA256SUMS'].sort());
 		expect(assets[0].name).toMatch(/.(?:zip|tar.gz)$/u);
 		expect(assets[1].name).toBe('SHA256SUMS');
@@ -63,7 +61,7 @@ async function withBuilds(check, buildVersion = version) {
 	}
 }
 
-it('promotes eight installers, six updater archives and the CLI with one verified checksum file', async () => {
+it('promotes only eight installers, six updater archives and one verified checksum file', async () => {
 	await withBuilds(async ({builds, destination, files, lines}) => {
 		await prepareRelease(builds, destination, sha, version);
 		expect((await readdir(destination)).sort()).toEqual(['SHA256SUMS', ...files.keys()].sort());
@@ -85,6 +83,10 @@ it.each([
 	['empty archive', ({archive}) => writeFile(archive, '')],
 	['changed bytes', ({archive}) => appendFile(archive, 'changed')],
 	['unlisted file', ({mac}) => writeFile(path.join(mac, '.env'), 'synthetic')],
+	[
+		'obsolete package archive',
+		({builds}) => writeFile(path.join(builds, `repo-lib-linux-x64-${sha}`, `repo-lib-${version}.tgz`), 'obsolete'),
+	],
 	['unexpected platform', ({builds}) => mkdir(path.join(builds, 'other'))],
 	['wrong version', ({archive}) => rename(archive, archive.replace(version, '1.0.0'))],
 	['extra checksum path', ({mac}) => appendFile(path.join(mac, 'SHA256SUMS'), 'abc *../../another-file\n')],
@@ -150,7 +152,8 @@ it.each([version, nightly])('links the correct installer for each system and arc
 		expect(links(row)).toEqual(['x64', 'arm64'].map(arch => `${base}/repo-lib-${build}-${platform}-${arch}.${format}`));
 	}
 	expect(links(notes)).toContain(`${base}/SHA256SUMS`);
-	expect(links(notes)).toContain(`${base}/repo-lib-${build}-cli.tgz`);
+	expect(links(notes)).toHaveLength(10);
+	expect(notes).not.toMatch(/\.tgz\b/iu);
 	expect(links(notes)).toContain(`${repository}/blob/v${build}/README.md#desktop-app`);
 });
 

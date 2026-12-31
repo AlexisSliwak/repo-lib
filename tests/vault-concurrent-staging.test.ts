@@ -65,7 +65,7 @@ it('stages multi-file encrypted add/push concurrently in review order and rolls 
 
 		// Update all 30 files and push concurrently.
 		for (const rel of files) await writeFile(path.join(project, rel), `v2=${rel}\n`);
-		const pushed = await pushWorkflow(ui(), false, options);
+		const pushed = await pushWorkflow(ui(), options);
 		expect(pushed.copied).toEqual([...files].sort());
 
 		const checked = await inspectProjectWorkflow(ui(), options, true);
@@ -77,8 +77,8 @@ it('stages multi-file encrypted add/push concurrently in review order and rolls 
 		let approved = false;
 		let mutated = false;
 		const pushUi = ui();
-		const origConfirm = pushUi.confirm.bind(pushUi);
-		pushUi.confirm = async (...args) => {
+		const origConfirm = pushUi.reviewSync.bind(pushUi);
+		pushUi.reviewSync = async (...args) => {
 			const result = await origConfirm(...args);
 			approved = true;
 			return result;
@@ -89,7 +89,7 @@ it('stages multi-file encrypted add/push concurrently in review order and rolls 
 				await writeFile(victim, 'tampered-during-staging\n');
 			}
 		};
-		await expect(pushWorkflow(pushUi, false, options)).rejects.toThrow(/changed/u);
+		await expect(pushWorkflow(pushUi, options)).rejects.toThrow(/changed/u);
 		hook.onOpen = undefined;
 		expect(approved).toBe(true);
 		expect(mutated).toBe(true);
@@ -133,9 +133,9 @@ it('duplicates multiple encrypted profile overrides concurrently and preserves l
 
 		for (const rel of sharedFiles) await writeFile(path.join(project, rel), `edit1=${rel}\n`);
 		await vaultWorkflow(ui(), {action: 'sync', file: ''}, options);
-		const synced = await inspectProjectWorkflow(ui(), options, true, {linked: true});
-		expect(synced.rows).toHaveLength(sharedFiles.length);
-		expect(synced.rows.every(row => row.condition === 'same' && !row.linkChange)).toBe(true);
+		const synced = await inspectProjectWorkflow(ui(), options, true);
+		expect(synced.rows.filter(row => row.linked)).toHaveLength(sharedFiles.length);
+		expect(synced.rows.filter(row => row.linked).every(row => row.condition === 'same' && !row.linkChange)).toBe(true);
 
 		// Mid-staging edit (after approval) on one linked file aborts the entire outgoing batch.
 		for (const rel of sharedFiles) await writeFile(path.join(project, rel), `edit2=${rel}\n`);
@@ -143,8 +143,8 @@ it('duplicates multiple encrypted profile overrides concurrently and preserves l
 		let syncApproved = false;
 		let edited = false;
 		const syncUi = ui();
-		const origSyncConfirm = syncUi.confirm.bind(syncUi);
-		syncUi.confirm = async (...args) => {
+		const origSyncConfirm = syncUi.reviewSync.bind(syncUi);
+		syncUi.reviewSync = async (...args) => {
 			const result = await origSyncConfirm(...args);
 			syncApproved = true;
 			return result;
@@ -160,8 +160,11 @@ it('duplicates multiple encrypted profile overrides concurrently and preserves l
 		expect(syncApproved).toBe(true);
 		expect(edited).toBe(true);
 		for (const rel of sharedFiles) await writeFile(path.join(project, rel), `edit1=${rel}\n`);
-		const stillEdit1 = await inspectProjectWorkflow(ui(), options, true, {linked: true});
-		expect(stillEdit1.rows.every(row => row.condition === 'same' && !row.linkChange)).toBe(true);
+		const stillEdit1 = await inspectProjectWorkflow(ui(), options, true);
+		expect(stillEdit1.rows.filter(row => row.linked)).toHaveLength(sharedFiles.length);
+		expect(stillEdit1.rows.filter(row => row.linked).every(row => row.condition === 'same' && !row.linkChange)).toBe(
+			true,
+		);
 	} finally {
 		await box.cleanup();
 	}

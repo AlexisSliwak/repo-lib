@@ -412,7 +412,6 @@ export async function startServices(
 				throw new RecoveryRequiredError(
 					'Your running app is unchanged. Inspect the unfinished update folder before removing it.\n' +
 						candidate.directory,
-					ui.signal?.aborted ? 130 : 1,
 					{cause},
 				);
 			}

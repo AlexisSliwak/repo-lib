@@ -40,7 +40,7 @@ export class VaultKeyring {
 const minimumCharacters = 12;
 
 async function phrase(ui: Pick<WorkflowUi, 'signal' | 'vaultKeys' | 'secret'>, message: string, creating = false) {
-	if (!ui.secret) throw new RepoLibError('Unlock requires a private terminal prompt or a protected REPO_LIB_KEY_FILE.');
+	if (!ui.secret) throw new RepoLibError('Unlock the library with a passphrase or a protected key file.');
 	const text = creating ? await ui.secret(message, minimumCharacters) : await ui.secret(message);
 	if (!isWellFormedUnicode(text) || !text.trim() || /[\r\n\0]/u.test(text) || Buffer.byteLength(text) > 4096)
 		throw new RepoLibError('Enter a nonempty, single-line passphrase up to 4096 UTF-8 bytes.');

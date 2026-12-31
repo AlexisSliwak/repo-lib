@@ -165,11 +165,7 @@ export function workspaceSwitcher({workspaces}: Workspace, choose: (action: Work
 	const close = iconButton('Close workspaces', 'close', dismiss);
 	const body = group(
 		'dialog-body',
-		node(
-			'p',
-			'muted',
-			'Switching changes the active worktree and library for the desktop and CLI. It won’t move or sync files.',
-		),
+		node('p', 'muted', 'Switching changes the active worktree and library. It won’t move or sync files.'),
 	);
 	const index = workspaceIndex(workspaces);
 	const row = (item: Workspace['workspaces'][number]) => {

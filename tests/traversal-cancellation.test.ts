@@ -4,9 +4,9 @@ import {afterEach, expect, it, vi} from 'vitest';
 import {CancelledError} from '../src/core/errors.js';
 import {collectSelectedFiles, walkRegularFiles} from '../src/core/filesystem.js';
 import {discoverGitRepositories} from '../src/core/git.js';
-import {addWorkflow, initWorkflow, listWorkflow, pullWorkflow, pushWorkflow} from '../src/core/workflows.js';
+import {addWorkflow, initWorkflow, pullWorkflow, pushWorkflow} from '../src/core/workflows.js';
 import {readText, createSandbox, FakeUi, initRepository} from './helpers.js';
-import {registerProjects} from './workflow-fixture.js';
+import {registerProjects, savedFiles} from './workflow-fixture.js';
 
 const scan = vi.hoisted(() => ({
 	stopAt: '',
@@ -104,10 +104,10 @@ it.each(['init', 'add', 'push', 'pull', 'list'])(
 					: command === 'add'
 						? addWorkflow(ui, ['.'], options)
 						: command === 'push'
-							? pushWorkflow(ui, false, options)
+							? pushWorkflow(ui, options)
 							: command === 'pull'
 								? pullWorkflow(ui, options)
-								: listWorkflow(ui, options);
+								: savedFiles(ui, options);
 			await expect(operation).rejects.toBeInstanceOf(CancelledError);
 			expect(scan.visited).toEqual([scan.stopAt]);
 			expect(ui.messagesOf('success')).toEqual([]);

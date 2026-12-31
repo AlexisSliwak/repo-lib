@@ -24,7 +24,7 @@ it.runIf(process.platform === 'win32').each(['empty', 'existing'])(
 		const before = (
 			await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], options)
 		).stdout.trim();
-		await initWorkflow(new FakeUi({select: [mode], text: [sandbox.library, sandbox.worktree]}), {
+		await initWorkflow(new FakeUi({confirm: [true], select: [mode], text: [sandbox.library, sandbox.worktree]}), {
 			configPath: sandbox.configPath,
 		});
 		const after = (
@@ -57,7 +57,7 @@ it.runIf(process.platform !== 'win32')('retains existing POSIX permission and se
 	await chmod(sandbox.library, 0o2750);
 	const before = (await stat(sandbox.library)).mode & 0o7777;
 	expect(before).toBe(0o2750);
-	await initWorkflow(new FakeUi({select: ['empty'], text: [sandbox.library, sandbox.worktree]}), {
+	await initWorkflow(new FakeUi({confirm: [true], select: ['empty'], text: [sandbox.library, sandbox.worktree]}), {
 		configPath: sandbox.configPath,
 	});
 	expect((await stat(sandbox.library)).mode & 0o7777).toBe(before);
@@ -67,7 +67,7 @@ it('preserves the identity of an existing empty library directory', async () => 
 	await using sandbox = await createSandbox();
 	await mkdir(sandbox.library);
 	const before = await stat(sandbox.library, {bigint: true});
-	await initWorkflow(new FakeUi({select: ['empty'], text: [sandbox.library, sandbox.worktree]}), {
+	await initWorkflow(new FakeUi({confirm: [true], select: ['empty'], text: [sandbox.library, sandbox.worktree]}), {
 		configPath: sandbox.configPath,
 	});
 	const after = await stat(sandbox.library, {bigint: true});

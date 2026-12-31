@@ -1,12 +1,12 @@
 import {mkdir, readFile, realpath, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {expect, it} from 'vitest';
-import {pushWorkflow} from '../src/core/workflows.js';
+import {discoverWorkflow, pushWorkflow} from '../src/core/workflows.js';
 import {readText, createSandbox, FakeUi, initRepository} from './helpers.js';
 import {registerProjects} from './workflow-fixture.js';
 
 it.runIf(process.platform === 'win32').each(['existing', 'discovered', 'cross-mirror'])(
-	'push rejects distinct native paths with a colliding identity in %s candidates',
+	'storage rejects distinct native paths with a colliding identity in %s candidates',
 	async kind => {
 		await using sandbox = await createSandbox();
 		await initRepository(sandbox.worktree);
@@ -21,22 +21,21 @@ it.runIf(process.platform === 'win32').each(['existing', 'discovered', 'cross-mi
 				await realpath(path.join(sandbox.worktree, 'K')),
 			);
 		const ui = new FakeUi({confirm: [true, true, true]});
-		await expect(pushWorkflow(ui, kind !== 'existing', sandbox.options(sandbox.worktree))).rejects.toThrow(
-			/ambiguous case identity/iu,
-		);
+		await expect(
+			(kind === 'existing' ? pushWorkflow : discoverWorkflow)(ui, sandbox.options(sandbox.worktree)),
+		).rejects.toThrow(/ambiguous case identity/iu);
 		if (kind !== 'discovered') expect(await readText(sandbox.library, 'k')).toBe('stored latin');
 		if (kind === 'existing') expect(await readText(sandbox.library, 'K')).toBe('stored kelvin');
 		else await expect(readFile(path.join(sandbox.library, 'K'))).rejects.toMatchObject({code: 'ENOENT'});
-		expect(ui.messages.some(item => item.kind === 'success' || item.message.startsWith('New untracked files'))).toBe(
-			false,
-		);
+		expect(ui.reviews).toEqual([]);
+		expect(ui.messagesOf('success')).toEqual([]);
 	},
 );
 
 it.runIf(process.platform === 'win32').each([
 	['k', 'K'],
 	['σ', 'Σ'],
-])('bulk push recognizes real native aliases %s and %s across mirrors', async (storedName, sourceName) => {
+])('discovery and refresh recognize real native aliases %s and %s across mirrors', async (storedName, sourceName) => {
 	await using sandbox = await createSandbox();
 	await initRepository(sandbox.worktree);
 	await mkdir(sandbox.library);
@@ -47,8 +46,10 @@ it.runIf(process.platform === 'win32').each([
 		await realpath(path.join(sandbox.worktree, sourceName)),
 	);
 	const ui = new FakeUi({confirm: [true, true]});
-	const result = await pushWorkflow(ui, true, sandbox.options(sandbox.worktree));
+	const options = sandbox.options(sandbox.worktree);
+	expect((await discoverWorkflow(ui, options)).copied).toEqual([]);
+	const result = await pushWorkflow(ui, options);
 	expect(result.copied).toEqual([storedName]);
 	expect(await readText(sandbox.library, storedName)).toBe('updated');
-	expect(ui.messages.some(item => item.message.startsWith('New untracked files'))).toBe(false);
+	expect(ui.reviews).toMatchObject([{create: [], replace: [storedName]}]);
 });

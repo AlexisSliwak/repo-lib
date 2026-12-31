@@ -15,16 +15,16 @@ import {createSandbox, type Sandbox} from './helpers.js';
 let modulePath: string;
 beforeAll(async () => {
 	// The normal test suite runs before build. Emit into an isolated directory
-	// so children never execute stale dist files or depend on a TS loader.
+	// so children never execute stale build products or depend on a TS loader.
 	const build = await createSandbox();
 	try {
 		await writeFile(path.join(build.root, 'package.json'), '{"type":"module"}');
 		await promisify(execFile)(
 			process.execPath,
-			['node_modules/typescript/bin/tsc', '-p', 'tsconfig.build.json', '--noCheck', '--outDir', build.root],
+			['node_modules/typescript/bin/tsc', '-p', 'desktop/tsconfig.json', '--noCheck', '--outDir', build.root],
 			{windowsHide: true},
 		);
-		modulePath = path.join(build.root, 'core', 'vault-database.js');
+		modulePath = path.join(build.root, 'src', 'core', 'vault-database.js');
 		return build.cleanup;
 	} catch (error) {
 		await build.cleanup();
@@ -132,7 +132,7 @@ function check(db: VaultDatabase, expected: Version, text: string, ...absent: Ve
 
 it('allows one initializer across independent configurations and preserves its exact vault identity', async () => {
 	await using box = await createSandbox();
-	await using first = writer(box, 'cli');
+	await using first = writer(box, 'peer');
 	await using second = writer(box, 'desktop');
 	await Promise.all([first.send('ready'), second.send('ready')]);
 	const candidates = ['first', 'second'].map(text => {
@@ -161,7 +161,7 @@ it('allows one initializer across independent configurations and preserves its e
 it('commits only one of two reviews of the same snapshot and survives writer death after commit', async () => {
 	await using box = await createSandbox();
 	const {id, old} = await populated(box);
-	await using first = writer(box, 'cli');
+	await using first = writer(box, 'peer');
 	await using second = writer(box, 'desktop');
 	const clients = [first, second];
 	const opened = await Promise.all(clients.map(client => client.send('open')));
@@ -222,7 +222,7 @@ it('hides uncommitted data from readers and recovers the original manifest and c
 	await using box = await createSandbox();
 	const {id, old} = await populated(box);
 	const next = version(id, 'pending');
-	await using client = writer(box, 'cli');
+	await using client = writer(box, 'peer');
 	expect(await client.send('open')).toMatchObject({ok: true});
 	expect(await client.send('stage', {previous: old.blob, next})).toMatchObject({ok: true, writing: true});
 	const reader = await VaultDatabase.open(box.library);
@@ -253,7 +253,7 @@ it('hides uncommitted data from readers and recovers the original manifest and c
 it('invalidates a review even when a peer reseals identical manifest bytes', async () => {
 	await using box = await createSandbox();
 	const {id, old} = await populated(box);
-	await using client = writer(box, 'cli');
+	await using client = writer(box, 'peer');
 	expect(await client.send('open')).toMatchObject({ok: true, sealed: old.sealed});
 	const reviewed = await VaultDatabase.open(box.library);
 	const sealed = seal(key, id, unseal(key, id, old.sealed));

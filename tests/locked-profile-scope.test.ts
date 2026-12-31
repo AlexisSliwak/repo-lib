@@ -55,7 +55,7 @@ async function fixture(box: Sandbox, kind: 'directory' | 'linked worktree' = 'di
 	await run({action: 'create', name: 'Dev'});
 	await mkdir(path.join(project, 'secret'));
 	for (const file of files) await writeFile(path.join(project, file), 'dev ' + file);
-	await addWorkflow(new FakeUi(), ['secret'], options);
+	await addWorkflow(new FakeUi({confirm: [true]}), ['secret'], options);
 	const active = async () => (await loadConfig(options)).profiles?.find(item => item.active)?.name ?? 'Shared';
 	const present = async () => {
 		const found = [];
@@ -189,7 +189,7 @@ it('reuses the index witness across multiple linked copies and runs a complete c
 	for (const file of files) await writeFile(path.join(project, file), 'v2 ' + file);
 	observed.indexReads = 0;
 	observed.copies = 0;
-	const pushed = await pushWorkflow(makeUi(), false, options);
+	const pushed = await pushWorkflow(makeUi(), options);
 	expect(pushed.copied).toEqual(files);
 	// Opening, pre-copy boundary check, first linked file, and final check before commit.
 	expect(observed.indexReads).toBeLessThanOrEqual(4);
@@ -200,6 +200,6 @@ it('reuses the index witness across multiple linked copies and runs a complete c
 	observed.afterCopy = async count => {
 		if (count === 1) await git(project, 'add', files[2]!);
 	};
-	await expect(pushWorkflow(makeUi(), false, options)).rejects.toThrow(/reserved or tracked/u);
+	await expect(pushWorkflow(makeUi(), options)).rejects.toThrow(/reserved or tracked/u);
 	expect(observed.copies).toBe(2);
 });

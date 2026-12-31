@@ -1727,7 +1727,6 @@ function launch(command: Command, request?: CommandRequest, focus?: ReviewTarget
 			customize: 'Customize file',
 			share: 'Share saved version',
 			reset: 'Use shared version',
-			list: 'Profiles',
 		}[request.action];
 	$('operation-icon').replaceChildren(icon(command === 'pull' || command === 'restore' ? 'restore' : 'archive'));
 	$('operation-messages').replaceChildren();
@@ -2118,7 +2117,7 @@ function showQuestion(prompt: Prompt) {
 }
 api.onProgress(event => {
 	if (event.kind === 'locked') {
-		// A CLI switch can arrive while a comparison, review or form is open.
+		// The active workspace can change while a comparison, review or form is open.
 		// Hide private data now, even if the cancelled workflow is still draining.
 		revoked = true;
 		listVersion++;

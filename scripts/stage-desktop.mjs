@@ -46,7 +46,7 @@ export async function stageDesktop(target) {
 			'whats-new',
 			'workflows',
 		].map(name => `src/core/${name}.js`),
-		'src/ui/workflow-failure.js',
+		'desktop/workflow-failure.js',
 		'desktop/main.js',
 		'desktop/preload.cjs',
 		'desktop/contracts.js',

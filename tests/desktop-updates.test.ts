@@ -1,3 +1,4 @@
+import {workflowFailure} from '../desktop/workflow-failure.js';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {mkdir, readdir, readFile, rename, writeFile} from 'node:fs/promises';
@@ -441,7 +442,11 @@ it('identifies an unfinished install after cancellation and only cleans up its o
 		return new Response(sample);
 	};
 	const result = installRelease(release, box.library, [], control.signal, () => {}, get);
-	await expect(result).rejects.toMatchObject({exitCode: 130, message: expect.stringContaining('unfinished folder')});
+	await expect(result.catch(error => workflowFailure(error, control.signal))).resolves.toMatchObject({
+		status: 'cancelled',
+		reason: 'partial output',
+		message: expect.stringContaining('unfinished folder'),
+	});
 	await expect(result).rejects.toThrow(folder);
 	expect(await readdir(folder)).toEqual(['extra']);
 });

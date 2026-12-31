@@ -5,13 +5,13 @@ import {Operations, sameBinding, vaultView} from '../desktop/operations.js';
 import {FormDrafts} from '../desktop/drafts.js';
 import {DesktopStore} from '../desktop/state.js';
 import type {Progress, Prompt, Workspace} from '../desktop/contracts.js';
-import {initWorkflow, registerWorkflow, pushWorkflow, listWorkflow, vaultWorkflow} from '../src/core/workflows.js';
+import {initWorkflow, registerWorkflow, pushWorkflow, vaultWorkflow} from '../src/core/workflows.js';
 import {VaultKeyring} from '../src/core/vault-keyring.js';
 import {loadConfig} from '../src/core/config.js';
 import {GitCommandError} from '../src/core/git.js';
 import {AtomicCleanupError} from '../src/core/atomic-file.js';
 import {createSandbox, FakeUi, initRepository} from './helpers.js';
-import {registerProjects} from './workflow-fixture.js';
+import {registerProjects, savedFiles} from './workflow-fixture.js';
 
 function session() {
 	const messages: Progress[] = [];
@@ -93,7 +93,7 @@ it('reopens only typed entries before first approval and invalidates the abandon
 	expect(drafts.summary(null)).toBeUndefined();
 });
 
-it('binds a cached key to the opened worktree, library and member, including after a CLI rebind', () => {
+it('binds a cached key to the opened worktree, library and member, including after another process switches workspaces', () => {
 	const vault = {id: 'a'.repeat(32), member: 'b'.repeat(32)};
 	const keys = {has: (id: string) => id === vault.id};
 	const workspace: Workspace = {
@@ -232,7 +232,7 @@ it('accepts only unique files named in the pending review and rejects stale subm
 	};
 	let answer: boolean | string[] | undefined;
 	const result = operations.run(async ui => {
-		answer = await ui.reviewSync!(plan, async () => {
+		answer = await ui.reviewSync(plan, async () => {
 			throw new Error('No preview requested');
 		});
 		return {};
@@ -328,7 +328,7 @@ it('registers a selected local checkout without copying untracked or tracked fil
 	};
 	expect(await registerWorkflow(ui, options)).toBe('selected');
 	expect(ui.messagesOf('warning').join(' ')).toContain('tracked source');
-	expect(await listWorkflow(new FakeUi(), options)).toEqual([]);
+	expect(await savedFiles(new FakeUi(), options)).toEqual([]);
 	expect(await readFile(path.join(checkout, 'notes'), 'utf8')).toBe('local');
 });
 
@@ -351,8 +351,8 @@ it.each(['register', 'list', 'push'] as const)(
 			command === 'register'
 				? registerWorkflow(ui, options)
 				: command === 'list'
-					? listWorkflow(ui, options)
-					: pushWorkflow(ui, false, options);
+					? savedFiles(ui, options)
+					: pushWorkflow(ui, options);
 		await expect(result).rejects.toThrow(/workspace changed/u);
 		expect(await readFile(path.join(sandbox.library, 'tracked.txt'), 'utf8')).toBe('unchanged library copy');
 		await expect(stat(path.join(sandbox.library, 'child'))).rejects.toMatchObject({code: 'ENOENT'});

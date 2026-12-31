@@ -309,7 +309,6 @@ async function prepareDownload(
 		} catch {
 			throw new RecoveryRequiredError(
 				`Installation stopped. Your running app is unchanged. Inspect the unfinished folder before removing it:\n${directory}`,
-				signal.aborted ? 130 : 1,
 			);
 		}
 	};

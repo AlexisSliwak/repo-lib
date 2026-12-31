@@ -22,9 +22,6 @@ mkdir delivery
 
 case "$platform" in
   linux)
-    if [[ "$arch" == x64 ]]; then
-      pnpm run pack:verify --output "$prefix-cli.tgz"
-    fi
     test -x "$target/Repo Lib"
     archive="$prefix-linux-$arch.tar.gz"
     tar -czf "$archive" -C desktop-out/releases "$folder"

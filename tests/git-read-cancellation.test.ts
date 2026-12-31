@@ -14,9 +14,9 @@ import {
 	isGitWorkTree,
 	pullFastForward,
 } from '../src/core/git.js';
-import {addWorkflow, listWorkflow, pullWorkflow, pushWorkflow} from '../src/core/workflows.js';
+import {addWorkflow, discoverWorkflow, pullWorkflow} from '../src/core/workflows.js';
 import {readText, publishToBareRemote, createSandbox, FakeUi, git, initRepository} from './helpers.js';
-import {registerProjects} from './workflow-fixture.js';
+import {registerProjects, savedFiles} from './workflow-fixture.js';
 
 const observed = vi.hoisted(() => ({
 	controller: undefined as AbortController | undefined,
@@ -87,7 +87,9 @@ it.each(['already cancelled', 'status', 'config', 'remote', 'ls-remote'])(
 			observed.controller = new AbortController();
 			observed.stopCommand = phase;
 			if (phase === 'already cancelled') observed.controller.abort(new CancelledError());
-			await expect(pullFastForward(sandbox.worktree, remote, observed.controller.signal)).rejects.toThrow();
+			await expect(
+				pullFastForward(sandbox.worktree, remote, async () => {}, observed.controller.signal),
+			).rejects.toThrow();
 			expect(observed.active).toBe(0);
 			expect(observed.afterCancellation).toEqual([]);
 			expect(await git(sandbox.worktree, 'rev-parse', 'HEAD')).toBe(head);
@@ -123,10 +125,10 @@ it.each(['add', 'push', 'pull', 'list'])('%s propagates cancellation through pro
 			command === 'add'
 				? addWorkflow(ui, ['payload'], options)
 				: command === 'push'
-					? pushWorkflow(ui, true, options)
+					? discoverWorkflow(ui, options)
 					: command === 'pull'
 						? pullWorkflow(ui, options)
-						: listWorkflow(ui, options),
+						: savedFiles(ui, options),
 		).rejects.toThrow();
 		expect(observed.active).toBe(0);
 		expect(observed.afterCancellation).toEqual([]);

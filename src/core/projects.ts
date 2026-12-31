@@ -58,7 +58,7 @@ export function relativeProjectPath(config: RepoLibConfig, absoluteGitRoot: stri
 	const resolvedRoot = path.resolve(absoluteGitRoot);
 	if (!isPathInside(config.worktreeRoot, resolvedRoot)) {
 		throw new ProjectError(
-			`Git root "${absoluteGitRoot}" is outside the configured worktree "${config.worktreeRoot}". Run "repo-lib workspace list" to check the active workspace.`,
+			`Git root "${absoluteGitRoot}" is outside the configured worktree "${config.worktreeRoot}". Open Switch workspace to check the active workspace.`,
 			'PROJECT_OUTSIDE_WORKTREE',
 		);
 	}
@@ -120,14 +120,11 @@ export async function assertRegisteredProjectIdentity(config: RepoLibConfig, rel
 export function getRegisteredProject(config: RepoLibConfig, relativePath: string): ProjectPaths {
 	const normalized = normalizeProjectRelativePath(relativePath);
 	if (isArchivedProject(config, normalized)) {
-		throw new ProjectError(
-			'This project is archived. Use "repo-lib project unarchive" before syncing.',
-			'PROJECT_NOT_REGISTERED',
-		);
+		throw new ProjectError('This project is archived. Unarchive it before syncing.', 'PROJECT_NOT_REGISTERED');
 	}
 	if (!isRegisteredProject(config, normalized)) {
 		throw new ProjectError(
-			`Project "${normalized}" is not registered. Run "repo-lib add", "repo-lib push", or "repo-lib pull" to register it.`,
+			`Project "${normalized}" is not registered. Choose Add project to register it.`,
 			'PROJECT_NOT_REGISTERED',
 		);
 	}

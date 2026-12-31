@@ -33,27 +33,32 @@ afterEach(() => {
 	observed.stateChecks = 0;
 });
 
-it.each(syncCommands)('%s previews a destination created immediately before the copy snapshot', async command => {
-	await using sandbox = await createSandbox();
-	await initRepository(sandbox.worktree);
-	await mkdir(sandbox.library);
-	if (command !== 'pull') await git(sandbox.worktree, 'remote', 'add', 'origin', 'https://example.invalid/repo');
-	await registerProjects(sandbox, ['.']);
-	const source = path.join(command === 'pull' ? sandbox.library : sandbox.worktree, 'payload');
-	const destination = path.join(command === 'pull' ? sandbox.worktree : sandbox.library, 'payload');
-	await writeFile(source, 'incoming');
-	observed.beforeSnapshot = () => writeFile(destination, 'preserve newer contents', {flag: 'wx'});
-	// Bulk discovery has separate approval for adding this initially missing file.
-	const ui = new FakeUi({confirm: command === 'push' ? [true, false] : [false]});
-	const options = sandbox.options(sandbox.worktree);
-	const operation = runSync(command, ui, options, ['payload'], true);
-	await expect(operation).rejects.toThrow(/cancelled/i);
-	expect(ui.messages.some(entry => entry.kind === 'prompt:confirm' && entry.message.startsWith('Overwrite'))).toBe(
-		true,
-	);
-	expect(await readFile(destination, 'utf8')).toBe('preserve newer contents');
-	expect(observed.comparisons).toBe(0); // Different snapshot sizes establish inequality.
-});
+it.each(['add', 'discover', 'pull'] as const)(
+	'%s protects a destination created immediately before the copy snapshot',
+	async command => {
+		await using sandbox = await createSandbox();
+		await initRepository(sandbox.worktree);
+		await mkdir(sandbox.library);
+		if (command !== 'pull') await git(sandbox.worktree, 'remote', 'add', 'origin', 'https://example.invalid/repo');
+		await registerProjects(sandbox, ['.']);
+		const source = path.join(command === 'pull' ? sandbox.library : sandbox.worktree, 'payload');
+		const destination = path.join(command === 'pull' ? sandbox.worktree : sandbox.library, 'payload');
+		await writeFile(source, 'incoming');
+		observed.beforeSnapshot = () => writeFile(destination, 'preserve newer contents', {flag: 'wx'});
+		const ui = new FakeUi();
+		const options = sandbox.options(sandbox.worktree);
+		const operation = runSync(command, ui, options, ['payload']);
+		if (command === 'discover') {
+			await expect(operation).rejects.toThrow(/already in the library/);
+			expect(ui.reviews).toEqual([]);
+		} else {
+			await expect(operation).rejects.toThrow(/cancelled/i);
+			expect(ui.reviews).toMatchObject([{replace: ['payload'], create: []}]);
+		}
+		expect(await readFile(destination, 'utf8')).toBe('preserve newer contents');
+		expect(observed.comparisons).toBe(0); // Different snapshot sizes establish inequality.
+	},
+);
 
 it.each(syncCommands)('%s rejects a redirected ancestor before rechecking file state after approval', async command => {
 	await using sandbox = await createSandbox();
@@ -67,11 +72,10 @@ it.each(syncCommands)('%s rejects a redirected ancestor before rechecking file s
 	await writeFile(path.join(external, 'payload'), 'external');
 	await registerProjects(sandbox, ['.']);
 	const ui = new FakeUi();
-	ui.confirm = async message => {
-		if (message.startsWith('Overwrite')) {
-			await rename(original, path.join(sandbox.root, 'original'));
-			await linkDirectory(external, original);
-		}
+	ui.reviewSync = async plan => {
+		expect(plan.replace).toEqual(['nested/payload']);
+		await rename(original, path.join(sandbox.root, 'original'));
+		await linkDirectory(external, original);
 		return true;
 	};
 	const options = sandbox.options(sandbox.worktree);

@@ -47,10 +47,6 @@ it.each(['add', 'push', 'local pull', 'remote pull'] as const)(
 			await publishToBareRemote(sandbox, sandbox.worktree);
 		}
 		const ui = new FakeUi();
-		ui.confirm = async () => {
-			observed.events.push('approval');
-			return true;
-		};
 		ui.busy = async (_message, operation) => {
 			observed.events.push('git start');
 			const result = await operation();
@@ -67,12 +63,10 @@ it.each(['add', 'push', 'local pull', 'remote pull'] as const)(
 			removed: [],
 			skipped: command === 'remote pull' ? ['remote-repo.txt (reserved)'] : [],
 		});
+		expect(ui.reviews).toEqual([]);
+		expect(ui.messagesOf('prompt:confirm')).toEqual([]);
 		expect(observed.events).toEqual(
-			command === 'push'
-				? ['approval', 'boundaries']
-				: command === 'remote pull'
-					? ['git start', 'git finished', 'boundaries']
-					: ['boundaries'],
+			command === 'remote pull' ? ['git start', 'git finished', 'boundaries'] : ['boundaries'],
 		);
 		// A Git fast-forward has its own preflight. Local planning needs only
 		// one read for both tracked membership and uninitialized submodules.
@@ -89,9 +83,10 @@ it.each(['declined', 'boundary failure', 'Git failure'])(
 		await registerProjects(sandbox, ['.']);
 		await writeFile(path.join(sandbox.library, 'tracked.txt'), 'sole library copy');
 		const ui = new FakeUi();
-		ui.confirm = async () => {
+		observed.fail = failure === 'boundary failure';
+		ui.reviewSync = async plan => {
+			expect(plan.removeFromLibrary).toEqual(['tracked.txt']);
 			observed.events.push('approval');
-			observed.fail = failure === 'boundary failure';
 			return failure !== 'declined';
 		};
 		const options = sandbox.options(sandbox.worktree);
@@ -100,10 +95,10 @@ it.each(['declined', 'boundary failure', 'Git failure'])(
 			await expect(pullWorkflow(ui, options)).rejects.toThrow();
 			expect(observed.events).toEqual([]);
 		} else {
-			await expect(pushWorkflow(ui, false, options)).rejects.toThrow(
-				failure === 'boundary failure' ? 'boundary read failed' : 'Cancelled',
+			await expect(pushWorkflow(ui, options)).rejects.toThrow(
+				failure === 'boundary failure' ? 'boundary read failed' : /cancelled/i,
 			);
-			expect(observed.events).toEqual(failure === 'boundary failure' ? ['approval', 'boundaries'] : ['approval']);
+			expect(observed.events).toEqual(failure === 'boundary failure' ? ['boundaries'] : ['boundaries', 'approval']);
 		}
 		expect(await readText(sandbox.library, 'tracked.txt')).toBe('sole library copy');
 	},

@@ -2,7 +2,8 @@ import {mkdir, readFile, readdir, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {replaceFileAtomic} from '../src/core/atomic-file.js';
-import {CancelledError, exitCodeForError} from '../src/core/errors.js';
+import {workflowFailure} from '../desktop/workflow-failure.js';
+import {CancelledError} from '../src/core/errors.js';
 import {createSandbox, type Sandbox} from './helpers.js';
 
 const failure = vi.hoisted(() => ({cleanup: false, rename: false, cleanupCalls: 0}));
@@ -67,7 +68,10 @@ describe('atomic staging cleanup diagnostics', () => {
 			expect((error as Error).message).toContain(phase === 'rename' ? 'replacement denied' : primary.message);
 			expect((error as Error).message).not.toContain('private staging bytes');
 			if (phase !== 'rename') expect((error as Error).cause).toBe(primary);
-			expect(exitCodeForError(error)).toBe(phase === 'cancel' ? 130 : 1);
+			expect(workflowFailure(error, new AbortController().signal)).toMatchObject({
+				status: phase === 'cancel' ? 'cancelled' : 'failed',
+				reason: 'partial output',
+			});
 			expect(await readFile(destination, 'utf8')).toBe('original');
 			expect(await readFile(temporary, 'utf8')).toBe('private staging bytes');
 		},

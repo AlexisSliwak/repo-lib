@@ -1,9 +1,8 @@
 import {readFile, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {expect, it} from 'vitest';
-import {listWorkflow} from '../src/core/workflows.js';
 import {createSandbox, FakeUi, git, readText} from './helpers.js';
-import {createProjectPair, registerProjects, runSync, syncCommands} from './workflow-fixture.js';
+import {createProjectPair, registerProjects, runSync, syncCommands, savedFiles} from './workflow-fixture.js';
 
 it.each(['.', 'group/project'])('protects the configured library Git root when listing %s', async name => {
 	await using sandbox = await createSandbox();
@@ -11,11 +10,11 @@ it.each(['.', 'group/project'])('protects the configured library Git root when l
 	await registerProjects(sandbox, [name]);
 	await writeFile(path.join(library, 'notes'), 'stored');
 	const ui = new FakeUi();
-	expect(await listWorkflow(ui, sandbox.options(project))).toEqual(['notes']);
+	expect(await savedFiles(ui, sandbox.options(project))).toEqual(['notes']);
 	ui.messages.length = 0;
 
 	await git(sandbox.library, 'init', '-b', 'main');
-	await expect(listWorkflow(ui, sandbox.options(project))).rejects.toThrow(/library root contains Git metadata/u);
+	await expect(savedFiles(ui, sandbox.options(project))).rejects.toThrow(/library root contains Git metadata/u);
 	expect(ui.messages).toEqual([]);
 });
 

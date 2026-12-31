@@ -2,11 +2,11 @@ import path from 'node:path';
 import {mkdir, writeFile} from 'node:fs/promises';
 import {expect, it, vi} from 'vitest';
 import * as filesystem from '../src/core/filesystem.js';
-import {addWorkflow, pushWorkflow, pullWorkflow, type SyncReview} from '../src/core/workflows.js';
+import {addWorkflow, discoverWorkflow, pushWorkflow, pullWorkflow, type SyncReview} from '../src/core/workflows.js';
 import {createSandbox, FakeUi, git, publishToBareRemote, readText} from './helpers.js';
 import {createProjectPair, registerProjects} from './workflow-fixture.js';
 
-it.each([false, true])('reviews discovery, replacement and pruning together (approved=%s)', async approve => {
+it.each([false, true])('keeps discovery separate from refresh and tracked cleanup (approved=%s)', async approve => {
 	await using sandbox = await createSandbox();
 	const {project, library} = await createProjectPair(sandbox);
 	await registerProjects(sandbox, ['project']);
@@ -21,33 +21,47 @@ it.each([false, true])('reviews discovery, replacement and pruning together (app
 		[library, 'missing-locally', 'keep'],
 	] as const)
 		await writeFile(path.join(root, name), data);
-	const reviewSync = vi.fn(async (review: SyncReview) => {
-		expect(review).toEqual({
+	const ui = new FakeUi({confirm: [approve, approve]});
+	const options = sandbox.options(project);
+	const discovery = discoverWorkflow(ui, options);
+	if (approve) {
+		expect(await discovery).toMatchObject({copied: ['new.txt'], removed: []});
+		expect(await readText(library, 'new.txt')).toBe('new');
+	} else {
+		await expect(discovery).rejects.toThrow(/cancelled/i);
+		await expect(readText(library, 'new.txt')).rejects.toMatchObject({code: 'ENOENT'});
+	}
+	expect(ui.reviews).toEqual([
+		{
 			direction: 'store',
 			sourceRoot: project,
 			destinationRoot: library,
 			create: ['new.txt'],
-			replace: ['known'],
-			removeFromLibrary: ['tracked.txt'],
-		});
-		expect(await readText(library, 'known')).toBe('old');
-		expect(await readText(library, 'tracked.txt')).toBe('private tracked copy');
-		await expect(readText(library, 'new.txt')).rejects.toMatchObject({code: 'ENOENT'});
-		return approve;
-	});
-	const result = pushWorkflow(Object.assign(new FakeUi(), {reviewSync}), true, sandbox.options(project));
+			replace: [],
+			removeFromLibrary: [],
+		},
+	]);
+	expect(await readText(library, 'known')).toBe('old');
+	expect(await readText(library, 'tracked.txt')).toBe('private tracked copy');
+	const refresh = pushWorkflow(ui, options);
 	if (approve) {
-		expect(await result).toMatchObject({copied: ['known', 'new.txt'], removed: ['tracked.txt']});
+		expect(await refresh).toMatchObject({copied: ['known'], removed: ['tracked.txt']});
 		expect(await readText(library, 'known')).toBe('updated');
-		expect(await readText(library, 'new.txt')).toBe('new');
 		await expect(readText(library, 'tracked.txt')).rejects.toMatchObject({code: 'ENOENT'});
 	} else {
-		await expect(result).rejects.toThrow(/cancelled/i);
+		await expect(refresh).rejects.toThrow(/cancelled/i);
 		expect(await readText(library, 'known')).toBe('old');
 		expect(await readText(library, 'tracked.txt')).toBe('private tracked copy');
-		await expect(readText(library, 'new.txt')).rejects.toMatchObject({code: 'ENOENT'});
 	}
-	expect(reviewSync).toHaveBeenCalledTimes(1);
+	expect(ui.reviews).toHaveLength(2);
+	expect(ui.reviews[1]).toEqual({
+		direction: 'store',
+		sourceRoot: project,
+		destinationRoot: library,
+		create: [],
+		replace: ['known'],
+		removeFromLibrary: ['tracked.txt'],
+	});
 	await expect(readText(library, 'private.env')).rejects.toMatchObject({code: 'ENOENT'});
 	expect(await readText(library, 'missing-locally')).toBe('keep');
 });
@@ -100,7 +114,8 @@ it.each(['prune content', 'index', 'new destination', 'nested registration', 'ig
 				return true;
 			},
 		});
-		await expect(pushWorkflow(ui, true, sandbox.options(project))).rejects.toThrow(/changed|nested project|ignored/i);
+		const run = kind === 'prune content' || kind === 'index' ? pushWorkflow : discoverWorkflow;
+		await expect(run(ui, sandbox.options(project))).rejects.toThrow(/changed|nested project|ignored/i);
 		expect(await readText(library, 'tracked.txt')).toBe(kind === 'prune content' ? 'updated' : 'keep');
 		if (kind === 'new destination') expect(await readText(library, 'sub', 'new')).toBe('external');
 		else await expect(readText(library, 'sub', 'new')).rejects.toMatchObject({code: 'ENOENT'});
@@ -139,6 +154,7 @@ it('requires a new review when an unlisted library copy becomes tracked', async 
 	const {project, library} = await createProjectPair(sandbox);
 	await registerProjects(sandbox, ['project']);
 	await writeFile(path.join(project, 'draft'), 'store this file');
+	await writeFile(path.join(library, 'draft'), 'previous');
 	for (const root of [project, library]) await writeFile(path.join(root, 'known'), 'same');
 	const ui = Object.assign(new FakeUi(), {
 		reviewSync: async (review: SyncReview) => {
@@ -147,16 +163,17 @@ it('requires a new review when an unlisted library copy becomes tracked', async 
 			return true;
 		},
 	});
-	await expect(pushWorkflow(ui, true, sandbox.options(project))).rejects.toThrow(/changed during review/u);
+	await expect(pushWorkflow(ui, sandbox.options(project))).rejects.toThrow(/changed during review/u);
 	expect(await readText(library, 'known')).toBe('same');
-	await expect(readText(library, 'draft')).rejects.toMatchObject({code: 'ENOENT'});
+	expect(await readText(library, 'draft')).toBe('previous');
 });
 
-it('rechecks the index after applying a reviewed cleanup and before copying a new file', async () => {
+it('rechecks the index after applying a reviewed cleanup and before replacing a saved file', async () => {
 	await using sandbox = await createSandbox();
 	const {project, library} = await createProjectPair(sandbox);
 	await registerProjects(sandbox, ['project']);
 	await writeFile(path.join(project, 'draft'), 'do not store once indexed');
+	await writeFile(path.join(library, 'draft'), 'previous');
 	await writeFile(path.join(library, 'tracked.txt'), 'approved removal');
 	const remove = filesystem.removeTrackedLibraryPaths;
 	const spy = vi.spyOn(filesystem, 'removeTrackedLibraryPaths').mockImplementation(async (...args) => {
@@ -166,8 +183,8 @@ it('rechecks the index after applying a reviewed cleanup and before copying a ne
 	});
 	try {
 		const ui = Object.assign(new FakeUi(), {reviewSync: async () => true});
-		await expect(pushWorkflow(ui, true, sandbox.options(project))).rejects.toThrow(/became tracked/u);
-		await expect(readText(library, 'draft')).rejects.toMatchObject({code: 'ENOENT'});
+		await expect(pushWorkflow(ui, sandbox.options(project))).rejects.toThrow(/became tracked/u);
+		expect(await readText(library, 'draft')).toBe('previous');
 		await expect(readText(library, 'tracked.txt')).rejects.toMatchObject({code: 'ENOENT'});
 	} finally {
 		spy.mockRestore();
@@ -182,7 +199,7 @@ it.each(['store', 'restore'] as const)(
 		await registerProjects(sandbox, ['project']);
 		const [source, destination] = direction === 'store' ? [project, library] : [library, project];
 		for (const suffix of ['now', 'later']) {
-			await writeFile(path.join(source, 'new-' + suffix), 'new document');
+			if (direction === 'restore') await writeFile(path.join(source, 'new-' + suffix), 'new document');
 			await writeFile(path.join(source, 'edit-' + suffix), 'new version');
 			await writeFile(path.join(destination, 'edit-' + suffix), 'old version');
 			await writeFile(path.join(project, 'tracked-' + suffix), 'tracked source');
@@ -190,16 +207,17 @@ it.each(['store', 'restore'] as const)(
 			await writeFile(path.join(library, 'tracked-' + suffix), 'private original');
 		}
 		const options = sandbox.options(project);
-		const run = (ui: FakeUi) => (direction === 'store' ? pushWorkflow(ui, true, options) : pullWorkflow(ui, options));
-		const selected = ['tracked-now', 'new-now', 'edit-now'];
+		const run = (ui: FakeUi) => (direction === 'store' ? pushWorkflow(ui, options) : pullWorkflow(ui, options));
+		const selected = direction === 'store' ? ['tracked-now', 'edit-now'] : ['tracked-now', 'new-now', 'edit-now'];
 		const result = await run(Object.assign(new FakeUi(), {reviewSync: async () => selected}));
 		expect(result).toMatchObject({
-			copied: ['edit-now', 'new-now'],
+			copied: direction === 'store' ? ['edit-now'] : ['edit-now', 'new-now'],
 			removed: ['tracked-now'],
-			notSelected: ['new-later', 'edit-later', 'tracked-later'],
+			notSelected:
+				direction === 'store' ? ['edit-later', 'tracked-later'] : ['new-later', 'edit-later', 'tracked-later'],
 		});
 		expect(await readText(destination, 'edit-now')).toBe('new version');
-		expect(await readText(destination, 'new-now')).toBe('new document');
+		if (direction === 'restore') expect(await readText(destination, 'new-now')).toBe('new document');
 		await expect(readText(library, 'tracked-now')).rejects.toMatchObject({code: 'ENOENT'});
 		expect(await readText(project, 'tracked-now')).toBe('tracked source');
 		expect(await readText(destination, 'edit-later')).toBe('old version');
@@ -207,7 +225,7 @@ it.each(['store', 'restore'] as const)(
 		expect(await readText(library, 'tracked-later')).toBe('private original');
 		const next = vi.fn(async (plan: SyncReview) => {
 			expect(plan).toMatchObject({
-				create: ['new-later'],
+				create: direction === 'store' ? [] : ['new-later'],
 				replace: ['edit-later'],
 				removeFromLibrary: ['tracked-later'],
 			});
@@ -246,15 +264,16 @@ it('can approve only a removal when unchecked copies and removals change during 
 	await git(project, 'add', 'later');
 	for (const file of ['tracked.txt', 'later']) await writeFile(path.join(library, file), 'old copy');
 	await writeFile(path.join(project, 'draft'), 'candidate');
+	await writeFile(path.join(library, 'draft'), 'previous');
 	const reviewSync = async () => {
 		await writeFile(path.join(library, 'later'), 'external change');
 		await git(project, 'add', 'draft');
 		return ['tracked.txt'];
 	};
-	const result = await pushWorkflow(Object.assign(new FakeUi(), {reviewSync}), true, sandbox.options(project));
+	const result = await pushWorkflow(Object.assign(new FakeUi(), {reviewSync}), sandbox.options(project));
 	expect(result).toMatchObject({copied: [], removed: ['tracked.txt'], notSelected: ['draft', 'later']});
 	expect(await readText(library, 'later')).toBe('external change');
-	await expect(readText(library, 'draft')).rejects.toMatchObject({code: 'ENOENT'});
+	expect(await readText(library, 'draft')).toBe('previous');
 });
 
 it.each(['copy', 'removal', 'nested ownership'] as const)(
@@ -266,6 +285,9 @@ it.each(['copy', 'removal', 'nested ownership'] as const)(
 		await mkdir(path.join(project, 'team'));
 		await writeFile(path.join(project, 'team', 'draft'), 'selected');
 		await writeFile(path.join(project, 'later'), 'unchecked');
+		await mkdir(path.join(library, 'team'));
+		await writeFile(path.join(library, 'team', 'draft'), 'previous');
+		await writeFile(path.join(library, 'later'), 'old');
 		await writeFile(path.join(library, 'tracked.txt'), 'old copy');
 		const reviewSync = async () => {
 			if (kind === 'copy') await writeFile(path.join(project, 'team', 'draft'), 'updated');
@@ -273,11 +295,11 @@ it.each(['copy', 'removal', 'nested ownership'] as const)(
 			if (kind === 'nested ownership') await registerProjects(sandbox, ['project', 'project/team']);
 			return ['team/draft', 'tracked.txt'];
 		};
-		await expect(
-			pushWorkflow(Object.assign(new FakeUi(), {reviewSync}), true, sandbox.options(project)),
-		).rejects.toThrow(/changed|nested project/i);
+		await expect(pushWorkflow(Object.assign(new FakeUi(), {reviewSync}), sandbox.options(project))).rejects.toThrow(
+			/changed|nested project/i,
+		);
 		expect(await readText(library, 'tracked.txt')).toBe('old copy');
-		await expect(readText(library, 'team', 'draft')).rejects.toMatchObject({code: 'ENOENT'});
+		expect(await readText(library, 'team', 'draft')).toBe('previous');
 	},
 );
 

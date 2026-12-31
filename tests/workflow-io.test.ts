@@ -46,6 +46,15 @@ it.each(['identical', 'different', 'missing'])('pull compares %s payload at most
 	expect(measured.bytes).toBe(kind === 'missing' ? 0 : 2 * payload.length);
 	expect((await readFile(destination)).equals(payload)).toBe(true);
 	expect(result.copied).toEqual(kind === 'identical' ? [] : ['payload']);
-	expect(ui.messagesOf('prompt:confirm')).toHaveLength(kind === 'different' ? 1 : 0);
+	expect(ui.reviews).toMatchObject(
+		kind === 'identical'
+			? []
+			: [
+					{
+						create: kind === 'missing' ? ['payload'] : [],
+						replace: kind === 'different' ? ['payload'] : [],
+					},
+				],
+	);
 	if (kind === 'identical') expect((await stat(destination)).mtimeMs).toBe(before!.mtimeMs);
 });

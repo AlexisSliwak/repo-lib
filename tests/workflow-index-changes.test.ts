@@ -21,7 +21,7 @@ it.each(syncCommands.flatMap(command => ['payload', 'gitlink', 'unrelated'].map(
 		}
 		await writeFile(path.join(project, 'unrelated'), 'unrelated source');
 		const ui = new FakeUi();
-		ui.confirm = async () => {
+		ui.reviewSync = async () => {
 			if (staged === 'gitlink') {
 				await git(
 					project,
@@ -40,7 +40,7 @@ it.each(syncCommands.flatMap(command => ['payload', 'gitlink', 'unrelated'].map(
 		const options = sandbox.options(project);
 		const operation = runSync(command, ui, options, ['a-first', payload]);
 		if (staged !== 'unrelated') {
-			await expect(operation).rejects.toThrow(/became tracked/u);
+			await expect(operation).rejects.toThrow(staged === 'gitlink' ? /nested project/u : /became tracked/u);
 			for (const name of ['a-first', payload]) {
 				expect(await readText(project, name)).toBe('worktree');
 				expect(await readText(library, name)).toBe('library');
@@ -72,8 +72,8 @@ it('remote pull preserves its completed fast-forward when payload becomes tracke
 	await git(primary, 'push');
 	await writeFile(path.join(project, 'payload'), 'preserve worktree');
 	await writeFile(path.join(library, 'payload'), 'preserve library');
-	const ui = new FakeUi();
-	ui.confirm = async () => {
+	const ui = new FakeUi({confirm: [true]});
+	ui.reviewSync = async () => {
 		await git(project, 'add', 'payload');
 		return true;
 	};

@@ -168,7 +168,7 @@ async function matchingCheckout(config: RepoLibConfig, project: string, signal?:
 	} catch (error) {
 		signal?.throwIfAborted();
 		if (error instanceof RepoLibError)
-			throw new RepoLibError(`${transferText(error.message)} ${advice}`, 1, {cause: error});
+			throw new RepoLibError(`${transferText(error.message)} ${advice}`, {cause: error});
 		if (!(error instanceof GitRepositoryNotFoundError || error instanceof ProjectError)) throw error;
 	}
 	throw new RepoLibError(advice);
@@ -237,7 +237,6 @@ export async function snapshot(
 					if (!(error instanceof RepoLibError)) throw error;
 					throw new RepoLibError(
 						`Check the restore address for “${transferText(project)}”. ${transferText(error.message)}`,
-						1,
 						{cause: error},
 					);
 				}
@@ -396,7 +395,7 @@ export async function prepareTransfer(
 	review?: {paths: ConfigPathOptions; scan?: ScanProgress | undefined},
 ): Promise<Transfer> {
 	if (!backup && previous && activeConfig(previous).vault)
-		throw new RepoLibError('Use vault backup for an encrypted workspace.');
+		throw new RepoLibError('Open Backups to create an encrypted backup of this workspace.');
 	const parentPath = path.dirname(destination);
 	const parent = await privateDirectory(parentPath);
 	if ((await getPathType(destination)) !== 'missing')
@@ -528,7 +527,7 @@ export async function applyTransfer(
 ) {
 	const {previous, destination, importing, source} = plan;
 	if (source.config.vault || (!importing && previous && activeConfig(previous).vault))
-		throw new RepoLibError('Use vault backup for an encrypted workspace.');
+		throw new RepoLibError('Open Backups to create an encrypted backup of this workspace.');
 	const {config} = source;
 	const configPath = getConfigPath(options);
 	const next = {...config, libraryRoot: path.join(destination, 'library')};
@@ -619,7 +618,6 @@ export async function applyTransfer(
 			: 'Do not use it as a backup. Start a new export.';
 		throw new RecoveryRequiredError(
 			`${recoveryAdvice(error, !!signal?.aborted)}\nIncomplete transfer · ${transferText(destination)}\nThis folder may contain plaintext files. Keep it private and inspect it before removing anything.\n${advice}`,
-			signal?.aborted ? 130 : 1,
 			{cause: error},
 		);
 	}

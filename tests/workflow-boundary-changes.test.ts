@@ -21,7 +21,7 @@ it.each(
 			await writeFile(path.join(library, name), 'library');
 		}
 		const ui = new FakeUi();
-		ui.confirm = async () => {
+		ui.reviewSync = async () => {
 			const nested = path.join(side === 'worktree' ? project : library, 'nested');
 			if (marker === 'directory') await git(nested, 'init', '-b', 'main');
 			else {

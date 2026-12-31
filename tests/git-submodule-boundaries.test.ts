@@ -45,7 +45,7 @@ describe('parent pull submodule boundaries', () => {
 		// Both commits are available locally, so recursive checkout can occur without
 		// the separately disabled recursive fetch masking the boundary violation.
 		await git(child, 'fetch');
-		await pullFastForward(consumer, remote);
+		await pullFastForward(consumer, remote, async () => {});
 		expect(await git(consumer, 'rev-parse', 'HEAD')).toBe(await git(sandbox.worktree, 'rev-parse', 'HEAD'));
 		expect(await git(consumer, 'rev-parse', 'HEAD:child')).toBe(nextChildHead);
 		expect(await git(child, 'rev-parse', 'HEAD')).toBe(firstChildHead);

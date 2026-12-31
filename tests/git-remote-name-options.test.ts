@@ -16,6 +16,6 @@ it.each(['-private', '--push', '--all'])('discovers and pulls a remote literally
 	await writeFile(path.join(sandbox.worktree, 'tracked.txt'), 'incoming tracked source');
 	await git(sandbox.worktree, 'commit', '-am', 'incoming');
 	await git(sandbox.worktree, 'push');
-	await pullFastForward(consumer, remote);
+	await pullFastForward(consumer, remote, async () => {});
 	expect(await git(consumer, 'rev-parse', 'HEAD')).toBe(await git(sandbox.worktree, 'rev-parse', 'HEAD'));
 });

@@ -139,7 +139,7 @@ async function loadWorkspace(opened?: Workspace['vault'], signal?: AbortSignal) 
 	return displayed;
 }
 
-// The CLI can replace the configuration while a comparison or a review is open.
+// Another process can replace the configuration while a comparison or a review is open.
 // Watch the path across atomic replacements, only while private files are visible.
 async function checkBinding() {
 	const previous = displayed;
@@ -250,7 +250,7 @@ async function run(command: Command, project: unknown, request: unknown, recover
 			ui.onVaultSetup = () => {
 				privateOperation = true;
 			};
-			const vault = command === 'vault' && isVaultRequest(request) && !('name' in request) ? request : undefined;
+			const vault = command === 'vault' && isVaultRequest(request) ? request : undefined;
 			if (command === 'vault' && !vault) throw new Error('Invalid encrypted library request.');
 			if (
 				displayed?.locked &&
@@ -259,7 +259,7 @@ async function run(command: Command, project: unknown, request: unknown, recover
 				(!vault || 'file' in vault || vault.action === 'backup' || vault.action === 'verify')
 			)
 				throw new Error('Unlock the library before continuing.');
-			// A fresh listing may reflect a CLI profile switch since the library last loaded.
+			// The active profile may have changed since the library last loaded.
 			const projectForm = command === 'profile' || command === 'addRemote' || command === 'setUpstream';
 			const restoreForm = editing || recover;
 			const checkedFile = projectForm || restoreForm ? await readWorkspaceFile() : undefined;
@@ -271,13 +271,7 @@ async function run(command: Command, project: unknown, request: unknown, recover
 			// An inline edit is bound to the fresh scope checked in begin. Only a
 			// recovered draft also needs to match the workspace shown at restart.
 			if (recover && !editing) drafts.validateRecovery(displayed);
-			if (
-				!browsing &&
-				command !== 'repository' &&
-				vault?.action !== 'info' &&
-				vault?.action !== 'verify' &&
-				!(command === 'profile' && isProfileRequest(request) && request.action === 'list')
-			) {
+			if (!browsing && command !== 'repository' && vault?.action !== 'info' && vault?.action !== 'verify') {
 				if (!editing) await services.store.begin(command);
 				ui.signal?.throwIfAborted();
 			}
@@ -314,7 +308,7 @@ async function run(command: Command, project: unknown, request: unknown, recover
 			if (current) await assertCanonicalConfig(current);
 			if (command === 'init') {
 				if (current) throw new Error('A library is already configured. Reload the workspace.');
-				const created = await initWorkflow(ui, {cwd: homedir(), reviewFolders: true});
+				const created = await initWorkflow(ui, {cwd: homedir()});
 				ui.signal?.throwIfAborted();
 				if (created.vault) await loadWorkspace(created.vault, ui.signal);
 				return {};
@@ -408,12 +402,11 @@ async function run(command: Command, project: unknown, request: unknown, recover
 						!vault ||
 						!('file' in vault) ||
 						displayedFiles?.cwd !== cwd ||
-						(vault.action === 'join'
-							? vault.file !== ''
-							: vault.action === 'sync' && !vault.file
+						(vault.action !== 'join' &&
+							(vault.action === 'sync' && !vault.file
 								? ![...displayedFiles.files.values()].some(row => row.linked)
 								: displayedFiles.files.get(vault.file)?.override !== false ||
-									displayedFiles.files.get(vault.file)?.linked !== (vault.action !== 'share'))
+									displayedFiles.files.get(vault.file)?.linked !== (vault.action !== 'share')))
 					)
 						throw new Error('Choose a saved file from the current project.');
 					await vaultWorkflow(ui, vault, options, displayed);
@@ -488,13 +481,13 @@ async function run(command: Command, project: unknown, request: unknown, recover
 					const summary =
 						command === 'remove'
 							? await removeWorkflow(ui, request.file, options, expected)
-							: await restoreWorkflow(ui, options, [request.file], expected);
+							: await restoreWorkflow(ui, options, {file: request.file, ...expected});
 					return {summary};
 				}
 				case 'pull':
 					return {summary: await pullWorkflow(ui, options)};
 				case 'push':
-					return {summary: await pushWorkflow(ui, false, options)};
+					return {summary: await pushWorkflow(ui, options)};
 				case 'discover':
 					return {summary: await discoverWorkflow(ui, options)};
 				case 'addFiles':

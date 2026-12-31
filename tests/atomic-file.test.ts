@@ -227,7 +227,7 @@ describe('atomic replacement failure safety', () => {
 	it('cleans unpublished staging when a new library initialization rename fails', async () => {
 		await rmdir(sandbox.library);
 		failures.initializationRename = true;
-		const ui = new FakeUi({select: ['empty'], text: [sandbox.library, sandbox.worktree]});
+		const ui = new FakeUi({confirm: [true], select: ['empty'], text: [sandbox.library, sandbox.worktree]});
 		await expect(initWorkflow(ui, sandbox.options(sandbox.root))).rejects.toThrow('replacement denied');
 		await expect(stat(sandbox.library)).rejects.toMatchObject({code: 'ENOENT'});
 		await expect(stat(sandbox.configPath)).rejects.toMatchObject({code: 'ENOENT'});
@@ -237,7 +237,7 @@ describe('atomic replacement failure safety', () => {
 	it('initializes an existing empty directory without replacing it', async () => {
 		const original = await stat(sandbox.library, {bigint: true});
 		failures.initializationRename = true;
-		const ui = new FakeUi({select: ['empty'], text: [sandbox.library, sandbox.worktree]});
+		const ui = new FakeUi({confirm: [true], select: ['empty'], text: [sandbox.library, sandbox.worktree]});
 		await initWorkflow(ui, sandbox.options(sandbox.root));
 		expect((await stat(sandbox.library, {bigint: true})).ino).toBe(original.ino);
 		expect(await readdir(sandbox.library)).toEqual([]);

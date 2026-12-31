@@ -17,7 +17,6 @@ const platforms = [
 	},
 ];
 const architectures = ['x64', 'arm64'];
-const cli = version => `repo-lib-${version}-cli.tgz`;
 const asset = (version, system, arch, extension) => `repo-lib-${version}-${system}-${arch}.${extension}`;
 
 export function releaseFiles(version) {
@@ -26,7 +25,6 @@ export function releaseFiles(version) {
 		for (const arch of architectures) {
 			const files = installers.map(([, extension]) => asset(version, system, arch, extension));
 			files.push(asset(version, system, arch, archive));
-			if (platform === 'linux' && arch === 'x64') files.push(cli(version));
 			builds.set(`${platform}-${arch}`, files);
 		}
 	}
@@ -60,7 +58,7 @@ export function downloadNotes(site, version) {
 		'Windows and macOS installers are unsigned. The Mac app is ad hoc signed and has no notarization.',
 		'The ZIP and tar.gz assets are for portable use and in-app updates.',
 		'',
-		`[Setup and usage](${site}/blob/v${version}/README.md#desktop-app) · [CLI tarball](${base}/${cli(version)})`,
+		`[Setup and usage](${site}/blob/v${version}/README.md#desktop-app)`,
 	].join('\n');
 }
 

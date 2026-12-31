@@ -1,10 +1,10 @@
 import path from 'node:path';
 import {mkdir, readFile, rm, symlink, writeFile} from 'node:fs/promises';
 import {expect, it, vi} from 'vitest';
-import {addWorkflow, listWorkflow, pullWorkflow, pushWorkflow, type SyncReview} from '../src/core/workflows.js';
+import {addWorkflow, discoverWorkflow, pullWorkflow, pushWorkflow, type SyncReview} from '../src/core/workflows.js';
 import {discoverGitRepositories, pullFastForward} from '../src/core/git.js';
 import {createSandbox, FakeUi, git, initRepository, publishToBareRemote, readText} from './helpers.js';
-import {createProjectPair, registerProjects} from './workflow-fixture.js';
+import {createProjectPair, registerProjects, savedFiles} from './workflow-fixture.js';
 
 it.each(['worktree', 'library'] as const)(
 	'protects a bare repository in the %s across parent operations',
@@ -25,9 +25,9 @@ it.each(['worktree', 'library'] as const)(
 			return true;
 		});
 		const ui = Object.assign(new FakeUi(), {reviewSync});
-		expect(await listWorkflow(ui, options)).toEqual([]);
+		expect(await savedFiles(ui, options)).toEqual([]);
 		expect((await addWorkflow(ui, ['archive/private.txt', 'outside.txt'], options)).copied).toEqual(['outside.txt']);
-		expect((await pushWorkflow(ui, true, options)).copied).toEqual([]);
+		expect((await discoverWorkflow(ui, options)).copied).toEqual([]);
 		expect((await pullWorkflow(ui, options)).copied).toEqual([]);
 		expect(reviewSync).toHaveBeenCalledTimes(1);
 		expect(await readText(repo, 'private.txt')).toBe('repository original');
@@ -89,36 +89,34 @@ it.each(['checkout', 'linked worktree', 'registration', 'bare repository', 'unin
 	},
 );
 
-it.each(['add', 'push', 'pull'] as const)(
-	'CLI %s rechecks a child registered during overwrite approval',
-	async command => {
-		await using sandbox = await createSandbox();
-		const {project, library} = await createProjectPair(sandbox);
-		await registerProjects(sandbox, ['project']);
-		for (const [root, data] of [
-			[project, 'local'],
-			[library, 'stored'],
-		] as const) {
-			await mkdir(path.join(root, 'team'));
-			await writeFile(path.join(root, 'team', 'settings'), data);
-		}
-		const ui = new FakeUi();
-		ui.confirm = async message => {
-			if (message.startsWith('Overwrite')) await registerProjects(sandbox, ['project', 'project/team']);
-			return true;
-		};
-		const options = sandbox.options(project);
-		const result =
-			command === 'add'
-				? addWorkflow(ui, ['team'], options)
-				: command === 'push'
-					? pushWorkflow(ui, false, options)
-					: pullWorkflow(ui, options);
-		await expect(result).rejects.toThrow(/nested project/u);
-		expect(await readText(library, 'team', 'settings')).toBe('stored');
-		expect(await readText(project, 'team', 'settings')).toBe('local');
-	},
-);
+it.each(['add', 'push', 'pull'] as const)('%s rechecks a child registered during overwrite approval', async command => {
+	await using sandbox = await createSandbox();
+	const {project, library} = await createProjectPair(sandbox);
+	await registerProjects(sandbox, ['project']);
+	for (const [root, data] of [
+		[project, 'local'],
+		[library, 'stored'],
+	] as const) {
+		await mkdir(path.join(root, 'team'));
+		await writeFile(path.join(root, 'team', 'settings'), data);
+	}
+	const ui = new FakeUi();
+	ui.reviewSync = async plan => {
+		expect(plan.replace).toEqual(['team/settings']);
+		await registerProjects(sandbox, ['project', 'project/team']);
+		return true;
+	};
+	const options = sandbox.options(project);
+	const result =
+		command === 'add'
+			? addWorkflow(ui, ['team'], options)
+			: command === 'push'
+				? pushWorkflow(ui, options)
+				: pullWorkflow(ui, options);
+	await expect(result).rejects.toThrow(/nested project/u);
+	expect(await readText(library, 'team', 'settings')).toBe('stored');
+	expect(await readText(project, 'team', 'settings')).toBe('local');
+});
 
 it.runIf(process.platform !== 'win32')(
 	'avoids reading protected names in either mirror and skips a Git-ignored subtree during discovery',
@@ -146,8 +144,8 @@ it.runIf(process.platform !== 'win32')(
 			return true;
 		});
 		const ui = Object.assign(new FakeUi(), {reviewSync});
-		expect((await pushWorkflow(ui, true, options)).copied).toEqual(['worktree-childish']);
-		expect(await listWorkflow(ui, options)).toEqual(['worktree-childish']);
+		expect((await discoverWorkflow(ui, options)).copied).toEqual(['worktree-childish']);
+		expect(await savedFiles(ui, options)).toEqual(['worktree-childish']);
 		expect((await pullWorkflow(ui, options)).copied).toEqual([]);
 		// Explicit add includes ignored files. Select only the boundary and its valid sibling.
 		expect((await addWorkflow(ui, ['library-child', 'worktree-childish'], options)).copied).toEqual([]);
@@ -167,7 +165,7 @@ it('retains ordinary folders with a .git suffix or a HEAD file, including ignore
 	await writeFile(path.join(project, '.gitignore'), '*.env\n');
 	await git(project, 'add', '.gitignore');
 	const ui = Object.assign(new FakeUi(), {reviewSync: async () => true});
-	expect((await pushWorkflow(ui, true, sandbox.options(project))).copied).toEqual([
+	expect((await discoverWorkflow(ui, sandbox.options(project))).copied).toEqual([
 		'design.git/HEAD',
 		'draft [v1]/-notes.md',
 	]);
@@ -185,9 +183,9 @@ it('opens a real registered child independently while the parent can still refre
 	await writeFile(path.join(project, 'child-other', 'notes'), 'parent only');
 	const ui = Object.assign(new FakeUi(), {reviewSync: async () => true});
 	expect((await addWorkflow(ui, ['.'], sandbox.options(child))).copied).toEqual(['.env']);
-	expect((await pushWorkflow(ui, true, sandbox.options(project))).copied).toEqual(['child-other/notes']);
-	expect(await listWorkflow(ui, sandbox.options(project))).toEqual(['child-other/notes']);
-	expect(await listWorkflow(ui, sandbox.options(child))).toEqual(['.env']);
+	expect((await discoverWorkflow(ui, sandbox.options(project))).copied).toEqual(['child-other/notes']);
+	expect(await savedFiles(ui, sandbox.options(project))).toEqual(['child-other/notes']);
+	expect(await savedFiles(ui, sandbox.options(child))).toEqual(['.env']);
 	await rm(path.join(child, '.env'));
 	expect((await pullWorkflow(ui, sandbox.options(project))).copied).toEqual([]);
 	await expect(readText(child, '.env')).rejects.toMatchObject({code: 'ENOENT'});
@@ -210,7 +208,7 @@ it.each(['worktree', 'library'] as const)(
 		const reviewSync = vi.fn(async () => true);
 		const ui = Object.assign(new FakeUi(), {reviewSync});
 		for (const result of [
-			await pushWorkflow(ui, false, sandbox.options(project)),
+			await pushWorkflow(ui, sandbox.options(project)),
 			await pullWorkflow(ui, sandbox.options(project)),
 		]) {
 			expect(result.removed).toEqual([]);
@@ -273,7 +271,7 @@ it.runIf(process.platform !== 'win32')(
 		await git(source, 'add', '-A');
 		await git(source, 'commit', '-m', 'replace link with directory');
 		await git(source, 'push');
-		await pullFastForward(project, remote);
+		await pullFastForward(project, remote, async () => {});
 		expect(await readText(project, 'docs', 'notes')).toBe('parent notes');
 		expect(await readText(independent, 'notes')).toBe('child notes');
 	},

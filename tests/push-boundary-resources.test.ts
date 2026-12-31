@@ -2,8 +2,8 @@ import {mkdir, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {expect, it, vi} from 'vitest';
 import {CancelledError} from '../src/core/errors.js';
-import {pushWorkflow} from '../src/core/workflows.js';
-import {createSandbox, FakeUi, git, initRepository} from './helpers.js';
+import {discoverWorkflow} from '../src/core/workflows.js';
+import {createSandbox, FakeUi, initRepository} from './helpers.js';
 import {registerProjects} from './workflow-fixture.js';
 
 const measured = vi.hoisted(() => ({enabled: false, containment: 0}));
@@ -22,9 +22,6 @@ it('bulk discovery does not compare each new payload with every registered proje
 	const sandbox = await createSandbox();
 	try {
 		await initRepository(sandbox.worktree);
-		// A preassociated remote isolates discovery from local-only approval and
-		// its intentionally refreshed boundary snapshot. No network operation runs.
-		await git(sandbox.worktree, 'remote', 'add', 'origin', 'https://example.invalid/repo');
 		await mkdir(sandbox.library);
 		const count = 20;
 		for (let index = 0; index < count; index++)
@@ -40,26 +37,26 @@ it('bulk discovery does not compare each new payload with every registered proje
 			measured.containment = 0;
 			measured.enabled = true;
 			try {
-				await expect(pushWorkflow(ui, true, sandbox.options(sandbox.worktree))).rejects.toBeInstanceOf(CancelledError);
+				await expect(discoverWorkflow(ui, sandbox.options(sandbox.worktree))).rejects.toBeInstanceOf(CancelledError);
 			} finally {
 				measured.enabled = false;
 			}
 			counts.push(measured.containment);
-			const preview = ui.messages.find(item => item.message.startsWith('New untracked files'))?.message;
+			const preview = ui.reviews[0]?.create;
 			expect(preview).toContain('child-0-other/eligible');
 			expect(preview).not.toContain('child-0/protected');
-			expect(ui.messages.some(item => item.message.startsWith(`Add ${count + 1} new files`))).toBe(true);
+			expect(preview).toHaveLength(count + 1);
 		}
 		// Configuration/project mapping still does linear setup. The additional
 		// boundaries must not each be inspected again for all 21 additions.
 		expect(counts[1]! - counts[0]!).toBeLessThanOrEqual(100 * 3);
-		// A subsequent command must prepare a new snapshot from changed registration.
+		// A subsequent discovery must prepare a new snapshot from changed registration.
 		await registerProjects(sandbox, ['.', 'child-0', 'child-0-other']);
 		const ui = new FakeUi({confirm: [false]});
-		await expect(pushWorkflow(ui, true, sandbox.options(sandbox.worktree))).rejects.toBeInstanceOf(CancelledError);
-		const preview = ui.messages.find(item => item.message.startsWith('New untracked files'))?.message;
+		await expect(discoverWorkflow(ui, sandbox.options(sandbox.worktree))).rejects.toBeInstanceOf(CancelledError);
+		const preview = ui.reviews[0]?.create;
 		expect(preview).not.toContain('child-0-other/eligible');
-		expect(ui.messages.some(item => item.message.startsWith(`Add ${count} new files`))).toBe(true);
+		expect(preview).toHaveLength(count);
 	} finally {
 		measured.enabled = false;
 		await sandbox.cleanup();

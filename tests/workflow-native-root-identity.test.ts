@@ -1,10 +1,11 @@
+import {savedFiles} from './workflow-fixture.js';
 import {mkdir, readFile, realpath, writeFile} from 'node:fs/promises';
 import {execFile} from 'node:child_process';
 import path from 'node:path';
 import {promisify} from 'node:util';
 import {expect, it} from 'vitest';
 import {saveConfig} from '../src/core/config.js';
-import {addWorkflow, listWorkflow, pullWorkflow, pushWorkflow} from '../src/core/workflows.js';
+import {addWorkflow, pullWorkflow, pushWorkflow} from '../src/core/workflows.js';
 import {readText, createSandbox, FakeUi, git, initRepository} from './helpers.js';
 
 const execFileAsync = promisify(execFile);
@@ -45,10 +46,10 @@ it
 		command === 'add'
 			? addWorkflow(ui, ['secret.source'], options)
 			: command === 'push'
-				? pushWorkflow(ui, false, options)
+				? pushWorkflow(ui, options)
 				: command === 'pull'
 					? pullWorkflow(ui, options)
-					: listWorkflow(ui, options);
+					: savedFiles(ui, options);
 	await expect(operation).rejects.toThrow();
 	expect(await readText(inside, 'secret.source')).toBe('original tracked source');
 	expect(await readText(outside, 'secret.source')).toBe('outside untracked payload');
