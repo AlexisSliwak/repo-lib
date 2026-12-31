@@ -183,6 +183,8 @@ it.each([version, nightly])('delivers verified in-app updates alongside installe
 			expect(update.archive.name).toBe(name);
 			expect(update.workspaceFormat).toBe('repo-lib-workspaces-1');
 			expect(update.vaultFormat).toBe('repo-lib-vaults-1');
+			expect(update.projectFormat).toBe('repo-lib-projects-3');
+			expect(update.notes).not.toContain('repo-lib-projects');
 			expect(update.notes).not.toContain('repo-lib-workspaces');
 			expect(update.notes).not.toContain('repo-lib-vaults');
 			expect(update.notes).toContain('Better reviews');

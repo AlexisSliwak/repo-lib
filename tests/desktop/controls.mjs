@@ -296,6 +296,7 @@ export async function checkDesktopControls({win, scratch, run, until, click, inp
 	assert.equal(await readFile(config, 'utf8'), original);
 	await click('Backups');
 	await shot('backups');
+	assert.match(await run("document.querySelector('main').innerText"), /No verified backup recorded/);
 	await click('Export backup…');
 	await input(files);
 	await until("document.querySelector('.prompt-title')?.innerText.includes('Repo Lib backup')");
@@ -310,6 +311,7 @@ export async function checkDesktopControls({win, scratch, run, until, click, inp
 	await click('Export backup', 'dialog button');
 	await until("!!document.querySelector('#operation-state .completed')");
 	await click('Done', 'dialog button');
+	await until("document.querySelector('main').innerText.includes('Last verified backup from this app')");
 	const [folder] = await readdir(files);
 	const startImport = async () => {
 		await click('Import backup…');

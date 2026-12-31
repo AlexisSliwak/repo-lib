@@ -8,7 +8,13 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {Readable} from 'node:stream';
 import {cacheRelease, installation, installRelease} from '../desktop-out/app/desktop/installer.js';
-import {platformAsset, releaseChannel, vaultFormat, workspaceFormat} from '../desktop-out/app/desktop/releases.js';
+import {
+	platformAsset,
+	releaseChannel,
+	vaultFormat,
+	workspaceFormat,
+	projectFormat,
+} from '../desktop-out/app/desktop/releases.js';
 import {releaseFiles} from './release-assets.mjs';
 import {output} from './stage-desktop.mjs';
 import {verifyDesktop} from './verify-desktop.mjs';
@@ -31,6 +37,7 @@ try {
 		channel: releaseChannel(version),
 		workspaceFormat,
 		vaultFormat,
+		projectFormat,
 		archive: {name, url: 'archive', size: (await stat(archive)).size, digest},
 		sums: {
 			url: 'sums',
@@ -64,6 +71,7 @@ try {
 	for (const copy of [direct, installed, reopened]) {
 		assert.equal(copy.workspaceFormat, workspaceFormat);
 		assert.equal(copy.vaultFormat, vaultFormat);
+		assert.equal(copy.projectFormat, projectFormat);
 	}
 	const binary = await installed.executable();
 	assert.notEqual(original, binary);

@@ -65,14 +65,25 @@ publish real library payload. See [README.md](README.md) for command semantics.
   Do not turn missing source files into library deletions.
 - Keep the library outside every Git checkout. Shared files remain in the project
   mirror. Reserve `.repo-lib-profiles` for profile overrides with validated IDs.
-  Keep each workspace at version 1 until explicit approval upgrades that
-  pair to version 2. Preserve the registry when adding projects. Never reinitialize
+  Approve the first profile before adopting version 2. Require a separate
+  review for project archives in version 3. Unarchiving the last project
+  returns to version 1 or 2 according to the profile registry.
+  Preserve the registry when adding projects. Never reinitialize
   over a configuration. Archive inactive profiles without deleting their files.
   Verify hidden, stale, tracked and conflicting paths in every affected scope.
   A profile switch is a single reviewed change. Protect unsaved edits, check
   the index and saved versions again, update the selection last and report
   failed recovery.
   Review tracked cleanup by scope, including inactive and archived copies.
+- Keep archived projects as protected boundaries with their files, profile
+  selections, restore addresses and links. Exclude them from registration,
+  active scans, transfers and sync until unarchived. Vault verification still
+  covers the member's saved files. Preserve the original registry alongside
+  plaintext migration when it contains archived projects. Re-clone only an
+  absent checkout from its verified address. Reconnect an already moved
+  checkout by verified copy into separate storage. Check every profile against
+  the new Git index. Preserve the old entry and links. Require a new review to
+  reuse an identical complete copy. Neither operation restores private files.
 - Use encrypted backups for encrypted workspaces. Include only the active
   member and turn links into independent copies. Never silently export
   plaintext. Service cancellation between encrypted chunks and report staged
@@ -95,6 +106,13 @@ publish real library payload. See [README.md](README.md) for command semantics.
   library copies eligible for later cleanup.
   Cancellation after Git updates does not undo Git. Keep local-only warnings
   explicit about tracked source not being backed up or restored.
+- Keep `restore` separate from `pull`. Review private copies, including
+  creations, against the local index. Never fetch, register or clean up
+  tracked copies in this flow. `remove` requires explicit approval for one
+  effective saved copy and leaves the checkout and other members alone.
+  Recheck the binding, active scope, fallback, index and both copies.
+  Keep `diff` interactive and bounded. Revalidate after approval and escape
+  control characters before showing private text.
 - Desktop clone reserves a new checkout and mirrored library entry. Keep each
   project's approved restore URL independent of its named Git remotes. Changing
   a branch upstream requires a separate confirmation and must preserve HEAD.
@@ -110,7 +128,10 @@ publish real library payload. See [README.md](README.md) for command semantics.
   JSON counts must match the emitted rows. Only `status --check` returns 3
   for differences or incomplete comparisons in the selection. Keep filenames
   out of `--summary` and private paths out of filtered report errors.
-  Preserve operational errors and cancellation. Refuse incomplete sparse
+  Keep all-project reports ordered and include unavailable projects in
+  incomplete checks. Check the workspace before each desktop batch and
+  before releasing a buffered CLI report. Preserve operational errors and
+  cancellation. Refuse incomplete sparse
   indexes without fetching. Never fetch just to check a local commit.
   Keep search results in memory. Revalidate both copies, scope and Git index
   before showing private contents. A comparison never grants approval. A new
@@ -131,6 +152,11 @@ publish real library payload. See [README.md](README.md) for command semantics.
   sharing only in-flight directory checks and rolling back atomically on failure. Discard stale scan
   results and search keys when the workspace or profile changes. A reused
   profile name must not restore another profile’s search or draft.
+- Lock on suspend and check again on resume. Revoke the key, secret prompts,
+  previews and active reviews. Never resume writes automatically. Validate
+  displayed checkout paths in the main process before revealing or copying
+  them. Keep focus refresh local and idle. Record only the time of a successful
+  desktop backup under its workspace identity.
 - Keep desktop preferences separate from workspace data. Reset must preserve
   projects, profiles and payload. Scope overrides to the workspace and project.
   Remember the last project or library position through settings and activity.
@@ -159,7 +185,8 @@ publish real library payload. See [README.md](README.md) for command semantics.
   desktop state or cannot read the workspace. Check compatibility before
   delivery and revalidate postponed installs before launch. Require explicit
   workspace list support in release metadata and the installed app. Require
-  `repo-lib-vaults-1` support in both for encrypted configurations. A saved
+  `repo-lib-vaults-1` support in both for encrypted configurations and
+  `repo-lib-projects-3` if any workspace has archived projects. A saved
   path alone never authorizes launching another program.
 - Keep Git execution shell-free and file replacement in the shared safety
   helpers. Preserve portable path handling and Windows behavior. Keep workflow

@@ -7,6 +7,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {app, BrowserWindow, dialog, safeStorage} from 'electron';
 import {setupBrowsing, checkBrowsing} from './browsing.mjs';
 import {checkDesktopControls} from './controls.mjs';
+import {checkProjects} from './projects.mjs';
 import {checkWorkspaces} from './workspaces.mjs';
 import {checkCatalog} from './catalog.mjs';
 import {checkReview} from './review.mjs';
@@ -101,6 +102,21 @@ async function smoke() {
 		);
 		await click('No thanks');
 		await until("document.querySelector('#update-consent').hidden && !document.querySelector('#refresh').disabled");
+	}
+	if (mode === 'projects') {
+		await checkProjects({
+			scratch,
+			win,
+			run,
+			until,
+			click,
+			input,
+			select: paths => {
+				selection = paths;
+			},
+		});
+		app.quit();
+		return;
 	}
 	if (mode === 'workspaces') {
 		await checkWorkspaces({

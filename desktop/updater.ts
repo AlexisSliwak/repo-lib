@@ -23,6 +23,7 @@ export interface UpdateStatus {
 	legacy?: boolean;
 	workspaceFormat?: Release['workspaceFormat'];
 	vaultFormat?: Release['vaultFormat'];
+	projectFormat?: Release['projectFormat'];
 	incompatible?: string;
 	notes?: string;
 	installers?: Pick<Release['installers'][number], 'format' | 'digest' | 'name'>[];
@@ -207,6 +208,7 @@ export class Updater {
 				legacy: needsOlderWorkspace(release.version),
 				...(release.workspaceFormat && {workspaceFormat: release.workspaceFormat}),
 				...(release.vaultFormat && {vaultFormat: release.vaultFormat}),
+				...(release.projectFormat && {projectFormat: release.projectFormat}),
 				...(incompatible && {incompatible}),
 				notes: release.notes,
 				installers: release.installers.map(({format, digest, name}) => ({format, digest, name})),

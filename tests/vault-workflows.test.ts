@@ -4,8 +4,10 @@ import {link, mkdir, readFile, readdir, rename, rm, rmdir, symlink, writeFile} f
 import {DatabaseSync} from 'node:sqlite';
 import {expect, it, vi} from 'vitest';
 import {createSandbox, FakeUi, git, initRepository, publishToBareRemote, readText, type Sandbox} from './helpers.js';
+import {createProjectPair, registerProjects} from './workflow-fixture.js';
 import {activeConfig, loadConfig, loadConfigFile, saveConfig, workspaceRegistry} from '../src/core/config.js';
 import * as configStore from '../src/core/config.js';
+import {getPathType} from '../src/core/filesystem.js';
 import {prepareTransfer} from '../src/core/backups.js';
 import {VaultKeyring} from '../src/core/vault-keyring.js';
 import {maxChunk, VaultDatabase, vaultDatabaseName} from '../src/core/vault-database.js';
@@ -17,13 +19,17 @@ import {
 	addWorkflow,
 	checkProjectsWorkflow,
 	cloneRepositoryWorkflow,
+	diffWorkflow,
 	initWorkflow,
 	inspectProjectWorkflow,
 	listWorkflow,
 	profileWorkflow,
+	projectWorkflow,
 	pullWorkflow,
 	pushWorkflow,
 	registerWorkflow,
+	removeWorkflow,
+	restoreWorkflow,
 	repositoryInfoWorkflow,
 	transferWorkflow,
 	vaultWorkflow,
@@ -82,6 +88,117 @@ async function fixture(box: Sandbox, extraFiles: string[] = []) {
 	) => vaultWorkflow(client, {action, file}, options);
 	return {a, b, ui, peer, action, config, keys: ui.vaultKeys};
 }
+
+it('preserves active links on archive and makes an independent verified copy when reconnecting', async () => {
+	await using box = await createSandbox();
+	const {a, ui, peer, keys, action} = await fixture(box);
+	await action('share', a);
+	const b = await peer();
+	await action('join', b);
+	expect((await inspectProjectWorkflow(ui, b)).rows[0]).toMatchObject({linked: true, condition: 'missing'});
+	await restoreWorkflow(new Client(keys), b);
+	await projectWorkflow(ui, {action: 'archive', target: 'app'}, a);
+	expect(await loadConfig(a)).toMatchObject({schemaVersion: 3, archivedProjects: ['app']});
+	await expect(registerWorkflow(ui, a)).rejects.toThrow(/archived/);
+	await projectWorkflow(ui, {action: 'unarchive', target: 'app'}, a);
+	expect((await inspectProjectWorkflow(ui, a)).rows[0]?.linked).toBe(true);
+	const moved = box.options(path.join(box.worktree, 'moved'));
+	await rename(a.cwd, moved.cwd);
+	const request = {action: 'move', target: 'app', destination: 'moved'} as const;
+	const fail = vi.spyOn(configStore, 'saveConfig').mockRejectedValueOnce(new Error('cannot save registration'));
+	try {
+		await expect(projectWorkflow(new Client(keys), request, a)).rejects.toThrow(/verified copy is saved/);
+	} finally {
+		fail.mockRestore();
+	}
+	expect((await loadConfig(a)).projects).toEqual(['app']);
+	await projectWorkflow(new Client(keys), request, a);
+	expect((await inspectProjectWorkflow(ui, moved)).rows[0]).toMatchObject({linked: false, condition: 'same'});
+	expect((await inspectProjectWorkflow(ui, b)).rows[0]).toMatchObject({linked: true, condition: 'same'});
+	await writeFile(path.join(b.cwd, name), 'peer change');
+	await pushWorkflow(new Client(keys), false, b);
+	await rm(path.join(moved.cwd, name));
+	await restoreWorkflow(new Client(keys), moved);
+	expect(await readText(moved.cwd, name)).toBe(original);
+	const backup = path.join(box.root, 'moved-backup');
+	const exporting = new Client(keys, [backup]);
+	await vaultWorkflow(exporting, {action: 'backup'}, moved);
+	expect(exporting.messagesOf('prompt:confirm')[0]).toContain('1 archived project');
+	const checkouts = path.join(box.root, 'recovered-projects');
+	await initRepository(path.join(checkouts, 'moved'));
+	const restoring = new Client(keys, [backup, path.join(box.root, 'new-library'), checkouts]);
+	await vaultWorkflow(restoring, {action: 'recover', name: 'Recovered'}, moved);
+	const recovered = await loadConfig(moved);
+	expect(recovered.projects).toEqual(['moved']);
+	expect(recovered.archivedProjects).toBeUndefined();
+	expect(await listWorkflow(restoring, box.options(path.join(checkouts, 'moved')))).toEqual([name]);
+});
+
+it('re-clones from the encrypted saved source without publishing or changing the saved copies', async () => {
+	await using box = await createSandbox();
+	const {a, keys, ui} = await fixture(box);
+	const upstream = path.join(box.root, 'upstream');
+	await initRepository(upstream);
+	const bare = await publishToBareRemote(box, upstream);
+	await git(bare, 'symbolic-ref', 'HEAD', 'refs/heads/main');
+	await cloneRepositoryWorkflow(new Client(keys, [pathToFileURL(bare).href, 'site']), await loadConfig(a), a);
+	const site = box.options(path.join(box.worktree, 'site'));
+	await writeFile(path.join(site.cwd, name), original);
+	await addWorkflow(ui, [name], site);
+	await rm(site.cwd, {recursive: true});
+	const revision = () => withVault(ui, a, async () => activeVault()!.revision);
+	const before = await revision();
+	await projectWorkflow(new Client(keys), {action: 'reclone', target: 'site'}, a);
+	expect(await revision()).toBe(before);
+	expect(await readText(site.cwd, 'tracked.txt')).toBe('tracked\n');
+	expect((await inspectProjectWorkflow(ui, site)).rows[0]).toMatchObject({condition: 'missing'});
+});
+
+it('revalidates encrypted comparisons and discards the reader when the vault locks during approval', async () => {
+	await using box = await createSandbox();
+	const {a, ui, keys} = await fixture(box);
+	await writeFile(path.join(a.cwd, name), 'a private local change');
+	expect(await diffWorkflow(ui, name, a)).toMatchObject({
+		kind: 'text',
+		before: 'a private local change',
+		after: original,
+	});
+	ui.confirm = async () => {
+		keys.clear();
+		return true;
+	};
+	await expect(diffWorkflow(ui, name, a)).rejects.toThrow(/lock|changed|unlock/iu);
+});
+
+it('removes only this member’s linked copy and rejects a peer publication during review', async () => {
+	await using box = await createSandbox();
+	const {a, ui, peer, action} = await fixture(box);
+	await action('share', a);
+	const b = await peer();
+	await action('join', b);
+	await restoreWorkflow(ui, b);
+	const other = path.join(b.cwd, name);
+	expect(await readText(other)).toBe(original);
+	const stale = new Client(ui.vaultKeys);
+	stale.confirm = async message => {
+		expect(message).toMatch(/Other members keep/);
+		await writeFile(other, 'newer from peer');
+		await pushWorkflow(ui, false, b);
+		return true;
+	};
+	await expect(removeWorkflow(stale, name, a)).rejects.toThrow(/changed since this review/);
+	expect(await listWorkflow(ui, a)).toEqual([name]);
+	await expect(restoreWorkflow(ui, a, [name], {override: false, linked: false})).rejects.toThrow(/changed/);
+	await removeWorkflow(ui, name, a, {override: false, linked: true});
+	expect(await listWorkflow(ui, a)).toEqual([]);
+	expect(await readText(a.cwd, name)).toBe(original);
+	expect(await listWorkflow(ui, b)).toEqual([name]);
+	await rm(other);
+	await restoreWorkflow(ui, b, [name], {override: false, linked: true});
+	expect(await readText(other)).toBe('newer from peer');
+	await action('join', a);
+	expect((await inspectProjectWorkflow(ui, a)).rows[0]).toMatchObject({linked: true, linkChange: 'unknown'});
+});
 
 it('stores ciphertext only and keeps large, empty, ignored and binary files readable after locking', async () => {
 	await using box = await createSandbox();
@@ -974,6 +1091,38 @@ it('finishes interrupted recovery with the separate backup and working-library p
 	await pullWorkflow(new Client(undefined, [], librarySecret), options);
 	expect(await readText(options.cwd, name)).toBe(original);
 }, 60_000);
+
+it('keeps excluded archived associations with the original plaintext library when encrypting a workspace', async () => {
+	await using box = await createSandbox();
+	const active = await createProjectPair(box);
+	const retired = await createProjectPair(box, 'retired');
+	await registerProjects(box, ['project', 'retired']);
+	await writeFile(path.join(active.library, name), original);
+	await writeFile(path.join(retired.library, name), 'excluded');
+	const ui = new Client();
+	await profileWorkflow(ui, {action: 'create', name: 'Retained'}, box.options(retired.project));
+	await projectWorkflow(ui, {action: 'archive', target: 'retired'}, box);
+	await rm(retired.project, {recursive: true});
+	const previous = await loadConfig(box);
+	const destination = path.join(box.root, 'encrypted');
+	const client = new Client(undefined, [destination]);
+	const options = box.options(active.project);
+	await vaultWorkflow(client, {action: 'encrypt'}, options);
+	expect(client.messagesOf('prompt:confirm').join(' ')).toContain('Archived files remain in the plaintext library');
+	const backup = (await readdir(path.dirname(box.configPath))).filter(item => item.startsWith('before-encryption-'));
+	expect(backup).toHaveLength(1);
+	const originalOptions = {...options, configPath: path.join(path.dirname(box.configPath), backup[0]!)};
+	expect(await loadConfig(originalOptions)).toEqual(previous);
+	expect(await loadConfig(options)).toMatchObject({libraryRoot: destination, projects: ['project'], schemaVersion: 1});
+	expect((await loadConfig(options)).archivedProjects).toBeUndefined();
+	expect(await listWorkflow(client, options)).toEqual([name]);
+	await withVault(client, options, async () => {
+		expect(await getPathType(path.join(destination, 'retired'))).toBe('missing');
+	});
+	await projectWorkflow(ui, {action: 'unarchive', target: 'retired'}, originalOptions);
+	expect((await loadConfig(originalOptions)).profiles).toEqual(previous.profiles);
+	expect(await readText(retired.library, name)).toBe('excluded');
+});
 
 it('resumes an encrypted migration only with the same verified plaintext input', async () => {
 	await using box = await createSandbox();

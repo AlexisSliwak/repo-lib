@@ -53,6 +53,7 @@ const api: DesktopApi = {
 	answer: (id, value) => ipcRenderer.invoke('repo:answer', id, value),
 	preview: (id, file) => ipcRenderer.invoke('repo:preview', id, file),
 	compare: (id, file) => ipcRenderer.invoke('repo:compare', id, file),
+	checkoutMenu: (project, file) => ipcRenderer.invoke('repo:checkoutMenu', project, file),
 	forgetComparison: () => ipcRenderer.invoke('repo:forgetComparison'),
 	browse: id => ipcRenderer.invoke('repo:browse', id),
 	cancel: () => ipcRenderer.invoke('repo:cancel'),

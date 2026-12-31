@@ -36,6 +36,10 @@ async function status(
 	try {
 		vi.resetModules();
 		const workflows = await import('../src/core/workflows.js');
+		const many = workflows.inspectProjectsWorkflow;
+		vi.spyOn(workflows, 'inspectProjectsWorkflow').mockImplementation((ui, _opts, full, filters) =>
+			many(vaultKeys ? {...ui, vaultKeys} : ui, options, full, filters),
+		);
 		const inspect = workflows.inspectProjectWorkflow;
 		vi.spyOn(workflows, 'inspectProjectWorkflow').mockImplementation((ui, _opts, full, filters) =>
 			inspect(vaultKeys ? {...ui, vaultKeys} : ui, options, full, filters),
@@ -58,6 +62,43 @@ async function status(
 		vi.restoreAllMocks();
 	}
 }
+
+it('checks all active projects from outside any checkout and isolates missing ones in text and JSON', async () => {
+	await using box = await createSandbox();
+	const a = await createProjectPair(box, 'one');
+	const b = await createProjectPair(box, 'two');
+	await registerProjects(box, ['one', 'two', 'unavailable']);
+	await writeFile(path.join(a.library, '.env'), 'private bytes');
+	await writeFile(path.join(b.library, '.env'), 'local');
+	await writeFile(path.join(b.project, '.env'), 'local');
+	await writeFile(path.join(b.library, 'other'), 'other hidden bytes');
+	const options = box.options(box.root);
+	const json = await status(options, '--json', '--changed', '--check', '--all-projects', '--path', '.env');
+	expect(json).toMatchObject({code: 3, stderr: ''});
+	expect(JSON.parse(json.stdout)).toMatchObject({
+		projects: [
+			{
+				project: 'one',
+				profile: 'Shared',
+				files: [{file: '.env', condition: 'missing', scope: 'shared'}],
+				counts: {same: 0, missing: 1},
+			},
+			{project: 'two', files: [], counts: {same: 0, missing: 0}},
+			{project: 'unavailable', unavailable: true},
+		],
+	});
+	expect(json.stdout).not.toMatch(/private bytes|other|profileId/);
+	const summary = await status(options, '--summary', '--all-projects', '--full');
+	expect(summary).toMatchObject({code: 0, stderr: ''});
+	expect(summary.stdout).toMatch(/one.*two.*unavailable.*Unavailable/s);
+	expect(summary.stdout).not.toMatch(/\.env|private bytes|other/);
+	await registerProjects(box, ['two']);
+	expect((await status(options, '--all-projects', '--path', '.env', '--check')).code).toBe(0);
+	await registerProjects(box, []);
+	const empty = await status(options, '--json', '--all-projects', '--check');
+	expect(empty.code).toBe(0);
+	expect(JSON.parse(empty.stdout)).toEqual({projects: []});
+});
 
 it('selects saved files and whole folders from the project root once, including missing files', async () => {
 	await using box = await createSandbox();
@@ -248,6 +289,12 @@ it('limits the read budget to linked files and never discloses private names in 
 		expect(excluded.code).toBe(0);
 		expect(excluded.stdout).toContain('No linked files match');
 		expect(excluded.stdout).not.toContain('z-linked');
+		const batch = await status(options, '--all-projects', '--linked', '--check', '--json');
+		expect(batch).toMatchObject({code: 0, stderr: ''});
+		expect(JSON.parse(batch.stdout)).toMatchObject({
+			projects: [{files: [{file: 'z-linked', linked: true, condition: 'same'}]}],
+		});
+		expect(batch.stdout).not.toMatch(/a-private|secret value/);
 		const linked = await status(options, '--linked', '--check', '--json');
 		expect(linked).toMatchObject({code: 0, stderr: ''});
 		expect(JSON.parse(linked.stdout)).toMatchObject({

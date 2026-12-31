@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
+import {powerMonitor} from 'electron';
 import {execFileSync} from 'node:child_process';
 import {once} from 'node:events';
 import {mkdir, readFile, readdir, writeFile} from 'node:fs/promises';
@@ -68,6 +69,27 @@ export async function checkWorkspaces({scratch, win, run, until, click, input, s
 	await click('Done', '#operation button');
 	await ready('Default');
 	assert.equal(await readFile(configPath, 'utf8'), original);
+	// Encrypted setup can use file credentials and never show a secret prompt.
+	// Sleep must cancel the review even while the current workspace is plaintext.
+	process.env.REPO_LIB_KEY_FILE = path.join(scratch, 'test-key');
+	try {
+		await click('Switch workspace');
+		await click('Add workspace');
+		await input('Encrypted setup');
+		await until("document.querySelector('#question-value')?.tagName==='SELECT'");
+		await run("document.querySelector('#question-value').value='create'");
+		await click('Continue', 'dialog button');
+		await input(path.join(scratch, 'not-created'));
+		await input(work);
+		await until("document.querySelector('.prompt-title')?.innerText.includes('The passphrase unlocks')");
+		powerMonitor.emit('suspend');
+		await ready('Default');
+		powerMonitor.emit('resume');
+		assert.equal(await readFile(configPath, 'utf8'), original);
+		await assert.rejects(readdir(path.join(scratch, 'not-created')), {code: 'ENOENT'});
+	} finally {
+		delete process.env.REPO_LIB_KEY_FILE;
+	}
 	win.setSize(840, 580);
 	await until('innerWidth <= 980');
 	await click('Pin app');
@@ -613,6 +635,34 @@ async function checkEncryptedLibraries({scratch, win, run, until, click, input, 
 	assert.equal(await run("document.querySelector('.file-row .scope')?.textContent"), 'Private');
 	assert.equal(await run("!!document.querySelector('.comparison, .review-panel')"), false);
 	assert.equal(await run("document.querySelector('main input[type=search]').value"), '');
+	// Suspend with an open private review and then in the middle of unlocking.
+	await click('Restore files only');
+	await until("!!document.querySelector('.review-panel')");
+	await click('personal-only · Shared', '.diff-file');
+	await until("document.querySelector('.review-panel').innerText.includes('checkout edit')");
+	powerMonitor.emit('suspend');
+	await locked('Default');
+	assert.equal(await readFile(path.join(local, 'personal-only'), 'utf8'), 'checkout edit\n');
+	assert.ok((await run('window.repoLib.workspace()')).locked);
+	powerMonitor.emit('resume');
+	await click('Unlock library');
+	await until("document.activeElement.matches('#question-secret')");
+	await run("window.unfinished = document.activeElement; window.unfinished.value='unfinished'; true");
+	powerMonitor.emit('suspend');
+	await locked('Default');
+	assert.ok(await run("window.unfinished.value === '' && delete window.unfinished"));
+	await click('Unlock library');
+	await secret();
+	await done();
+	await click('app', '#project-nav button');
+	await scope('Private');
+	await click('Compare personal-only');
+	await until("document.querySelector('.comparison')?.innerText.includes('checkout edit')");
+	powerMonitor.emit('resume');
+	await locked('Default');
+	await click('Unlock library');
+	await secret();
+	await done();
 	await click('Backups');
 	assert.match(await run("document.querySelector('main').innerText"), /Encrypted workspace backup/);
 	await click('Export backup…');

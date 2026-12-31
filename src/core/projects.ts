@@ -1,6 +1,6 @@
 import path from 'node:path';
 import {realpath} from 'node:fs/promises';
-import {canonicalizePath, normalizeProjectRelativePath, type RepoLibConfig} from './config.js';
+import {canonicalizePath, normalizeProjectRelativePath, projectBoundaries, type RepoLibConfig} from './config.js';
 import {findGitRoot, getGitlinkPaths} from './git.js';
 import {assertSafePath, assertSameNativePathIdentity, canonicalMissingPath} from './filesystem.js';
 import {vaultFiles} from './vault-context.js';
@@ -76,6 +76,11 @@ export function relativeProjectPath(config: RepoLibConfig, absoluteGitRoot: stri
 	return normalized;
 }
 
+export function isArchivedProject(config: RepoLibConfig, relativePath: string) {
+	const identity = payloadPathIdentity(normalizeProjectRelativePath(relativePath));
+	return !!config.archivedProjects?.some(candidate => payloadPathIdentity(candidate) === identity);
+}
+
 export function isRegisteredProject(config: RepoLibConfig, relativePath: string): boolean {
 	const identity = payloadPathIdentity(normalizeProjectRelativePath(relativePath));
 	return config.projects.some(candidate => payloadPathIdentity(normalizeProjectRelativePath(candidate)) === identity);
@@ -86,7 +91,7 @@ export async function assertRegisteredProjectIdentity(config: RepoLibConfig, rel
 	if (process.platform !== 'win32') return;
 	const normalized = normalizeProjectRelativePath(relativePath);
 	const identity = payloadPathIdentity(normalized);
-	for (const candidate of config.projects) {
+	for (const candidate of projectBoundaries(config)) {
 		const registered = normalizeProjectRelativePath(candidate);
 		if (registered !== normalized && payloadPathIdentity(registered) === identity) {
 			// Worktree and library can have different case-sensitivity settings.
@@ -114,6 +119,12 @@ export async function assertRegisteredProjectIdentity(config: RepoLibConfig, rel
 
 export function getRegisteredProject(config: RepoLibConfig, relativePath: string): ProjectPaths {
 	const normalized = normalizeProjectRelativePath(relativePath);
+	if (isArchivedProject(config, normalized)) {
+		throw new ProjectError(
+			'This project is archived. Use "repo-lib project unarchive" before syncing.',
+			'PROJECT_NOT_REGISTERED',
+		);
+	}
 	if (!isRegisteredProject(config, normalized)) {
 		throw new ProjectError(
 			`Project "${normalized}" is not registered. Run "repo-lib add", "repo-lib push", or "repo-lib pull" to register it.`,
@@ -132,7 +143,7 @@ export function getNestedProjects(config: RepoLibConfig, project: string | Proje
 
 	// Validate every candidate, but only map roots for actual descendants. Most
 	// registries contain unrelated projects whose absolute paths are never used.
-	for (const candidate of config.projects) {
+	for (const candidate of projectBoundaries(config)) {
 		const normalized = normalizeProjectRelativePath(candidate);
 		const candidateIdentity = payloadPathIdentity(normalized);
 		if (identity === '.' ? candidateIdentity !== '.' : candidateIdentity.startsWith(prefix)) {

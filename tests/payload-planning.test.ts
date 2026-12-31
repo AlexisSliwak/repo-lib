@@ -9,6 +9,7 @@ import {
 	listWorkflow,
 	profileWorkflow,
 	inspectProjectWorkflow,
+	inspectProjectsWorkflow,
 	pullWorkflow,
 	pushWorkflow,
 	type WorkflowUi,
@@ -252,6 +253,21 @@ it('stops a project check on cancellation and never sends later results to anoth
 		checkProjectsWorkflow(new FakeUi(), {...expected, libraryRoot: box.worktree}, id => names.push(id), box),
 	).rejects.toThrow(/workspace changed/u);
 	expect(names).toEqual(['project-0']);
+});
+
+it('discards the entire buffered status report when its last checkout changes the registry', async () => {
+	await using box = await createSandbox();
+	const {library} = await createProjectPair(box, 'last');
+	const config = await registerProjects(box, ['absent', 'last']);
+	await writeFile(path.join(library, 'private-filename'), 'synthetic');
+	observed.afterRead = async dir => {
+		if (dir !== library) return;
+		observed.afterRead = undefined;
+		await writeFile(box.configPath, JSON.stringify({...config, projects: ['other']}));
+	};
+	const ui = new FakeUi();
+	await expect(inspectProjectsWorkflow(ui, box)).rejects.toThrow(/workspace changed/);
+	expect(JSON.stringify(ui.messages)).not.toContain('private-filename');
 });
 
 it('does not publish a just-read batch after a workspace change', async () => {

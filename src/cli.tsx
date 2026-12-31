@@ -44,6 +44,8 @@ async function main(args: readonly string[]): Promise<number> {
 				return core.initWorkflow(ui);
 			case 'vault':
 				return core.vaultWorkflow(ui, command.request);
+			case 'project':
+				return core.projectWorkflow(ui, command.request);
 			case 'workspace':
 				return core.workspaceWorkflow(ui, command.request);
 			case 'export':
@@ -53,12 +55,31 @@ async function main(args: readonly string[]): Promise<number> {
 				return core.addWorkflow(ui, command.paths);
 			case 'push':
 				return core.pushWorkflow(ui, command.all);
+			case 'restore':
+				return core.restoreWorkflow(ui, {}, command.paths);
+			case 'diff': {
+				if (!interactive)
+					throw new Error('Private comparisons require an interactive terminal. Redirection is disabled.');
+				const {showDiff} = await import('./ui/diff.js');
+				return showDiff(ui, await core.diffWorkflow(ui, command.file));
+			}
+			case 'remove':
+				return core.removeWorkflow(ui, command.file);
 			case 'pull':
 				return core.pullWorkflow(ui);
 			case 'list':
 				return core.listWorkflow(ui, {}, command.paths);
 			case 'status': {
-				const {statusReport, showStatus} = await import('./ui/status.js');
+				const {statusReport, showStatus, showProjects} = await import('./ui/status.js');
+				if (command.allProjects) {
+					const projects = await core.inspectProjectsWorkflow(ui, {}, command.full, command);
+					if (
+						command.check &&
+						projects.some(({result}) => !result || result.rows.some(row => row.condition !== 'same'))
+					)
+						comparisonExit = 3;
+					return showProjects(ui, projects, command);
+				}
 				const {rows, profile} = await core.inspectProjectWorkflow(ui, {}, command.full, command);
 				if (command.check && rows.some(row => row.condition !== 'same')) comparisonExit = 3;
 				if (!command.json) return showStatus(ui, rows, profile, command);
@@ -72,6 +93,7 @@ async function main(args: readonly string[]): Promise<number> {
 	const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
 	if (
 		command.name === 'list' ||
+		(command.name === 'project' && command.request.action === 'list') ||
 		command.name === 'status' ||
 		(command.name === 'vault' && (command.request.action === 'info' || command.request.action === 'verify')) ||
 		(command.name === 'profile' && command.request.action === 'list') ||

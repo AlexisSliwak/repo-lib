@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type {RepoLibConfig, VaultBinding} from './config.js';
+import {projectBoundaries, type RepoLibConfig, type VaultBinding} from './config.js';
 import {RepoLibError} from './errors.js';
 import {
 	containsPath,
@@ -486,7 +486,7 @@ export class VaultTree implements VaultFiles {
 	// its config pointer failed, project out *only* unactivated references.
 	// The next writer publishes that view under the same CAS as any other edit.
 	resolveRegistration(config: RepoLibConfig, before: () => string) {
-		this.checkProjectOwnership(config.projects);
+		this.checkProjectOwnership(projectBoundaries(config));
 		const member = this.member;
 		check(member && member.id === config.vault?.member);
 		delete member.enrollment;

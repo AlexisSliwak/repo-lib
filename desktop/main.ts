@@ -1,4 +1,5 @@
-import {app, BrowserWindow, dialog, ipcMain, Menu, screen, session} from 'electron';
+import {app, BrowserWindow, clipboard, dialog, ipcMain, Menu, powerMonitor, screen, session, shell} from 'electron';
+import {isDeepStrictEqual} from 'node:util';
 import {unwatchFile, watchFile} from 'node:fs';
 import path from 'node:path';
 import {homedir} from 'node:os';
@@ -11,10 +12,13 @@ import {
 	getConfigPath,
 } from '../src/core/config.js';
 import {CancelledError} from '../src/core/errors.js';
-import {assertSafePath} from '../src/core/filesystem.js';
+import {assertSafePath, checkedPath} from '../src/core/filesystem.js';
+import {fromPortablePath, pathCrossesNestedProject} from '../src/core/path-policy.js';
+import {projectProfiles} from '../src/core/profiles.js';
+import {checkoutTrackedPathMatcher} from '../src/core/git.js';
 import {isProfileRequest, isVaultRequest, type WorkspaceRequest} from '../src/core/requests.js';
 import {VaultKeyring} from '../src/core/vault-keyring.js';
-import {projectPaths} from '../src/core/projects.js';
+import {projectPaths, relativeProjectPath, resolveCurrentProject, getProjectBoundaries} from '../src/core/projects.js';
 import {
 	addWorkflow,
 	checkProjectsWorkflow,
@@ -24,7 +28,10 @@ import {
 	initWorkflow,
 	inspectProjectWorkflow,
 	profileWorkflow,
+	projectWorkflow,
 	pullWorkflow,
+	restoreWorkflow,
+	removeWorkflow,
 	pushWorkflow,
 	discoverWorkflow,
 	registerWorkflow,
@@ -59,8 +66,12 @@ let drafts: FormDrafts;
 let interrupted = false;
 let services: Awaited<ReturnType<typeof startServices>>;
 let progressSequence = 0;
+let privateOperation = false;
 function send(event: Progress) {
-	if (event.kind === 'prompt') drafts.prompt(event.prompt);
+	if (event.kind === 'prompt') {
+		if (event.prompt.kind === 'secret') privateOperation = true;
+		drafts.prompt(event.prompt);
+	}
 	if (window && !window.webContents.isDestroyed() && !window.webContents.isCrashed()) {
 		window.webContents.send('repo:progress', event, progressSequence + 1);
 		progressSequence++;
@@ -69,7 +80,9 @@ function send(event: Progress) {
 const vaultKeys = new VaultKeyring();
 const operations = new Operations(send, vaultKeys);
 const displayedProfiles = new Map<string, ProjectProfile[]>();
-let displayedFiles: {cwd: string; linked: Map<string, boolean>} | undefined;
+let displayedFiles:
+	| {cwd: string; files: Map<string, {override: boolean; linked: boolean; missing: boolean}>}
+	| undefined;
 let changingWorkspace = false;
 let watching: string | undefined;
 
@@ -116,6 +129,10 @@ async function loadWorkspace(opened?: Workspace['vault'], signal?: AbortSignal) 
 		watching = getConfigPath();
 		watchFile(watching, {persistent: false, interval: 1000}, checkBinding);
 	}
+	if (next && !next.locked) {
+		const backup = services.store.lastBackup(next.key);
+		if (backup) next.lastBackup = backup;
+	}
 	displayed = next;
 	services.workspaceChanged(file);
 	return displayed;
@@ -135,9 +152,19 @@ async function checkBinding() {
 		(vaultKeys.has(previous.vault.id) && sameBinding(previous, file && activeConfig(file)))
 	)
 		return;
+	revokeLibrary();
+}
+
+function revokeLibrary() {
 	forgetLibrary();
 	void operations.cancel();
 	send({kind: 'locked'});
+}
+
+// Revoke the key synchronously, including an unlock or setup still in progress.
+// A resume event also covers platforms that missed the suspend notification.
+function lockForSleep() {
+	if (privateOperation || (displayed?.vault && !displayed.locked)) revokeLibrary();
 }
 
 async function interruptWork(win: BrowserWindow) {
@@ -218,6 +245,10 @@ async function run(command: Command, project: unknown, request: unknown, recover
 	const browsing = command === 'list' || command === 'compareAll';
 	return operations.run(
 		async (ui, editing) => {
+			privateOperation = command === 'vault';
+			ui.onVaultSetup = () => {
+				privateOperation = true;
+			};
 			const vault = command === 'vault' && isVaultRequest(request) && !('name' in request) ? request : undefined;
 			if (command === 'vault' && !vault) throw new Error('Invalid encrypted library request.');
 			if (
@@ -265,6 +296,7 @@ async function run(command: Command, project: unknown, request: unknown, recover
 				if (displayed?.vault) throw new Error('Use encrypted backups for this library.');
 				await transferWorkflow(ui, command === 'exportWorkspace' ? 'export' : 'import', {cwd: homedir()}, displayed);
 				if (command === 'importWorkspace') displayedProfiles.clear();
+				else if (displayed) await services.store.recordBackup(displayed.key);
 				return {};
 			}
 			const file = checkedFile === undefined ? await readWorkspaceFile() : checkedFile;
@@ -274,6 +306,7 @@ async function run(command: Command, project: unknown, request: unknown, recover
 			if (vault && !('file' in vault)) {
 				const binding = await vaultWorkflow(ui, vault, {cwd: homedir()}, displayed);
 				ui.signal?.throwIfAborted();
+				if (vault.action === 'backup' && displayed) await services.store.recordBackup(displayed.key);
 				if (binding && vault.action !== 'backup' && vault.action !== 'verify') await loadWorkspace(binding, ui.signal);
 				return {};
 			}
@@ -289,25 +322,69 @@ async function run(command: Command, project: unknown, request: unknown, recover
 				throw new Error('The workspace changed. Reload the library before continuing.');
 			}
 			if (command === 'clone') return {project: await cloneRepositoryWorkflow(ui, current)};
-			let cwd: string;
+			if (command === 'unarchiveProject') {
+				if (!displayed.archivedCount || !current.archivedProjects?.length)
+					throw new Error('Reload the library to check for archived projects.');
+				const target = await ui.select(
+					'Choose a project to unarchive',
+					current.archivedProjects.map(id => ({value: id, label: id})),
+				);
+				await projectWorkflow(ui, {action: 'unarchive', target}, {}, current);
+				return {project: target};
+			}
 			if (command === 'register') {
 				const choice = await dialog.showOpenDialog(owner, {
-					title: 'Choose a Git project in your worktree',
+					title: 'Choose Git projects in your worktree',
 					defaultPath: current.worktreeRoot,
-					properties: ['openDirectory', 'dontAddToRecent'],
+					properties: ['openDirectory', 'multiSelections', 'dontAddToRecent'],
 				});
-				if (choice.canceled || !choice.filePaths[0]) throw new CancelledError();
-				cwd = choice.filePaths[0];
-			} else {
-				if (
-					typeof project !== 'string' ||
-					!current.projects.includes(project) ||
-					!displayed.projects.includes(project)
-				) {
-					throw new Error('This project is no longer registered. Reload the library.');
+				if (choice.canceled || !choice.filePaths.length) throw new CancelledError();
+				const selected = [...new Set(choice.filePaths)];
+				const registered: string[] = [];
+				try {
+					for (const cwd of selected) {
+						ui.signal?.throwIfAborted();
+						await assertSafePath(current.worktreeRoot, cwd, {allowRoot: true, allowMissing: false});
+						const root = await canonicalizePath(cwd);
+						const selectedProject = {
+							root,
+							worktreeRoot: current.worktreeRoot,
+							libraryRoot: current.libraryRoot,
+							...(current.vault && {vault: current.vault}),
+						};
+						registered.push(await registerWorkflow(ui, {cwd, selectedProject}));
+					}
+				} catch (error) {
+					if (registered.length)
+						ui.warn(
+							`${registered.length} of ${selected.length} projects registered before stopping. Completed registrations stay in place.`,
+						);
+					throw error;
 				}
-				cwd = projectPaths(current, project).worktreePath;
+				return registered.length === 1 ? {project: registered[0]!} : {};
 			}
+			if (typeof project !== 'string' || !current.projects.includes(project) || !displayed.projects.includes(project))
+				throw new Error('This project is no longer registered. Reload the library.');
+			if (command === 'archiveProject' || command === 'recloneProject' || command === 'moveProject') {
+				let result: string | undefined;
+				if (command === 'moveProject') {
+					const choice = await dialog.showOpenDialog(owner, {
+						title: 'Choose the moved Git checkout in this worktree',
+						defaultPath: current.worktreeRoot,
+						properties: ['openDirectory', 'dontAddToRecent'],
+					});
+					if (choice.canceled || !choice.filePaths[0]) throw new CancelledError();
+					const destination = relativeProjectPath(current, choice.filePaths[0]);
+					result = await projectWorkflow(ui, {action: 'move', target: project, destination}, {}, current);
+				} else {
+					const action = command === 'archiveProject' ? 'archive' : 'reclone';
+					result = await projectWorkflow(ui, {action, target: project}, {}, current);
+				}
+				displayedProfiles.clear();
+				displayedFiles = undefined;
+				return result ? {project: result} : {};
+			}
+			const cwd = projectPaths(current, project).worktreePath;
 			await assertSafePath(current.worktreeRoot, cwd, {allowRoot: true, allowMissing: false});
 			const root = await canonicalizePath(cwd);
 			const seen = !browsing && displayedProfiles.get(cwd);
@@ -319,7 +396,7 @@ async function run(command: Command, project: unknown, request: unknown, recover
 					libraryRoot: current.libraryRoot,
 					...(current.vault && {vault: current.vault}),
 					...(seen && {activeProfile: seen.find(item => item.active)?.id ?? ''}),
-					...(seen && command === 'profile' && {profiles: seen}),
+					...(seen && (command === 'profile' || command === 'remove' || command === 'restore') && {profiles: seen}),
 				},
 			};
 			ui.signal?.throwIfAborted();
@@ -333,15 +410,14 @@ async function run(command: Command, project: unknown, request: unknown, recover
 						(vault.action === 'join'
 							? vault.file !== ''
 							: vault.action === 'sync' && !vault.file
-								? ![...displayedFiles.linked.values()].some(Boolean)
-								: displayedFiles.linked.get(vault.file) !== (vault.action !== 'share'))
+								? ![...displayedFiles.files.values()].some(row => row.linked)
+								: displayedFiles.files.get(vault.file)?.override !== false ||
+									displayedFiles.files.get(vault.file)?.linked !== (vault.action !== 'share'))
 					)
 						throw new Error('Choose a saved file from the current project.');
 					await vaultWorkflow(ui, vault, options, displayed);
 					displayedFiles = undefined;
 					return {};
-				case 'register':
-					return {project: await registerWorkflow(ui, options)};
 				case 'repository': {
 					const {profileId, ...details} = await repositoryInfoWorkflow(options, ui.signal, ui);
 					return {repository: {...details, profileKey: profileKey(profileId)}};
@@ -370,14 +446,16 @@ async function run(command: Command, project: unknown, request: unknown, recover
 					const {profile, rows, read} = await inspectProjectWorkflow(ui, options, command === 'compareAll');
 					ui.signal?.throwIfAborted();
 					displayedProfiles.set(cwd, profile.profiles);
-					if (current.vault) {
-						const overrides = new Set(profile.overrides);
-						const linked = new Map<string, boolean>();
-						for (const row of rows)
-							if (!overrides.has(row.file) && row.condition !== 'blocked' && row.condition !== 'tracked')
-								linked.set(row.file, !!row.linked);
-						displayedFiles = {cwd, linked};
-					}
+					const overrides = new Set(profile.overrides);
+					const files = new Map<string, {override: boolean; linked: boolean; missing: boolean}>();
+					for (const row of rows)
+						if (row.condition !== 'blocked' && row.condition !== 'tracked')
+							files.set(row.file, {
+								override: overrides.has(row.file),
+								linked: !!row.linked,
+								missing: row.condition === 'missing',
+							});
+					displayedFiles = {cwd, files};
 					return {
 						profile,
 						inspection: {
@@ -391,6 +469,27 @@ async function run(command: Command, project: unknown, request: unknown, recover
 					if (!isProfileRequest(request)) throw new Error('Invalid profile request.');
 					await profileWorkflow(ui, request, options);
 					return {};
+				case 'remove':
+				case 'restore': {
+					if (command === 'restore' && request === undefined) return {summary: await restoreWorkflow(ui, options)};
+					if (
+						!request ||
+						typeof request !== 'object' ||
+						!('file' in request) ||
+						typeof request.file !== 'string' ||
+						Object.keys(request).length !== 1 ||
+						displayedFiles?.cwd !== cwd
+					)
+						throw new Error('Choose a saved file from the current project.');
+					const expected = displayedFiles.files.get(request.file);
+					if (!expected) throw new Error('Reload the project and choose an available saved file.');
+					displayedFiles = undefined;
+					const summary =
+						command === 'remove'
+							? await removeWorkflow(ui, request.file, options, expected)
+							: await restoreWorkflow(ui, options, [request.file], expected);
+					return {summary};
+				}
 				case 'pull':
 					return {summary: await pullWorkflow(ui, options)};
 				case 'push':
@@ -417,6 +516,78 @@ async function run(command: Command, project: unknown, request: unknown, recover
 		},
 		browsing || command === 'repository',
 	);
+}
+
+// Only a native menu click can copy or reveal a checkout path. Recheck the
+// displayed selection on the click because a menu can outlive a lock or switch.
+function checkoutMenu(project: string, file?: string) {
+	const owner = window;
+	const workspace = displayed;
+	const listing = displayedFiles;
+	if (
+		!workspace ||
+		!owner ||
+		workspace.locked ||
+		operations.running ||
+		typeof project !== 'string' ||
+		!workspace.projects.includes(project)
+	)
+		return;
+	const row = file !== undefined && typeof file === 'string' ? listing?.files.get(file) : undefined;
+	if (file !== undefined && !row) return;
+	const current = () =>
+		window === owner &&
+		!owner.isDestroyed() &&
+		!operations.running &&
+		displayed === workspace &&
+		(file === undefined || listing === displayedFiles);
+	const use = async (action: 'show' | 'copy' | 'relative') => {
+		if (!current()) return;
+		try {
+			const state = await readWorkspaceFile();
+			const config = state && activeConfig(state);
+			if (!config || !sameBinding(config, workspace) || !config.projects.includes(project)) throw new Error();
+			await assertCanonicalConfig(config);
+			const root = projectPaths(config, project).worktreePath;
+			await assertSafePath(config.worktreeRoot, root, {allowRoot: true, allowMissing: false});
+			const context = await resolveCurrentProject(config, root);
+			if (context.gitRoot !== root || context.relativePath !== project) throw new Error();
+			let target = root;
+			if (file !== undefined) {
+				if (listing?.cwd !== root || !isDeepStrictEqual(projectProfiles(config, project), displayedProfiles.get(root)))
+					throw new Error();
+				const index = new Set<string>();
+				const children = await getProjectBoundaries(config, project, undefined, context.nestedProjects, index);
+				target = path.join(root, fromPortablePath(file));
+				if (
+					pathCrossesNestedProject(
+						target,
+						children.map(child => child.worktreePath),
+					) ||
+					(await checkoutTrackedPathMatcher(root, index))(file)
+				)
+					throw new Error();
+				const {type} = await checkedPath(root, target, {rejectNested: true});
+				if (type !== 'file' && !(type === 'missing' && action !== 'show')) throw new Error();
+			}
+			if (!isDeepStrictEqual(state, await readWorkspaceFile()) || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(target))
+				throw new Error();
+			if (!current()) return;
+			if (action === 'show') shell.showItemInFolder(target);
+			else clipboard.writeText(action === 'relative' ? (file ?? project) : target);
+		} catch {
+			if (current())
+				await dialog.showMessageBox(owner, {
+					type: 'warning',
+					message: 'This checkout path is unavailable or has changed. Reload the project and try again.',
+				});
+		}
+	};
+	Menu.buildFromTemplate([
+		{label: 'Show in folder', enabled: !row?.missing, click: () => void use('show')},
+		{label: 'Copy checkout path', click: () => void use('copy')},
+		{label: 'Copy relative path', click: () => void use('relative')},
+	]).popup({window: owner});
 }
 
 // All renderer requests, including file previews and preferences, share the same origin check.
@@ -596,12 +767,20 @@ if (!app.requestSingleInstanceLock()) {
 			send,
 		);
 		drafts = services.drafts;
+		powerMonitor.on('suspend', lockForSleep);
+		powerMonitor.on('resume', lockForSleep);
 		session.defaultSession.setPermissionRequestHandler((_wc, _permission, respond) => respond(false));
 		session.defaultSession.setPermissionCheckHandler(() => false);
+		const viewMenu: Electron.MenuItemConstructorOptions = {
+			label: 'View',
+			submenu: [{role: 'zoomIn'}, {role: 'zoomOut'}, {role: 'resetZoom'}],
+		};
 		Menu.setApplicationMenu(
-			process.platform === 'darwin'
-				? Menu.buildFromTemplate([{role: 'appMenu'}, {role: 'editMenu'}, {role: 'windowMenu'}])
-				: null,
+			Menu.buildFromTemplate(
+				process.platform === 'darwin'
+					? [{role: 'appMenu'}, {role: 'editMenu'}, viewMenu, {role: 'windowMenu'}]
+					: [{role: 'editMenu'}, viewMenu],
+			),
 		);
 		handle('workspace', () => loadWorkspace());
 		handle('recovery', () => {
@@ -652,6 +831,7 @@ if (!app.requestSingleInstanceLock()) {
 				if (progressSequence !== start) result.lastProgress = progressSequence;
 				return result;
 			} finally {
+				privateOperation = false;
 				changingWorkspace = false;
 				void checkBinding();
 			}
@@ -662,6 +842,7 @@ if (!app.requestSingleInstanceLock()) {
 		handle('compare', (id, file) => {
 			return operations.compare(id, file);
 		});
+		handle('checkoutMenu', checkoutMenu);
 		handle('forgetComparison', () => {
 			operations.forgetComparison();
 			displayedFiles = undefined;

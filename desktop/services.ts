@@ -8,6 +8,7 @@ import {
 	assertCanonicalConfig,
 	ConfigError,
 	loadConfigFile,
+	needsProjectArchives,
 	protectedWorkspaceRoots,
 } from '../src/core/config.js';
 import {isPathInside} from '../src/core/path-policy.js';
@@ -21,7 +22,15 @@ import {
 	safeInstallParent,
 	type WorkspaceBuild,
 } from './installer.js';
-import {canUpdate, desktopIncompatibility, latestRelease, repository, UpdateError, vaultFormat} from './releases.js';
+import {
+	canUpdate,
+	desktopIncompatibility,
+	latestRelease,
+	repository,
+	UpdateError,
+	vaultFormat,
+	projectFormat,
+} from './releases.js';
 import {FormDrafts} from './drafts.js';
 import {Updater} from './updater.js';
 import {DesktopStore, diagnosticText} from './state.js';
@@ -56,6 +65,10 @@ async function compatibleWorkspace(build: WorkspaceBuild) {
 	const incompatible = desktopIncompatibility(build.version);
 	if (incompatible) throw new UpdateError(incompatible);
 	const config = await workspaceConfig();
+	if (config && needsProjectArchives(config) && build.projectFormat !== projectFormat)
+		throw new UpdateError(
+			'This build cannot confirm support for archived projects. Keep this copy or choose a compatible release.',
+		);
 	if (!canOpenWorkspace(config, build))
 		throw new UpdateError(
 			config && 'workspaces' in config

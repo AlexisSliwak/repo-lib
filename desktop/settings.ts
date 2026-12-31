@@ -223,6 +223,7 @@ export class Settings {
 					previous.installedBlocked === value.installedBlocked &&
 					previous.workspaceFormat === value.workspaceFormat &&
 					previous.vaultFormat === value.vaultFormat &&
+					previous.projectFormat === value.projectFormat &&
 					previous.checkedAt === value.checkedAt &&
 					previous.message === value.message &&
 					previous.cleanupWarning === value.cleanupWarning
@@ -1477,6 +1478,14 @@ export class Settings {
 				rpm: 'Fedora (.rpm)',
 			};
 			if (status.incompatible) description.append(node('p', 'pending', status.incompatible));
+			else if (this.workspace?.needsProjectArchives && status.projectFormat !== 'repo-lib-projects-3')
+				description.append(
+					node(
+						'p',
+						'pending',
+						'This build cannot confirm support for archived projects. Keep this copy or choose a compatible release.',
+					),
+				);
 			else if (vaultBlocked)
 				description.append(
 					node(
@@ -1563,6 +1572,26 @@ export class Settings {
 		create.disabled = !this.workspace;
 		host.append(
 			title('Private workspace backups', 'archive'),
+			...(this.workspace && !this.workspace.locked
+				? [
+						node(
+							'p',
+							'muted',
+							this.workspace.lastBackup
+								? 'Last verified backup from this app · ' + new Date(this.workspace.lastBackup).toLocaleString()
+								: 'No verified backup recorded for this workspace on this device.',
+						),
+					]
+				: []),
+			...(this.workspace?.archivedCount
+				? [
+						node(
+							'p',
+							'pending',
+							'Archived projects are excluded. Unarchive them in the project library to include them.',
+						),
+					]
+				: []),
 			...(this.workspace ? [node('p', 'muted', 'Active workspace · ' + visiblePath(this.workspace.name))] : []),
 			group(
 				'privacy-note',
@@ -1582,7 +1611,7 @@ export class Settings {
 						encrypted
 							? (this.workspace?.locked ? 'Unlock the library to export. ' : '') +
 									'Save this workspace and the shared files it inherits in an encrypted backup. Other workspaces stay separate.'
-							: 'Save the active workspace’s registered projects, shared files, profile versions, archived profiles and restore addresses in a new folder.',
+							: 'Save active projects, shared files, all profile versions and restore addresses in a new folder.',
 						create,
 					),
 				),

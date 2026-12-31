@@ -2,7 +2,8 @@ import type {StoredFile, SyncReview} from '../src/core/workflows.js';
 import type {ProfileView} from '../src/core/profiles.js';
 import type {Preview} from './contracts.js';
 import {searchKey, searchTerms} from './catalog.js';
-import {changeStarts, diffText, findDiffMatches, splitRows, type DiffLine, type TextDiff} from './diff.js';
+import {diffText, type DiffLine, type TextDiff} from '../src/core/diff.js';
+import {changeStarts, findDiffMatches, splitRows} from './diff.js';
 import {
 	button,
 	group,

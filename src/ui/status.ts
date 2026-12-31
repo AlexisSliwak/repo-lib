@@ -1,10 +1,10 @@
 import {SHARED, type ProfileView} from '../core/profiles.js';
-import type {FileCondition, StoredFile, WorkflowUi} from '../core/workflows.js';
+import type {FileCondition, StoredFile, WorkflowUi, inspectProjectsWorkflow} from '../core/workflows.js';
 import {terminalJson} from './message-style.js';
 
 const groups = [
-	['different', 'Different', 'Compare both copies in the desktop app before replacing either one.'],
-	['missing', 'Library only', 'Push keeps these. Pull can restore them and update Git.'],
+	['different', 'Different', 'Review both copies with repo-lib diff <file> or in the desktop app.'],
+	['missing', 'Library only', 'Use repo-lib restore to review private files without updating Git.'],
 	['tracked', 'Git tracked', 'Review removal of saved copies with push or pull.'],
 	['blocked', 'Unavailable', 'Check links, permissions, file types and recent edits.'],
 	['unchecked', 'Not checked', 'Run repo-lib status --full to lift the 32 MiB limit.'],
@@ -39,6 +39,31 @@ export function statusReport(rows: readonly StoredFile[], profile: StatusProfile
 		} as const;
 	});
 	return {profile: profile.current, counts, files};
+}
+
+export function showProjects(
+	ui: WorkflowUi,
+	projects: Awaited<ReturnType<typeof inspectProjectsWorkflow>>,
+	options: Parameters<typeof showStatus>[3] & {json: boolean},
+) {
+	if (!projects.length && !options.json) ui.info('No active projects in this workspace.');
+	const reports = [];
+	for (const {project, result} of projects) {
+		if (!result) {
+			if (options.json) reports.push({project, unavailable: true});
+			else ui.warn(terminalJson(project) + ' · Unavailable. Check the checkout and library.');
+			continue;
+		}
+		const profile = {current: result.profile, overrides: result.overrides};
+		if (options.json) {
+			const rows = options.changed ? result.rows.filter(row => row.condition !== 'same') : result.rows;
+			reports.push({project, ...statusReport(rows, profile)});
+		} else {
+			ui.info('Project ' + terminalJson(project));
+			showStatus(ui, result.rows, profile, options);
+		}
+	}
+	return options.json ? {projects: reports} : undefined;
 }
 
 export function showStatus(

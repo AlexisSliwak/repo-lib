@@ -1,5 +1,9 @@
 // Ship the same offline highlights with the desktop app and the npm CLI.
 export const highlights = [
+	'Restore files only or repo-lib restore --path .env reviews private files without updating Git. Remove saved copy keeps your local file.',
+	'Re-clone a missing checkout, reconnect one you moved or archive an unused project. Archiving and reconnecting require version 3 support and exclude the original project from new backups.',
+	'Encrypted workspaces lock on sleep. Add several projects at once, right-click a checkout path, adjust zoom in View and check the last desktop backup date.',
+	'Check the whole workspace with repo-lib status --all-projects. Review private text with repo-lib diff <file> in an interactive terminal.',
 	'Use --path with repo-lib status or list to select files and folders. Run repo-lib status --summary for counts and next steps without filenames.',
 	'Sort projects by Most to review, jump to a page and use Back and Forward to return to a search. Reopening a project checks it again.',
 	'Use Limit to matches in a Refresh or Restore review to uncheck changes outside the filtered file list. Show selected lists everything still checked.',

@@ -19,6 +19,11 @@ export function isVaultRequest(value: unknown): value is VaultRequest {
 	);
 }
 
+export type ProjectRequest =
+	| {action: 'list'}
+	| {action: 'reclone' | 'archive' | 'unarchive'; target: string}
+	| {action: 'move'; target: string; destination: string};
+
 export type WorkspaceRequest =
 	| {action: 'list'}
 	| {action: 'add'; name?: string}

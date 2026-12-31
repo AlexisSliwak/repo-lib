@@ -47,6 +47,7 @@ try {
 		'browsing',
 		'recovery',
 		'workspaces',
+		'projects',
 		'consent',
 		'download',
 		'postpone',
@@ -57,10 +58,10 @@ try {
 		const fixture =
 			uninstall || ['consent', 'download', 'postpone'].includes(mode)
 				? updates
-				: ['browsing', 'recovery', 'workspaces'].includes(mode)
+				: ['browsing', 'recovery', 'workspaces', 'projects'].includes(mode)
 					? path.join(scratch, mode)
 					: scratch;
-		if (['browsing', 'recovery', 'workspaces'].includes(mode)) await mkdir(fixture);
+		if (['browsing', 'recovery', 'workspaces', 'projects'].includes(mode)) await mkdir(fixture);
 		const preferences = path.join(fixture, 'profile', 'repo-lib-desktop.json');
 		const stored = uninstall ? await readFile(preferences) : undefined;
 		const workspace = uninstall ? await readFile(path.join(fixture, 'config.json')) : undefined;

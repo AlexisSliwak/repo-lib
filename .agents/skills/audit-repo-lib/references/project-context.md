@@ -66,6 +66,33 @@ either checkout? Check rejection even if the bytes change back.
 
 ## Flows and ownership
 
+Compare `restoreWorkflow` with `pullWorkflow` using `tests/private-files.test.ts`.
+Start dirty, detached and offline. Verify creations require review, tracked
+copies stay saved and the index, refs and remotes stay unchanged. For
+`removeWorkflow`, change the profile, fallback, index, local or saved copy
+during confirmation. Check the remaining checkout, overrides and linked
+peer independently. For `diffWorkflow`, exercise redirected streams,
+stale approvals and binary, large and control-bearing text. Use
+`tests/cli-status.test.ts` and `tests/payload-planning.test.ts` to compare
+buffered all-project output with incremental desktop checks. Change the
+registry during a scan and require the unpublished results to be discarded.
+
+Trace `projectWorkflow` through registry validation, nested boundaries,
+`snapshot` and vault ownership. Archive a missing nested checkout with an
+active profile, back up its parent, then unarchive. Check preserved files,
+scopes, links and the resulting schema. Re-clone only into a missing path.
+Reconnect a moved checkout with an unexpected destination and a failing
+configuration save. Verify complete retries against the new Git index and
+every source and destination layer. Use `tests/project-management.test.ts`,
+`tests/vault-workflows.test.ts` and `tests/desktop/projects.mjs`. Check that
+encryption preserves the original archived associations with the plaintext
+library and leaves them out of the encrypted copy.
+
+In Electron, suspend during a secret prompt, file preview and review. Try
+resume alone and a late reply after lock. Check that project focus refresh
+preserves open controls and never fetches. Verify native menus reject stale
+paths and that only verified desktop backups update the workspace date.
+
 For the desktop entry point, trace `desktop/renderer.ts` through the named
 preload methods, validated main-frame handlers and native selectors in
 `desktop/main.ts` to the shared workflows. Check that selected checkout and
@@ -170,7 +197,7 @@ before use. Exercise directory replacement, incompatible profiles, legacy
 desktop writers that drop drafts and consent, postponement and changes before
 relaunch. Use `tests/desktop-updates.test.ts` and the offline
 archive install in `scripts/verify-update.mjs`. Keep all test installs isolated.
-Compare the `repo-lib-workspaces-1` and `repo-lib-vaults-1` markers in `scripts/release-assets.mjs`
+Compare the `repo-lib-workspaces-1`, `repo-lib-vaults-1` and `repo-lib-projects-3` markers in `scripts/release-assets.mjs`
 with the staged manifest, download and installation receipt. Convert a
 workspace while an offer is visible. The previous offer must be rechecked
 before download, installation or relaunch.

@@ -151,6 +151,25 @@ head would allow an older view to discard a newly activated entry. Tests in
 [the profile suite](../tests/vault-profiles.test.ts) pause a real writer
 between the two publications and check both outcomes.
 
+## Project archives and reconnection
+
+Project archiving changes the workspace selection in configuration. The
+member keeps its entries and links. Both active and archived registrations
+participate in ownership checks. Publish any pending profile recovery under
+the configuration lock before changing the workspace schema. Backups select
+active projects and retain every profile of those projects. Read-only vault
+verification still checks every saved entry of the member.
+
+Reconnecting a moved checkout publishes a verified, independent copy before
+saving the new registration. The original project stays registered until
+the configuration save succeeds, then becomes archived. A failed save can
+leave a complete copy outside the active registry. A fresh review can reuse
+it only after checking the new checkout, old source and matching destination.
+The original links stay with the old entry. These configuration and recovery
+steps are exercised in [workflow tests](../tests/vault-workflows.test.ts)
+and [project tests](../tests/project-management.test.ts). The solver model
+covers vault publication, not the separate registration write.
+
 ## Linked file decisions
 
 [The linked sync model](linked-sync.smt2) considers one member, an arbitrary

@@ -653,6 +653,9 @@ main > * {
 	gap: 13px;
 	align-items: center;
 }
+.recovery-actions {
+	margin-top: 12px;
+}
 .empty p {
 	font-size: 13px;
 	margin-top: 3px;

@@ -813,6 +813,8 @@ export function fileBrowser(
 	actions: {
 		compare: (file: string, scope: string, linked: boolean) => void;
 		change: (action: 'customize' | 'share' | 'reset', file: string) => void;
+		location?: (file: string) => void;
+		saved?: (command: 'restore' | 'remove', file: string) => void;
 		link?: (action: 'share' | 'detach' | 'sync', file: string) => void;
 		full: () => void;
 		clearFilters: () => void;
@@ -928,6 +930,7 @@ export function fileBrowser(
 			const extra = group('file-details');
 			extra.hidden = true;
 			const toggle = () => {
+				if (!extra.hasChildNodes()) fillDetails();
 				extra.hidden = !extra.hidden;
 				more.setAttribute('aria-expanded', String(!extra.hidden));
 				name.setAttribute('aria-expanded', String(!extra.hidden));
@@ -956,68 +959,97 @@ export function fileBrowser(
 				storedBytes === undefined ? 'Size unavailable' : 'Library · ' + size(storedBytes),
 			);
 			const content = group('file-summary', group('file-identity', name, bytes), scope, status, preview, more);
-			const caption = group('details-text', node('p', '', details.description));
-			if (storedBytes !== undefined)
-				caption.append(
-					node('span', 'muted', 'Worktree · ' + size(localBytes ?? null) + '    /    Library · ' + size(storedBytes)),
-				);
-			extra.append(caption);
-			const folder = file.slice(0, file.lastIndexOf('/') + 1);
-			if (folders && folder) {
-				const browse = button('Browse folder', () => folders.choose(folder), 'small', 'folder');
-				browse.setAttribute('aria-label', 'Browse folder ' + visiblePath(folder));
-				browse.title = 'Show files under ' + visiblePath(folder) + ' with the current filters';
-				extra.append(browse);
-			}
-			if ((active || actions.link) && condition !== 'blocked' && condition !== 'tracked') {
-				const controls = group('tool-actions');
-				const add = (action: 'share' | 'customize' | 'reset', title: string, help: string) => {
-					const el = button(title, () => actions.change(action, file), 'small scope-action');
-					el.setAttribute('aria-label', title + ' ' + label);
-					el.title = help;
-					controls.append(el);
+			const location = condition === 'blocked' || condition === 'tracked' ? undefined : actions.location;
+			if (location)
+				row.oncontextmenu = event => {
+					event.preventDefault();
+					location(file);
 				};
-				if (override) {
-					if (shared.has(file))
-						add(
-							'reset',
-							actions.link ? 'Use base' : 'Use shared',
-							'Review removing this override and using the shared version.',
-						);
-					add(
-						'share',
-						actions.link ? 'Share across profiles' : shared.has(file) ? 'Replace shared' : 'Make shared',
-						'Review sharing the saved version with other profiles.',
+			// Keep the collapsed page light. Only create controls for rows the user opens.
+			const fillDetails = () => {
+				const caption = group('details-text', node('p', '', details.description));
+				if (storedBytes !== undefined)
+					caption.append(
+						node('span', 'muted', 'Worktree · ' + size(localBytes ?? null) + '    /    Library · ' + size(storedBytes)),
 					);
-				} else if (active)
-					add(
-						'customize',
-						'Customize',
-						condition === 'missing'
-							? 'Review saving a profile copy from Shared. The worktree stays empty.'
-							: 'Review saving the worktree version for this profile.',
-					);
-				const link = actions.link;
-				if (link && !override) {
-					if (info.linked) {
-						const labelText = needsChoice(info) ? 'Resolve' : 'Sync file';
-						const sync = button(labelText, () => link('sync', file), 'small scope-action', 'sync');
-						sync.setAttribute('aria-label', labelText + ' ' + label);
-						sync.title = 'Review this linked file only. Other files and Git stay unchanged.';
-						controls.append(sync);
-					}
-					const title = info.linked ? 'Detach' : 'Share with worktrees';
-					const detail = info.linked
-						? 'Keep an independent saved copy here. Other worktrees keep their links.'
-						: 'Let other worktrees with this project join the saved file. No checkout files are changed.';
-					const action = button(title, () => link(info.linked ? 'detach' : 'share', file), 'small scope-action');
-					action.setAttribute('aria-label', title + ' ' + label);
-					action.title = detail;
-					caption.append(node('span', 'muted', detail));
-					controls.append(action);
+				extra.append(caption);
+				const folder = file.slice(0, file.lastIndexOf('/') + 1);
+				if (folders && folder) {
+					const browse = button('Browse folder', () => folders.choose(folder), 'small', 'folder');
+					browse.setAttribute('aria-label', 'Browse folder ' + visiblePath(folder));
+					browse.title = 'Show files under ' + visiblePath(folder) + ' with the current filters';
+					extra.append(browse);
 				}
-				extra.append(controls);
-			}
+				if ((active || actions.link || actions.saved) && condition !== 'blocked' && condition !== 'tracked') {
+					const controls = group('tool-actions');
+					const add = (action: 'share' | 'customize' | 'reset', title: string, help: string) => {
+						const el = button(title, () => actions.change(action, file), 'small scope-action');
+						el.setAttribute('aria-label', title + ' ' + label);
+						el.title = help;
+						controls.append(el);
+					};
+					if (override) {
+						if (shared.has(file))
+							add(
+								'reset',
+								actions.link ? 'Use base' : 'Use shared',
+								'Review removing this override and using the shared version.',
+							);
+						add(
+							'share',
+							actions.link ? 'Share across profiles' : shared.has(file) ? 'Replace shared' : 'Make shared',
+							'Review sharing the saved version with other profiles.',
+						);
+					} else if (active)
+						add(
+							'customize',
+							'Customize',
+							condition === 'missing'
+								? 'Review saving a profile copy from Shared. The worktree stays empty.'
+								: 'Review saving the worktree version for this profile.',
+						);
+					const link = actions.link;
+					if (link && !override) {
+						if (info.linked) {
+							const labelText = needsChoice(info) ? 'Resolve' : 'Sync file';
+							const sync = button(labelText, () => link('sync', file), 'small scope-action', 'sync');
+							sync.setAttribute('aria-label', labelText + ' ' + label);
+							sync.title = 'Review this linked file only. Other files and Git stay unchanged.';
+							controls.append(sync);
+						}
+						const title = info.linked ? 'Detach' : 'Share with worktrees';
+						const detail = info.linked
+							? 'Keep an independent saved copy here. Other worktrees keep their links.'
+							: 'Let other worktrees with this project join the saved file. No checkout files are changed.';
+						const action = button(title, () => link(info.linked ? 'detach' : 'share', file), 'small scope-action');
+						action.setAttribute('aria-label', title + ' ' + label);
+						action.title = detail;
+						caption.append(node('span', 'muted', detail));
+						controls.append(action);
+					}
+					if (location) {
+						const show = button('Location…', () => location(file), 'small', 'folder');
+						show.setAttribute('aria-label', 'Location of ' + label);
+						show.setAttribute('aria-haspopup', 'menu');
+						show.title = 'Show in folder or copy the checkout path';
+						controls.append(show);
+					}
+					const saved = actions.saved;
+					if (saved) {
+						if (condition !== 'same') {
+							const restore = button('Restore file', () => saved('restore', file), 'small');
+							restore.setAttribute('aria-label', 'Restore file ' + label);
+							restore.title = 'Review this file only. Git stays unchanged.';
+							controls.append(restore);
+						}
+						const remove = button('Remove saved copy…', () => saved('remove', file), 'small');
+						remove.setAttribute('aria-label', 'Remove saved copy of ' + label);
+						remove.title = 'Review removing this saved copy. Your worktree file stays in place.';
+						controls.append(remove);
+					}
+					extra.append(controls);
+				}
+			};
 			row.append(content, extra);
 			return {row};
 		},

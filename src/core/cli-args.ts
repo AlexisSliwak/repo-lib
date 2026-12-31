@@ -1,5 +1,11 @@
 import {parseArgs} from 'node:util';
-import {profileActions, type ProfileRequest, type VaultRequest, type WorkspaceRequest} from './requests.js';
+import {
+	profileActions,
+	type ProfileRequest,
+	type ProjectRequest,
+	type VaultRequest,
+	type WorkspaceRequest,
+} from './requests.js';
 import {UsageError} from './errors.js';
 import {isReservedSegment, isWellFormedUnicode, toPortablePath} from './path-policy.js';
 
@@ -11,6 +17,8 @@ export type CliCommand =
 	| {name: 'export' | 'import'}
 	| {name: 'push'; all: boolean}
 	| {name: 'pull'}
+	| {name: 'restore'; paths?: string[]}
+	| {name: 'remove' | 'diff'; file: string}
 	| {name: 'add'; paths: string[]}
 	| {name: 'list'; paths?: string[]}
 	| {
@@ -22,8 +30,10 @@ export type CliCommand =
 			changed?: boolean;
 			linked?: boolean;
 			check?: boolean;
+			allProjects?: boolean;
 	  }
 	| {name: 'vault'; request: VaultRequest}
+	| {name: 'project'; request: ProjectRequest}
 	| {name: 'workspace'; request: WorkspaceRequest}
 	| {name: 'profile'; request: ProfileRequest};
 
@@ -54,6 +64,7 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 			strict: true,
 			options: {
 				all: {type: 'boolean'},
+				'all-projects': {type: 'boolean'},
 				full: {type: 'boolean'},
 				json: {type: 'boolean'},
 				summary: {type: 'boolean'},
@@ -88,11 +99,11 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 	if (name !== 'push' && parsed.values.all === true) {
 		throw new UsageError('--all is supported only by "repo-lib push".');
 	}
-	if (parsed.values.path && name !== 'status' && name !== 'list') {
-		throw new UsageError('--path is supported only by "repo-lib status" and "repo-lib list".');
+	if (parsed.values.path && name !== 'status' && name !== 'list' && name !== 'restore') {
+		throw new UsageError('--path is supported only by "repo-lib status", "repo-lib list" and "repo-lib restore".');
 	}
 	if (name !== 'status') {
-		for (const flag of ['full', 'json', 'summary', 'changed', 'linked', 'check'] as const) {
+		for (const flag of ['full', 'json', 'summary', 'changed', 'linked', 'check', 'all-projects'] as const) {
 			if (parsed.values[flag]) throw new UsageError(`--${flag} is supported only by "repo-lib status".`);
 		}
 	}
@@ -110,16 +121,20 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 		case 'export':
 		case 'import':
 		case 'pull':
+		case 'restore':
 		case 'push':
 		case 'status':
 		case 'list': {
 			if (positionals.length > 0) {
-				const hint = name === 'status' || name === 'list' ? ' Use --path <path> for a saved file or folder.' : '';
+				const hint =
+					name === 'status' || name === 'list' || name === 'restore'
+						? ' Use --path <path> for a saved file or folder.'
+						: '';
 				throw new UsageError(`"repo-lib ${name}" does not accept positional arguments.` + hint);
 			}
 			if (name === 'push') return {name, all: parsed.values.all === true};
 			const paths = parsed.values.path?.map(reportPath);
-			if (name === 'list') return {name, ...(paths && {paths})};
+			if (name === 'list' || name === 'restore') return {name, ...(paths && {paths})};
 			if (name === 'status') {
 				const {full, json, summary, changed, linked, check} = parsed.values;
 				if (summary && json) throw new UsageError('Choose either --summary for text or --json for file details.');
@@ -132,6 +147,7 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 					...(changed && {changed}),
 					...(linked && {linked}),
 					...(check && {check}),
+					...(parsed.values['all-projects'] && {allProjects: true}),
 				};
 			}
 			return {name};
@@ -160,6 +176,19 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 				return {name, request: {action, file: target}};
 			throw new UsageError('Choose a vault command and provide only the indicated workspace name or file.');
 		}
+		case 'project': {
+			const [action = 'list', target, destination] = positionals;
+			if (action === 'list' && positionals.length < 2) return {name, request: {action}};
+			if (
+				(action === 'archive' || action === 'unarchive' || action === 'reclone') &&
+				target?.trim() &&
+				positionals.length === 2
+			)
+				return {name, request: {action, target}};
+			if (action === 'move' && target?.trim() && destination?.trim() && positionals.length === 3)
+				return {name, request: {action, target, destination}};
+			throw new UsageError('Choose a valid project command and provide the required worktree-relative project paths.');
+		}
 		case 'workspace': {
 			const [action = 'list', target, next] = positionals;
 			if (action === 'list' && positionals.length < 2) return {name, request: {action}};
@@ -182,6 +211,13 @@ export function parseCliArguments(args: readonly string[]): CliCommand {
 			if (action === 'list') return {name, request: {action}};
 			if (action === 'create' || action === 'duplicate') return {name, request: {action, name: first!}};
 			return {name, request: {action, target: first!, ...(second !== undefined && {name: second})}};
+		}
+		case 'diff':
+		case 'remove': {
+			const [file] = positionals;
+			if (positionals.length !== 1 || !file || reportPath(file) !== toPortablePath(file) || file === '.')
+				throw new UsageError('Choose one exact project-relative filename from "repo-lib list".');
+			return {name, file: toPortablePath(file)};
 		}
 		case 'add': {
 			if (positionals.length === 0) {
@@ -250,6 +286,22 @@ set REPO_LIB_KEY_FILE to the absolute path of a protected, single-line UTF-8
 passphrase file outside workspaces and Git checkouts. Never put a passphrase in
 arguments or environment variables. The CLI never reads one from a pipe.`,
 	},
+	project: {
+		usage: 'project [list]',
+		summary: 'Manage project registrations and missing checkouts',
+		details: `  repo-lib project reclone <project>
+  repo-lib project move <project> <new-project>
+  repo-lib project archive|unarchive <project>
+
+Use exact project paths relative to the worktree. Reclone uses the saved
+address to restore tracked source into an absent directory. Move reconnects
+a checkout you already moved, copies saved files and archives the old entry.
+Neither action restores private files into the checkout.
+
+Archiving keeps the files and profiles, removes the project from active
+checks and backups and requires a build that supports version 3. Unarchive
+to include it again. All changes require review.`,
+	},
 	workspace: {
 		usage: 'workspace [list]',
 		summary: 'Manage worktrees and private libraries',
@@ -272,6 +324,8 @@ desktop without copying files. Archiving keeps all projects and files.
 This local check skips new files and makes no changes or network requests.
 
 ${reportPathHelp}
+  --all-projects Check every active project from any directory. Unavailable
+                 projects are reported individually and count for --check.
   --linked       Check only linked base files visible in the current profile.
   --full         Compare beyond the default 32 MiB per side. Only selected
                  files count toward this limit.
@@ -285,6 +339,7 @@ ${reportPathHelp}
 Without --check, a completed comparison always exits 0. No file contents
 appear in the report. Combine filters to narrow the results.
 
+  repo-lib status --all-projects --summary --check
   repo-lib status --linked --changed
   repo-lib status --path config --path .env --summary --check
   repo-lib status --full --json --check
@@ -321,12 +376,44 @@ now tracked by Git. This command does not push commits to a Git remote.
 
 Use repo-lib add .env to include an ignored file explicitly.`,
 	},
+	restore: {
+		usage: 'restore [--path <path>]...',
+		summary: 'Restore private files without updating Git',
+		details: `Run in a registered checkout, even offline or with uncommitted changes.
+Review the saved copies to restore. Tracked paths are skipped and stay saved.
+This never registers a project, contacts a remote or changes Git.
+
+${reportPathHelp}
+
+  repo-lib restore --path .env`,
+	},
+	diff: {
+		usage: 'diff <file>',
+		summary: 'Review one private file in the terminal',
+		details: `Use an exact filename from repo-lib list. The comparison shows checkout
+lines as removals and saved lines as additions. It requires a fresh approval
+in an interactive terminal. Private contents can remain in scrollback.
+Large, binary and tracked files are never displayed. No files change.
+
+  repo-lib diff .env`,
+	},
+	remove: {
+		usage: 'remove <file>',
+		summary: 'Remove one saved copy, keeping the local file',
+		details: `Use an exact project-relative filename from repo-lib list.
+Review the affected profile or shared copy. Removing an override can reveal
+a shared copy. Linked copies in other worktrees stay saved. There is no undo.
+
+  repo-lib remove .env
+  repo-lib remove -- -file-with-leading-dash`,
+	},
 	pull: {
 		usage: 'pull',
 		summary: 'Update Git and restore saved files',
 		details: `A remote-backed project needs a clean tracked worktree and a matching upstream.
 A completed Git update stays in place if you cancel the file review.
 Local-only projects restore private files without updating tracked source.
+Use repo-lib restore for private files only, even when offline.
 
 Run repo-lib status first for a local check without fetching or writing files.`,
 	},
@@ -404,7 +491,7 @@ export function helpText(topic?: string) {
 	const {usage, summary, details} = commands[topic];
 	const synopsis =
 		topic === 'status'
-			? 'status [--full] [--json | --summary] [--changed] [--linked] [--check]\n                  [--path <path>]...'
+			? 'status [--full] [--json | --summary] [--changed] [--linked] [--check]\n                  [--all-projects] [--path <path>]...'
 			: usage;
 	return `${summary}\n\nUsage:\n  repo-lib ${synopsis}\n\n${details}\n`;
 }

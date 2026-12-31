@@ -5,7 +5,7 @@ import {RecoveryRequiredError} from '../src/core/errors.js';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {lstat, mkdtemp, open, readdir, unlink, rmdir} from 'node:fs/promises';
-import type {ConfigFile} from '../src/core/config.js';
+import {needsProjectArchives, type ConfigFile} from '../src/core/config.js';
 import {
 	assertOutsideGitAdministration,
 	assertSafePath,
@@ -25,6 +25,7 @@ import {
 	platformAsset,
 	UpdateError,
 	vaultFormat,
+	projectFormat,
 	workspaceFormat,
 	type Release,
 	type Request,
@@ -34,12 +35,14 @@ export interface WorkspaceBuild {
 	version: string;
 	workspaceFormat?: unknown;
 	vaultFormat?: unknown;
+	projectFormat?: unknown;
 }
 
 // A plaintext active pair can still have encrypted siblings. Require explicit
 // capabilities for the entire registry, including on same-version Nightlies.
 export function canOpenWorkspace(file: ConfigFile | null, build: WorkspaceBuild) {
 	if (!file) return true;
+	if (needsProjectArchives(file) && build.projectFormat !== projectFormat) return false;
 	if ('workspaces' in file) {
 		if (needsOlderWorkspace(build.version) || build.workspaceFormat !== workspaceFormat) return false;
 		return file.format === workspaceFormat || (file.format === vaultFormat && build.vaultFormat === vaultFormat);
@@ -134,6 +137,7 @@ export interface InstallReceipt {
 	stamp: string;
 	workspaceFormat?: typeof workspaceFormat;
 	vaultFormat?: typeof vaultFormat;
+	projectFormat?: typeof projectFormat;
 }
 
 async function installedFormats(directory: string, manifest: string, version: string) {
@@ -145,11 +149,19 @@ async function installedFormats(directory: string, manifest: string, version: st
 	return {
 		workspaceFormat: pkg.workspaceFormat === workspaceFormat ? workspaceFormat : undefined,
 		vaultFormat: pkg.vaultFormat === vaultFormat ? vaultFormat : undefined,
+		projectFormat: pkg.projectFormat === projectFormat ? projectFormat : undefined,
 	};
 }
 
 export function installation(receipt: InstallReceipt) {
-	const {directory, stamp, version, workspaceFormat: expectedFormat, vaultFormat: expectedVault} = receipt;
+	const {
+		directory,
+		stamp,
+		version,
+		workspaceFormat: expectedFormat,
+		vaultFormat: expectedVault,
+		projectFormat: expectedProjects,
+	} = receipt;
 	const files = appPaths(process.platform, process.arch);
 	const root = path.join(directory, files.base);
 	const binary = path.join(directory, files.binary);
@@ -162,6 +174,7 @@ export function installation(receipt: InstallReceipt) {
 				// A saved receipt cannot grant workspace support absent from the app itself.
 				const formats = await installedFormats(directory, path.join(directory, files.manifest), version);
 				if (expectedFormat && expectedFormat !== formats.workspaceFormat) throw changed();
+				if (expectedProjects && expectedProjects !== formats.projectFormat) throw changed();
 				if (expectedVault && (!expectedFormat || expectedVault !== formats.vaultFormat)) throw changed();
 				if ((await installationStamp(root)) !== stamp) throw changed();
 				return binary;
@@ -213,6 +226,7 @@ async function unpack(directory: string, release: Release, signal: AbortSignal, 
 		version,
 		stamp: await installationStamp(root),
 		...(formats.workspaceFormat && {workspaceFormat}),
+		...(formats.projectFormat && release.projectFormat === projectFormat && {projectFormat}),
 		// A later conversion may require vault support even for an installation
 		// originally reviewed in a plaintext workspace.
 		...(formats.workspaceFormat &&

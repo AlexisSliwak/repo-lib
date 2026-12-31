@@ -22,6 +22,23 @@ const session = {
 	page: 2,
 };
 
+it('records verified backup times per workspace without paths and preserves them after reopening', async () => {
+	await using box = await createSandbox();
+	const store = new DesktopStore(box.root, box);
+	await store.load();
+	const other = workspaceWithKeys({...config, libraryRoot: '/another'});
+	expect(store.lastBackup(current.key)).toBeUndefined();
+	await store.recordBackup(current.key);
+	expect(store.lastBackup(other.key)).toBeUndefined();
+	const again = new DesktopStore(box.root, box);
+	await again.load();
+	expect(again.lastBackup(current.key)).toBeGreaterThan(0);
+	expect(again.lastBackup(current.key)).toBe(store.lastBackup(current.key));
+	expect(await readFile(path.join(box.root, 'repo-lib-desktop.json'), 'utf8')).not.toMatch(
+		/private|client|another|local/,
+	);
+});
+
 it('exposes only summaries of inactive workspaces and distinguishes registries from profile upgrades', () => {
 	const profile = {
 		id: '165b1efe-23b9-42ab-a938-4d591d96b18f',

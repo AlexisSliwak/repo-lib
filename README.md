@@ -97,12 +97,23 @@ workspace and profile lists. Esc returns to search or clears its filters.
 
 ### Find a project or file
 
-**Project library** lists registered Git checkouts. Use **Add project** to register
-an existing checkout. **Clone repository** shows the source and destination
+**Project library** lists active Git checkouts. Use **Add project** to select
+one or more existing checkouts. Repo Lib registers them in order. Canceling
+or encountering an error stops the remaining registrations and keeps those
+already completed. **Clone repository** shows the source and destination
 for approval, clones tracked source into a new worktree folder, and registers
 its origin. Each project has its own library folder. Cloning leaves submodules
 uninitialized.
 
+- Right-click a project or file to **Show in folder**, **Copy checkout path**
+  or **Copy relative path**. These refer to the checkout. A missing file has
+  no folder selection to show. Use **Project location…** or **Location…**
+  to open the same menu with the keyboard. Paths copied to the clipboard
+  may appear in clipboard history.
+- Use the **View** menu to zoom in, zoom out or reset the zoom.
+- When you return to an idle project after working elsewhere, Repo Lib checks
+  saved files again locally. Open reviews, selections and text entry keep
+  their place. This check never contacts a remote or syncs files.
 - Switch between **Grid view** and **List view** next to the sort button.
   Star a project to pin it in the sidebar and at the top of either view.
   Select **Pinned** to hide everything else. Use **Toggle sidebar** in the
@@ -146,6 +157,23 @@ uninitialized.
   History stays in this window and clears on lock or workspace change.
   Changing profiles clears the project's file and remote searches.
   Library searches use names and paths, never file contents.
+
+### Recover or archive a project
+
+Open a project with a missing checkout to **Re-clone project…** from its
+saved restore address or **Reconnect moved project…** to a Git checkout you
+already moved. Both leave private files for a separate **Restore files only**
+review. See [project commands](#repo-lib-project) for requirements and recovery.
+
+Choose **Archive project…** to keep the saved copies and stop including the
+project in checks, sync and new backups. Choose **Archived projects** in
+the project library to bring it back. This also works when a missing checkout
+would otherwise prevent a backup. Linked copies stay connected while archived.
+
+> [!IMPORTANT]
+> Archiving or reconnecting saves version 3 of this workspace. Check every
+> desktop and CLI installation for project archive support first. Older builds
+> cannot open the configuration until you unarchive the last project.
 
 ### Check and sync files
 
@@ -196,6 +224,9 @@ Other changes, including cleanup, stay unchecked. Cancel to leave them all alone
 | **Sync linked files** | [Review changes in both directions](#sync-linked-files) for the files this worktree shares. Git stays unchanged. |
 | **Refresh stored** | Copy worktree changes to the library in the scope shown for each file. |
 | **Restore** | Check Git first, then copy saved files back to the worktree. |
+| **Restore files only** | Review private copies offline, even with uncommitted changes. Skip tracked paths and leave Git unchanged. |
+| **Restore file** in file details | Review just this saved file without updating Git. |
+| **Remove saved copy…** in file details | Permanently remove this saved version while keeping the checkout file. Removing an override can expose the shared version again. |
 
 - For ordinary sync operations, the desktop shows both directories and groups
   the affected filenames by action. **Selected changes** counts the checked
@@ -322,8 +353,8 @@ Checking the same version again keeps your search and position.
 Switching back can offer an older
 Stable version.
 The running build stays the same until you launch the new one. Repo Lib
-blocks builds that cannot read your version 2 profiles or lack support for
-your workspace list, including inactive and archived entries. It also blocks
+blocks builds that cannot read your profiles, version 3 project archives or
+workspace list, including inactive and archived entries. It also blocks
 four early 0.3.0 Nightlies that erase drafts and update choices on launch.
 If an offer is blocked, keep the current copy and check for a newer release.
 Opening an old copy manually bypasses these checks.
@@ -379,6 +410,10 @@ caches untouched.
 
 ### Private workspace backups
 
+**Backups** shows the last verified backup made by this desktop app for
+the current workspace. CLI backups and copies made elsewhere do not update
+this date. The timestamp does not establish that a backup is still available.
+
 For an encrypted workspace, follow [Encrypted backup and recovery](#encrypted-backup-and-recovery).
 The instructions below cover **plaintext workspaces**.
 
@@ -415,9 +450,10 @@ backup** with a separate worktree.
    selected profiles come from the backup. **Restore** separately reviews
    changes to the checkout.
 
-Backups include registered projects, shared files, private overrides, active
-and archived profiles and restore addresses. They exclude unregistered files,
-Git source, unsaved worktree edits, desktop preferences and diagnostics.
+Backups include active projects, shared files, private overrides, active,
+inactive and archived profiles and restore addresses. They exclude archived
+projects, unregistered files, Git source, unsaved worktree edits, desktop
+preferences and diagnostics.
 The old library stays in place. If you already have a configuration, import saves
 it, including any workspace list, in `previous-config.json` beside the new `library/`.
 To reopen the former configuration, close Repo Lib and point `REPO_LIB_CONFIG`
@@ -553,13 +589,16 @@ the folders before confirming. Use a unique passphrase of at least 12
 characters and retain it somewhere safe. **There is no password reset.**
 
 Create and link start with an empty private view. Add or register each project
-when you need it. Encrypt checks registered projects, Git indexes, saved
+when you need it. Encrypt checks active projects, Git indexes, saved
 files, profile overrides and restore addresses. It copies them into the
 new library and verifies the result before switching the configuration.
 Your checkout and the **original plaintext library stay in place**. Protect
-the original and any earlier backups. Files outside the registered project
-set are excluded. Check `repo-lib status --full` in each project and make
-an encrypted backup before retiring the old copy yourself.
+the original and any earlier backups. Archived projects stay in the original
+plaintext library. When any are excluded, Repo Lib also saves that workspace’s
+original configuration as `before-encryption-<id>.json` beside your configuration.
+The review shows the exact path. Keep it private with the original library.
+Check `repo-lib status --full` in each active project and make an encrypted
+backup. Preserve the plaintext library while it holds excluded files you need.
 
 **What the passphrase protects.** File contents, saved filenames, restore
 addresses, membership and the library directory listing are encrypted
@@ -708,14 +747,17 @@ REPO_LIB_KEY_FILE="$HOME/.config/private/repo-lib.pass" repo-lib status --json
 A missing, unsafe or incorrect file stops unlocking. Approval prompts still
 require a terminal. Unset `REPO_LIB_KEY_FILE` for interactive use, especially
 when entering different passphrases for a backup and a working library.
-The desktop keeps an unlocked key in process memory until locked, switched
-or closed. A script must keep status output private because it contains names.
+The desktop holds the unlocked key in memory. Locking, switching workspaces,
+closing the app or putting the computer to sleep clears it. Repo Lib also
+checks on wake in case the sleep notification was missed. Unlock again and
+review interrupted work from the start. Changes already written to the
+checkout or Git remain. Keep script output private because it contains names.
 
 ### Encrypted backup and recovery
 
 Run `repo-lib vault backup` or open **Backups** in the encrypted workspace.
 Choose a new or empty destination and protect its passphrase. Each backup
-includes only the active worktree's registered projects, restore addresses
+includes only the active worktree's unarchived projects, restore addresses
 and saved files, including inactive and archived profile overrides. Linked
 files become independent private copies. Repeat for each worktree you need.
 Live worktree edits, Git source and other members' private files are excluded.
@@ -740,7 +782,8 @@ folders. Existing copies remain readable with their original credentials.
 Choose **Verify saved files** under **Encryption** or in **Backups** after
 unlocking the library. You can also run `repo-lib vault verify` to
 read and authenticate the active worktree's encrypted files and restore
-addresses, including all profiles. The check reports totals without listing
+addresses, including archived projects and all profiles. The check reports
+totals without listing
 filenames. It leaves Git, checkout files and the saved revision untouched.
 It does not compare with the worktree or check files private to other members.
 Switch workspaces to check another member. If another writer publishes a
@@ -984,6 +1027,36 @@ and limited to 48 characters. To switch, both of the target folders must be
 available. You can still list workspaces and switch away from a disconnected
 drive. Project commands use the active worktree and reject checkouts outside it.
 
+### `repo-lib project`
+
+Run from any directory. Use exact project paths from the list, relative to the
+worktree root. Each change requires a separate review.
+
+```sh
+repo-lib project list
+repo-lib project reclone team/web
+repo-lib project move team/api services/api
+repo-lib project archive old/site
+repo-lib project unarchive old/site
+```
+
+- `reclone` uses the saved address when the checkout folder is absent. It
+  creates a fresh clone of the remote's default branch. Local commits,
+  unpushed branches and worktree edits cannot be recovered this way.
+- `move` reconnects a missing project to a separate checkout you already
+  moved within the worktree. Its Git remotes must include the saved address
+  if there is one. Check the destination yourself for a local-only project.
+  The new checkout must be outside other registered projects. An entry with
+  registered children cannot be moved this way.
+- Reconnecting copies and verifies all saved layers, including archived
+  profiles, then archives the old project. Links stay with the original.
+  New copies are private. A retry can reuse a complete matching copy after
+  fresh review. If interrupted, inspect any reported private folders before
+  retrying. Repo Lib refuses to merge a different destination.
+- `archive` keeps the checkout, address and saved files. Active checks and
+  backups exclude the project until `unarchive`. Review the
+  [version requirement](#recover-or-archive-a-project) first.
+
 ### `repo-lib export` and `repo-lib import`
 
 These interactive commands cover plaintext libraries. For encrypted workspaces use
@@ -1129,6 +1202,43 @@ asks for confirmation. If remotes have since been added, it creates a marker
 after selecting the intended remote when necessary. An existing marker that no
 longer matches any configured remote is treated as an error.
 
+### `repo-lib restore`
+
+Restore saved files in a registered checkout without updating Git. Use this
+when you are offline, have local edits or do not have a matching upstream.
+The local Git index must still be readable. Tracked paths are skipped and
+their library copies stay saved.
+
+```sh
+repo-lib restore --path .env
+repo-lib restore --path config --path .env.local
+repo-lib restore
+```
+
+Use project-relative saved file or folder names. Omit `--path` to review
+the whole active profile, including inherited files. Review both new files
+and replacements before copying. Use `repo-lib pull` for the normal Git check
+and tracked cleanup.
+
+### `repo-lib diff <file>`
+
+Run `repo-lib diff .env` in a private interactive terminal. After you approve,
+checkout lines appear with `-` and saved lines with `+`. Contents can remain
+in terminal scrollback. Redirection is disabled. Repo Lib hides tracked and
+binary files and skips previews over 256 KiB per file. It also limits the
+size of the displayed changes. Comparing a file approves no writes.
+
+### `repo-lib remove <file>`
+
+Run `repo-lib remove .env` to permanently remove one exact saved copy from
+the active project. Use `repo-lib list` for names and `--` before a name
+starting with a dash. The checkout stays unchanged. There is no undo.
+
+Check the scope before confirming. Removing an override may make a shared
+copy visible to future restores. Removing a shared copy affects every
+profile that inherits it. Other worktrees retain their linked copies.
+To save a remaining local copy again, use `repo-lib add .env`.
+
 ### `repo-lib pull`
 
 Updates tracked source and then overlays the current project's library payload:
@@ -1206,12 +1316,18 @@ repo-lib status --json
 repo-lib status --linked --changed
 repo-lib status --path config --path .env --summary --check
 repo-lib status --full --changed --json --check
+repo-lib status --all-projects --summary --check
 ```
 
 The text report groups differences and files that need attention. The default
 comparison budget is 32 MiB per side. Add `--full` to lift it, including in
 JSON mode. Combine these flags as needed.
 
+- `--all-projects` checks every active project in the workspace from any
+  directory. Paths and the comparison budget apply per project. An
+  unavailable checkout does not stop the others and counts for `--check`.
+  JSON wraps the reports in a `projects` array. Each entry includes
+  `project` and either its normal report or `"unavailable": true`.
 - `--path <path>` selects an exact saved file or all files under a folder.
   Use the spelling from the project root, even in a subdirectory. Repeat
   the flag to combine paths. Overlapping matches appear once. Only selected
@@ -1550,8 +1666,9 @@ reports, private files and local configuration out of Git.
   extracts verified downloads into a new portable app directory.
   `scripts/stage-desktop.mjs` lists the runtime files included in desktop builds.
 
-- `src/cli.tsx` dispatches commands. The CLI and desktop share the workspace and
-  profile request types in `src/core/requests.ts`. `src/ui/` renders prompts and
+- `src/cli.tsx` dispatches commands. The CLI and desktop share workspace,
+  project and profile request types in `src/core/requests.ts`. Both use
+  `src/core/diff.ts` for bounded comparisons. `src/ui/` renders prompts and
   writes line output for listings, status (`src/ui/status.ts`), workspace switches, archive and unarchive
   commands, and redirected streams.
 - `src/core/workflows.ts` owns command decisions through `WorkflowUi`.

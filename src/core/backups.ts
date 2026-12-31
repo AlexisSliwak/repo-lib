@@ -16,6 +16,7 @@ import {
 	getConfigPath,
 	loadConfigFile,
 	protectedWorkspaceRoots,
+	projectBoundaries,
 	saveConfig,
 	saveWorkspaceRegistry,
 	validateConfig,
@@ -48,6 +49,7 @@ import {
 	decodePathBytes,
 	fromPortablePath,
 	isPathInside,
+	payloadPathIdentity,
 	PROFILE_DIRECTORY,
 	REMOTE_REPO_FILE,
 	rootsOverlap,
@@ -66,6 +68,7 @@ export const transferText = (value: string) =>
 
 interface Entry {
 	name: string;
+	sourceName?: string;
 	project: string;
 	file: string;
 	scope: string;
@@ -101,12 +104,14 @@ async function privateDirectory(root: string) {
 	return {dev: value.dev, ino: value.ino};
 }
 
-export function registry(config: RepoLibConfig) {
+export function registry(config: RepoLibConfig): Pick<RepoLibConfig, 'schemaVersion' | 'projects' | 'profiles'> {
+	const excluded = new Set(config.archivedProjects?.map(payloadPathIdentity));
+	const profiles = config.profiles?.filter(profile => !excluded.has(payloadPathIdentity(profile.project)));
 	return {
-		schemaVersion: config.schemaVersion,
+		schemaVersion: profiles?.length ? 2 : 1,
 		projects: config.projects,
-		...(config.profiles && {
-			profiles: config.profiles.map(({id, project, name, active, archived}) => ({id, project, name, active, archived})),
+		...(profiles?.length && {
+			profiles: profiles.map(({id, project, name, active, archived}) => ({id, project, name, active, archived})),
 		}),
 	};
 }
@@ -169,7 +174,14 @@ async function matchingCheckout(config: RepoLibConfig, project: string, signal?:
 	throw new RepoLibError(advice);
 }
 
-export async function snapshot(config: RepoLibConfig, signal?: AbortSignal, scan?: ScanProgress): Promise<Snapshot> {
+// A moved checkout supplies the Git index for the old mirror. Hash the destination
+// names so that a fresh walk can verify the copy before changing the registration.
+export async function snapshot(
+	config: RepoLibConfig,
+	signal?: AbortSignal,
+	scan?: ScanProgress,
+	movedFrom?: {config: RepoLibConfig; project: string},
+): Promise<Snapshot> {
 	signal?.throwIfAborted();
 	await assertConfiguredRootsExist(config);
 	const {libraryRoot} = config;
@@ -177,7 +189,7 @@ export async function snapshot(config: RepoLibConfig, signal?: AbortSignal, scan
 		sources: [string, string][] = [],
 		directories: string[] = [];
 	const hash = createHash('sha256').update(JSON.stringify(registry(config)));
-	const recordedProjects = new Set(config.projects);
+	const recordedProjects = new Set(projectBoundaries(config));
 	const projects: Snapshot['projects'] = [];
 	const scopes = {shared: scopeTotals(), active: scopeTotals(), inactive: scopeTotals(), archived: scopeTotals()};
 	let totalBytes = 0n;
@@ -194,8 +206,18 @@ export async function snapshot(config: RepoLibConfig, signal?: AbortSignal, scan
 		context.nestedProjects = await getProjectBoundaries(config, project, signal, context.nestedProjects, index);
 		const tracked = await checkoutTrackedPathMatcher(context.worktreePath, index);
 		const layers = libraryLayers(config, context);
+		const originals =
+			movedFrom && libraryLayers(movedFrom.config, {...context, ...projectPaths(movedFrom.config, movedFrom.project)});
+		if (
+			originals &&
+			(config.projects.length !== 1 ||
+				movedFrom.config.libraryRoot !== libraryRoot ||
+				originals.length !== layers.length)
+		)
+			throw changed();
 		const inspect = payloadInspector();
-		for (const layer of layers) {
+		for (const [layerIndex, destination] of layers.entries()) {
+			const layer = originals?.[layerIndex] ?? destination;
 			signal?.throwIfAborted();
 			const initialBytes = totalBytes;
 			const {profile} = layer;
@@ -206,7 +228,7 @@ export async function snapshot(config: RepoLibConfig, signal?: AbortSignal, scan
 				throw new RepoLibError(
 					`Storage for project “${transferText(project)}” is unavailable. Check the library or choose a complete backup.`,
 				);
-			directories.push(path.relative(libraryRoot, layer.root));
+			directories.push(path.relative(libraryRoot, destination.root));
 			if (!profile) {
 				try {
 					const url = await readRemoteMarker(layer.root);
@@ -251,7 +273,7 @@ export async function snapshot(config: RepoLibConfig, signal?: AbortSignal, scan
 				if (worktree === 'nested-project')
 					throw new RepoLibError(`“${transferText(file)}” belongs to a nested project.`);
 				if (typeof state === 'string') throw changed();
-				const name = toPortablePath(path.relative(libraryRoot, source));
+				const name = toPortablePath(path.relative(libraryRoot, path.join(destination.root, fromPortablePath(file))));
 				const bytes = state.size <= maxReviewBytes ? await readCapturedBytes(source, state, signal) : undefined;
 				if (bytes && !vaultFiles(source) && !sameFileState(state, await fileState(source, 'source'))) throw changed();
 				return {file, name, source, state, bytes};
@@ -298,7 +320,14 @@ export async function snapshot(config: RepoLibConfig, signal?: AbortSignal, scan
 						}
 						if (!vaultFiles(source) && !sameFileState(state, await fileState(source, 'source'))) throw changed();
 					}
-					entries.push({name, state, project, file, scope});
+					entries.push({
+						name,
+						state,
+						project,
+						file,
+						scope,
+						...(movedFrom && {sourceName: toPortablePath(path.relative(libraryRoot, source))}),
+					});
 					totalBytes += state.size;
 					if ((index + 1) % window === 0 || index === list.files.length - 1) progress();
 				}
@@ -453,7 +482,7 @@ export async function copySnapshot(
 	await mapConcurrent(
 		entries,
 		concurrency,
-		async ({name, state}, index) => {
+		async ({name, state, sourceName}, index) => {
 			const local = fromPortablePath(name);
 			let partial = 0n;
 			const onEncryptedChunk = (length: number) => {
@@ -463,7 +492,7 @@ export async function copySnapshot(
 				if (index === done && partial < state.size) staging?.(done, bytes + partial);
 			};
 			await copyFileAtomic(
-				path.join(config.libraryRoot, local),
+				path.join(config.libraryRoot, sourceName ? fromPortablePath(sourceName) : local),
 				path.join(next.libraryRoot, local),
 				next.libraryRoot,
 				{source: state, destination: null},

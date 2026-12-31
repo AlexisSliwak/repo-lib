@@ -36,7 +36,9 @@ export interface VaultBinding {
 
 export interface RepoLibConfig {
 	/** Version 2 prevents older writers from silently syncing the shared layer over a profile. */
-	schemaVersion: typeof CONFIG_SCHEMA_VERSION | 2;
+	schemaVersion: typeof CONFIG_SCHEMA_VERSION | 2 | 3;
+	/** Version 3 preserves inactive project boundaries, even without a checkout. */
+	archivedProjects?: string[];
 	profiles?: ProjectProfile[];
 	vault?: VaultBinding;
 	libraryRoot: string;
@@ -77,6 +79,16 @@ export function withWorkspace(previous: ConfigFile, name: string, config: RepoLi
 export function activeConfig(file: ConfigFile): RepoLibConfig {
 	if (!('workspaces' in file)) return file;
 	return file.workspaces.find(entry => entry.name === file.active)!.config;
+}
+
+export function needsProjectArchives(file: ConfigFile) {
+	return 'workspaces' in file
+		? file.workspaces.some(({config}) => config.schemaVersion === 3)
+		: file.schemaVersion === 3;
+}
+
+export function projectBoundaries(config: RepoLibConfig) {
+	return config.archivedProjects ? [...config.projects, ...config.archivedProjects] : config.projects;
 }
 
 export function workspaceRoots(file: ConfigFile) {
@@ -168,6 +180,7 @@ export interface CreateConfigOptions {
 	libraryRoot: string;
 	worktreeRoot: string;
 	projects?: readonly string[];
+	archivedProjects?: readonly string[];
 	profiles?: readonly ProjectProfile[];
 	vault?: VaultBinding;
 	cwd?: string;
@@ -364,7 +377,7 @@ export function validateConfig(value: unknown, inVaultRegistry = false): asserts
 	if ('workspaces' in value || 'format' in value)
 		throw new ConfigError('A workspace registry cannot be used as a single workspace.');
 
-	if (value.schemaVersion !== CONFIG_SCHEMA_VERSION && value.schemaVersion !== 2) {
+	if (value.schemaVersion !== CONFIG_SCHEMA_VERSION && value.schemaVersion !== 2 && value.schemaVersion !== 3) {
 		throw new ConfigError(`Unsupported configuration schema version "${String(value.schemaVersion)}".`);
 	}
 
@@ -374,7 +387,10 @@ export function validateConfig(value: unknown, inVaultRegistry = false): asserts
 	if (
 		strictFields &&
 		Object.keys(value).some(
-			key => !['schemaVersion', 'profiles', 'libraryRoot', 'worktreeRoot', 'projects', 'vault'].includes(key),
+			key =>
+				!['schemaVersion', 'profiles', 'libraryRoot', 'worktreeRoot', 'projects', 'archivedProjects', 'vault'].includes(
+					key,
+				),
 		)
 	)
 		throw new ConfigError('Unexpected settings in a vault workspace.');
@@ -415,10 +431,16 @@ export function validateConfig(value: unknown, inVaultRegistry = false): asserts
 		throw new ConfigError('Configuration field "projects" must be an array.');
 	}
 
+	if (value.schemaVersion === 3) {
+		if (!Array.isArray(value.archivedProjects) || !value.archivedProjects.length)
+			throw new ConfigError('A version 3 configuration needs archived projects.');
+	} else if ('archivedProjects' in value) throw new ConfigError('Archived projects require configuration version 3.');
 	const seen = new Set<string>();
 	// Older schema-v1 writers used the host locale's collation. Ordering is not
 	// an identity constraint: accept those files after locale changes as well.
-	for (const project of value.projects) {
+	for (const project of Array.isArray(value.archivedProjects)
+		? [...value.projects, ...value.archivedProjects]
+		: value.projects) {
 		const normalized = normalizeProjectRelativePath(project);
 		if (project !== normalized) {
 			throw new ConfigError(`Project path "${String(project)}" must be normalized.`);
@@ -429,7 +451,8 @@ export function validateConfig(value: unknown, inVaultRegistry = false): asserts
 		}
 		seen.add(identity);
 	}
-	if (value.schemaVersion === 2) validateProfiles(value.profiles, seen, strictFields);
+	if (value.schemaVersion === 2 || (value.schemaVersion === 3 && value.profiles !== undefined))
+		validateProfiles(value.profiles, seen, strictFields);
 	else if (value.profiles !== undefined) throw new ConfigError('A profile registry requires configuration version 2.');
 }
 
@@ -495,8 +518,12 @@ export async function createConfig(options: CreateConfigOptions): Promise<RepoLi
 
 	const projects = sortPayloadPaths([...new Set((options.projects ?? []).map(normalizeProjectRelativePath))]);
 
+	const archivedProjects = options.archivedProjects?.length
+		? sortPayloadPaths(options.archivedProjects.map(normalizeProjectRelativePath))
+		: undefined;
 	const config: RepoLibConfig = {
-		schemaVersion: options.profiles ? 2 : CONFIG_SCHEMA_VERSION,
+		schemaVersion: archivedProjects ? 3 : options.profiles ? 2 : CONFIG_SCHEMA_VERSION,
+		...(archivedProjects && {archivedProjects}),
 		...(options.profiles && {profiles: [...options.profiles]}),
 		...(options.vault !== undefined && {vault: {...options.vault}}),
 		libraryRoot,

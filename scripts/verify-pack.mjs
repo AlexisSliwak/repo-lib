@@ -242,6 +242,18 @@ try {
 		cli('help', 'status') !== help
 	)
 		throw new Error('Packaged CLI status help is missing or inconsistent.');
+	const redirected = run(
+		pnpmCommand(),
+		['exec', 'repo-lib', 'diff', 'staging-only'],
+		projectRoot,
+		{...smokeEnv, REPO_LIB_CONFIG: configPath},
+		1,
+	);
+	if (
+		!redirected.stdout.includes('interactive terminal') ||
+		/PACKAGED_PROFILE/u.test(redirected.stdout + redirected.stderr)
+	)
+		throw new Error('Packaged CLI must refuse redirected private comparisons.');
 	const status = cli('status', '--full', '--json');
 	const {profile: nameInReport, counts, files} = JSON.parse(status);
 	if (

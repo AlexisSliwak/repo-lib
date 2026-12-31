@@ -30,6 +30,7 @@ import {defaults} from '../desktop/preferences.js';
 
 const stable = '0.2.0',
 	nightly = '0.3.0-nightly-202612120922-gdddddddddd';
+const projectFormat = 'repo-lib-projects-3';
 const vaultCapabilities = {workspaceFormat: 'repo-lib-workspaces-1', vaultFormat: 'repo-lib-vaults-1'} as const;
 const vault = {id: 'a'.repeat(32), member: '1'.repeat(32)};
 const digest = (s: string | Buffer) => createHash('sha256').update(s).digest('hex');
@@ -131,6 +132,9 @@ it.each(['0.3.0', nightly])('reads only the exact workspace marker from the sele
 	const encrypted = await check(`## What’s new\r\nUpdates\r\n${marker}\r\n${vault}\r\n## Desktop installers\r\nTable`);
 	expect(encrypted).toMatchObject(vaultCapabilities);
 	expect(encrypted.notes).toBe('Updates');
+	expect(encrypted.projectFormat).toBeUndefined();
+	expect((await check('<!-- repo-lib-projects-3 -->')).projectFormat).toBe(projectFormat);
+	expect((await check('<!-- repo-lib-projects-30 -->')).projectFormat).toBeUndefined();
 	for (const malformed of [
 		'repo-lib-vaults-1',
 		'<!-- repo-lib-vaults-10 -->',
@@ -275,6 +279,31 @@ it('fails closed on corrupt manifests, wrong bytes, unexpected redirects, and ra
 		/limited/,
 	);
 });
+it('gates archived project support for the entire registry, including inactive workspaces', async () => {
+	await using box = await createSandbox();
+	const first = await createConfig({
+		worktreeRoot: box.worktree,
+		libraryRoot: box.library,
+		archivedProjects: ['missing'],
+	});
+	const second = await createConfig({
+		worktreeRoot: path.join(box.root, 'other'),
+		libraryRoot: path.join(box.root, 'saved'),
+	});
+	const registry = workspaceRegistry(first);
+	registry.workspaces[0]!.archived = true;
+	registry.workspaces.push({name: 'Two', archived: false, config: second});
+	registry.active = 'Two';
+	for (const version of ['0.3.0', nightly]) {
+		for (const file of [first, registry]) {
+			expect(canOpenWorkspace(file, {version, ...vaultCapabilities})).toBe(false);
+			expect(canOpenWorkspace(file, {version, ...vaultCapabilities, projectFormat: 'unknown'})).toBe(false);
+			expect(canOpenWorkspace(file, {version, ...vaultCapabilities, projectFormat})).toBe(true);
+		}
+		expect(canOpenWorkspace(registry, {version, projectFormat})).toBe(false);
+	}
+});
+
 it('requires list support even for one workspace and protects active, inactive and archived roots', async () => {
 	await using box = await createSandbox();
 	const first = await createConfig({worktreeRoot: box.worktree, libraryRoot: box.library});
@@ -558,6 +587,23 @@ it.runIf(process.platform === 'linux').each([
 		}
 	},
 );
+
+it.runIf(process.platform === 'linux').each([
+	{advertised: true, included: true},
+	{advertised: true, included: false},
+	{advertised: false, included: true},
+])('checks archive support before postponed restart ($advertised, $included)', async ({advertised, included}) => {
+	await using box = await createSandbox();
+	const {installed} = await installFixture(
+		box,
+		included ? {projectFormat} : {},
+		advertised ? '<!-- repo-lib-projects-3 -->' : '',
+	);
+	expect(installed.projectFormat).toBe(advertised && included ? projectFormat : undefined);
+	await expect(installation(installed).executable()).resolves.toBe(await installed.executable());
+	if (!included)
+		await expect(installation({...installed, projectFormat}).executable()).rejects.toThrow(/installed files changed/);
+});
 
 it('cancels a manual background transfer even when its request resolves after cancellation', async () => {
 	const release = await valid(nightly);

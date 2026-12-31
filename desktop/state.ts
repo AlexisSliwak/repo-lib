@@ -9,6 +9,7 @@ import {
 	canonicalizePath,
 	getConfigPath,
 	workspaceRegistry,
+	needsProjectArchives,
 	workspaceSummary,
 	type ConfigFile,
 	type ConfigPathOptions,
@@ -17,7 +18,7 @@ import {
 } from '../src/core/config.js';
 import {checkedPath, sameFileState, type FileState} from '../src/core/filesystem.js';
 import type {InstallReceipt} from './installer.js';
-import {isReleaseVersion, vaultFormat, workspaceFormat} from './releases.js';
+import {isReleaseVersion, vaultFormat, workspaceFormat, projectFormat} from './releases.js';
 import {
 	commands,
 	failureReasons,
@@ -87,7 +88,7 @@ export const profileKey = (id?: string) => (id ? identity(id) : '');
 const profileRegistry = new WeakMap<Workspace, readonly ProjectProfile[]>();
 export function workspaceWithKeys(file: ConfigFile, previous?: Workspace | null): Workspace {
 	const config = activeConfig(file);
-	const {libraryRoot, worktreeRoot, vault, projects, profiles = [], schemaVersion} = config;
+	const {libraryRoot, worktreeRoot, vault, projects, profiles = []} = config;
 	const registry = workspaceRegistry(file);
 	const active = new Map(profiles.filter(p => p.active).map(p => [payloadPathIdentity(p.project), p]));
 	const key = workspaceKey(config);
@@ -100,12 +101,14 @@ export function workspaceWithKeys(file: ConfigFile, previous?: Workspace | null)
 		workspaces: workspaceSummary(registry),
 		multiWorkspace: 'workspaces' in file,
 		vaultRegistry: registry.format === vaultFormat,
+		...(needsProjectArchives(file) && {needsProjectArchives: true}),
 		...(vault && {vault}),
 		libraryRoot,
 		worktreeRoot,
 		projects: unchanged ? previous.projects : [...projects],
 		key,
-		usesProfiles: schemaVersion === 2,
+		usesProfiles: !!profiles.length,
+		...(config.archivedProjects && {archivedCount: config.archivedProjects.length}),
 		activeProfiles: projects.map(id => active.get(payloadPathIdentity(id))?.name ?? 'Shared'),
 		activeProfileKeys: projects.map(id => profileKey(active.get(payloadPathIdentity(id))?.id)),
 		projectKeys: unchanged ? previous.projectKeys : projects.map(project => identity(key, project)),
@@ -217,6 +220,7 @@ function installReceipt(value: unknown): InstallReceipt | null {
 		!record(value) ||
 		!isReleaseVersion(value.version) ||
 		(value.workspaceFormat !== undefined && value.workspaceFormat !== workspaceFormat) ||
+		(value.projectFormat !== undefined && value.projectFormat !== projectFormat) ||
 		(value.vaultFormat !== undefined &&
 			(value.vaultFormat !== vaultFormat || value.workspaceFormat !== workspaceFormat)) ||
 		typeof value.stamp !== 'string' ||
@@ -239,6 +243,7 @@ function installReceipt(value: unknown): InstallReceipt | null {
 		directory: value.directory,
 		...(value.workspaceFormat && {workspaceFormat: value.workspaceFormat}),
 		...(value.vaultFormat && {vaultFormat: value.vaultFormat}),
+		...(value.projectFormat && {projectFormat: value.projectFormat}),
 	};
 }
 
@@ -253,12 +258,29 @@ function encryptedDraft(value: unknown) {
 		: null;
 }
 
+function backupDates(value: unknown): Record<string, number> {
+	const dates: Record<string, number> = {};
+	if (record(value)) {
+		for (const [key, date] of Object.entries(value).slice(-128))
+			if (
+				/^[0-9a-f]{64}$/u.test(key) &&
+				typeof date === 'number' &&
+				Number.isSafeInteger(date) &&
+				date > 0 &&
+				date <= 8640000000000000
+			)
+				dates[key] = date;
+	}
+	return dates;
+}
+
 interface Stored {
 	version: 1;
 	preferences: DesktopState['preferences'];
 	frame: Frame | null;
 	session: SavedSession | null;
 	log: Diagnostic[];
+	backupDates?: Record<string, number>;
 	migrated: boolean;
 	askedAboutUpdates: boolean;
 	pendingInstall: InstallReceipt | null;
@@ -277,7 +299,7 @@ const initial = (): Stored => ({
 	encryptedDraft: null,
 });
 const savedDefaults = storedSettings(defaults());
-const stateFields = [...Object.keys(initial()), ...Object.keys(savedDefaults), 'interrupted'];
+const stateFields = [...Object.keys(initial()), ...Object.keys(savedDefaults), 'interrupted', 'backupDates'];
 function unknownFields(value: unknown, allowed: readonly string[]) {
 	return record(value) && Object.keys(value).some(key => !allowed.includes(key));
 }
@@ -294,7 +316,14 @@ function unsupportedState(data: Record<string, unknown>) {
 		unknownFields(data.updates, Object.keys(savedDefaults.updates)) ||
 		unknownFields(data.frame, ['x', 'y', 'width', 'height', 'maximized']) ||
 		unknownFields(data.session, ['workspace', 'view', 'project', 'descending', 'page']) ||
-		unknownFields(data.pendingInstall, ['version', 'stamp', 'directory', 'workspaceFormat', 'vaultFormat'])
+		unknownFields(data.pendingInstall, [
+			'version',
+			'stamp',
+			'directory',
+			'workspaceFormat',
+			'vaultFormat',
+			'projectFormat',
+		])
 	);
 }
 const unavailable =
@@ -356,6 +385,7 @@ export class DesktopStore {
 				frame: validFrame(data.frame) ? data.frame : null,
 				session: preferences.restoreSession && validSession(data.session) ? data.session : null,
 				log: Array.isArray(data.log) ? data.log.filter(diagnostic).slice(-maxEvents) : [],
+				...(record(data.backupDates) && {backupDates: backupDates(data.backupDates)}),
 				migrated: data.migrated,
 				askedAboutUpdates: data.askedAboutUpdates === true || preferences.automaticChecks,
 				pendingInstall: installReceipt(data.pendingInstall),
@@ -389,6 +419,16 @@ export class DesktopStore {
 	}
 	rememberInstallation(receipt: InstallReceipt | null) {
 		this.state.pendingInstall = installReceipt(receipt);
+		return this.write();
+	}
+	lastBackup(key: string) {
+		return this.state.backupDates?.[key];
+	}
+	recordBackup(key: string) {
+		const dates = {...this.state.backupDates};
+		delete dates[key];
+		dates[key] = Date.now();
+		this.state.backupDates = backupDates(dates);
 		return this.write();
 	}
 	get frame() {

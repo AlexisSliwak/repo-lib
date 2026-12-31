@@ -1,5 +1,11 @@
 ## In this nightly
 
+- **Restore files only** or `repo-lib restore --path .env` reviews saved files offline, even with uncommitted work. Git and tracked copies stay unchanged. **Restore** and `pull` keep their normal Git checks.
+- Expand a file to **Restore file** or **Remove saved copy…**. The latter keeps your checkout file. Check the shared or profile scope carefully. There is no undo.
+- Recover a missing checkout with **Re-clone project…** or reconnect a project you moved. Archive unused projects to leave them out of sync and future backups. **Archiving or reconnecting requires version 3 support on every client.** The original copies stay saved.
+- The desktop locks encrypted libraries on sleep. Unlock again on wake. Select several folders with **Add project**, right-click to show a checkout path or copy it, and zoom from **View**. Idle projects recheck locally when you return. **Backups** shows the last verified desktop backup for this workspace.
+- Run `repo-lib status --all-projects --summary --check` from any directory. Use `repo-lib diff .env` in a private terminal to review a single file. Approved text may remain in scrollback.
+
 - Run `repo-lib status --path config --summary --check` for counts without filenames. Repeat `--path` to combine files and folders in `status` or `list`. With `--check`, differences and incomplete comparisons return exit code 3. You can still narrow the report with `--linked` or `--changed`.
 - Type words in any order to filter terminal choices. Use Ctrl+Left or Ctrl+Right to edit a path by component and Ctrl+W to remove the previous word. For back-to-back confirmations, press Space then Y to approve the next review.
 - Sort projects by **Most to review** or **Most files**. Filter and choose **Check matches** across pages. Jump to a page by number, browse folders with the keyboard and use **Back** and **Forward** to return to a search.

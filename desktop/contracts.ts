@@ -23,6 +23,10 @@ export const commands = [
 	'exportWorkspace',
 	'importWorkspace',
 	'register',
+	'archiveProject',
+	'unarchiveProject',
+	'recloneProject',
+	'moveProject',
 	'clone',
 	'repository',
 	'addRemote',
@@ -33,6 +37,8 @@ export const commands = [
 	'push',
 	'discover',
 	'pull',
+	'restore',
+	'remove',
 	'list',
 	'compareAll',
 	'checkProject',
@@ -43,7 +49,7 @@ export type WorkspaceAction =
 	| {workspace: 'add'}
 	| {workspace: 'switch' | 'rename' | 'archive' | 'unarchive'; target: string};
 
-export type CommandRequest = ProfileRequest | WorkspaceAction | RestoreSource | VaultRequest;
+export type CommandRequest = ProfileRequest | WorkspaceAction | RestoreSource | VaultRequest | {file: string};
 
 export interface Workspace {
 	name: string;
@@ -51,6 +57,9 @@ export interface Workspace {
 	libraryRoot: string;
 	worktreeRoot: string;
 	projects: string[];
+	archivedCount?: number;
+	lastBackup?: number;
+	needsProjectArchives?: boolean;
 	key: string;
 	projectKeys: string[];
 	usesProfiles: boolean;
@@ -63,7 +72,10 @@ export interface Workspace {
 }
 // Keep workspace management available without disclosing the project catalog.
 export function lockedWorkspace(workspace: Workspace): Workspace {
-	return {...workspace, locked: true, projects: [], projectKeys: [], activeProfiles: [], activeProfileKeys: []};
+	const locked = {...workspace, locked: true, projects: [], projectKeys: [], activeProfiles: [], activeProfileKeys: []};
+	delete locked.archivedCount;
+	delete locked.lastBackup;
+	return locked;
 }
 export const formCommands = [
 	'workspace',
@@ -168,6 +180,7 @@ export interface DesktopApi {
 	preview(id: number, file: string): Promise<Preview>;
 	compare(id: number, file: string): Promise<Preview>;
 	forgetComparison(): Promise<void>;
+	checkoutMenu(project: string, file?: string): Promise<void>;
 	browse(id: number): Promise<string | null>;
 	cancel(): Promise<void>;
 	onProgress(listener: (event: Progress) => void): () => void;

@@ -68,6 +68,10 @@ const titles: Record<Command, string> = {
 	exportWorkspace: 'Export workspace',
 	importWorkspace: 'Import workspace',
 	register: 'Add project',
+	archiveProject: 'Archive project',
+	unarchiveProject: 'Unarchive project',
+	recloneProject: 'Re-clone project',
+	moveProject: 'Reconnect moved project',
 	clone: 'Clone repository',
 	repository: 'Repository settings',
 	addRemote: 'Add Git remote',
@@ -78,6 +82,8 @@ const titles: Record<Command, string> = {
 	push: 'Refresh stored files',
 	discover: 'Discover new files',
 	pull: 'Restore to worktree',
+	restore: 'Restore files only',
+	remove: 'Remove saved copy',
 	list: 'Stored files',
 	compareAll: 'Compare all sizes',
 	checkProject: 'Check project',
@@ -188,8 +194,10 @@ function heading(title: string | HTMLElement, lead: string | HTMLElement, action
 	if (action) el.append(action);
 	return el;
 }
-function note(title: string, body: string, glyph: Icon = 'folder') {
-	return group('empty', group('tile-icon', icon(glyph)), group('', node('h3', '', title), node('p', 'muted', body)));
+function note(title: string, body: string, glyph: Icon = 'folder', ...actions: HTMLElement[]) {
+	const detail = group('', node('h3', '', title), node('p', 'muted', body));
+	if (actions.length) detail.append(group('tool-actions recovery-actions', ...actions));
+	return group('empty', group('tile-icon', icon(glyph)), detail);
 }
 function headerBar(title: string, total?: number) {
 	const label = group('section-title', node('h2', '', title));
@@ -644,7 +652,7 @@ function libraryView() {
 				'locked-library',
 				note(
 					'Encrypted library locked',
-					'Unlock to browse saved files for this worktree. Switching workspaces or closing Repo Lib clears the key.',
+					'Unlock to browse saved files for this worktree. Sleep, switching workspaces and closing Repo Lib clear the key.',
 					'hide',
 				),
 				button('Unlock library', () => launch('vault', {action: 'info'}), 'primary'),
@@ -657,12 +665,18 @@ function libraryView() {
 		button('Clone repository', () => launch('clone'), 'link', 'git'),
 		button('Add project', () => launch('register'), workspace.projects.length ? '' : 'primary', 'plus'),
 	);
+	if (workspace.archivedCount)
+		actions.prepend(
+			button(`Archived projects (${workspace.archivedCount})`, () => launch('unarchiveProject'), 'link', 'archive'),
+		);
 	if (!workspace.projects.length) {
 		content.append(
 			heading('Project library', '', actions),
 			note(
-				'Add your first project',
-				'Choose a Git project inside your worktree. Registering it leaves your files untouched.',
+				workspace.archivedCount ? 'No active projects' : 'Add your first project',
+				workspace.archivedCount
+					? 'Unarchive a project to include it in checks and backups again, or choose another Git checkout.'
+					: 'Choose one or more Git projects inside your worktree. Registering them leaves your files untouched.',
 			),
 		);
 		return;
@@ -758,6 +772,10 @@ function libraryView() {
 			const item = node('button', 'project');
 			item.type = 'button';
 			item.dataset.project = id;
+			item.oncontextmenu = event => {
+				event.preventDefault();
+				void api.checkoutMenu(id);
+			};
 			item.onclick = () => void openProject(id, 'project', match ? {query: fileQuery} : {});
 			const summary = checks.get(id);
 			const name = group('project-copy', node('h3', '', visiblePath(projectName(id))));
@@ -935,6 +953,9 @@ function projectView() {
 		join.title = 'Choose a file shared by another worktree for this project. Your local files stay untouched.';
 		config.append(join);
 	}
+	if (!loadError && !workspaceError && !listing)
+		config.append(button('Project location…', () => void api.checkoutMenu(project), 'link', 'folder'));
+	config.append(button('Archive project…', () => launch('archiveProject'), 'link', 'archive'));
 	const title = node('h1', '', visiblePath(projectName(project)));
 	title.title = title.textContent;
 	const name = group('project-title', projectIcon(project), title, pinButton(project, pinnedProjects().has(project)));
@@ -950,7 +971,19 @@ function projectView() {
 		return;
 	}
 	if (workspaceError || loadError) {
-		problem(workspaceError || loadError);
+		if (!workspaceError && workspace?.projects.includes(project)) {
+			content.append(
+				node('p', 'alert trouble', loadError),
+				note(
+					'Missing checkout?',
+					'Re-clone tracked source from its saved address, or reconnect a checkout you moved. Both leave private files for a separate restore. You can also archive the project to leave it out of backups.',
+					'git',
+					button('Reload workspace', () => void reload(), '', 'refresh'),
+					button('Re-clone project…', () => launch('recloneProject'), '', 'git'),
+					button('Reconnect moved project…', () => launch('moveProject'), '', 'folder'),
+				),
+			);
+		} else problem(workspaceError || loadError);
 		return;
 	}
 	if (feedback?.project === project) {
@@ -1009,7 +1042,8 @@ function projectView() {
 				: []),
 			syncButton('Refresh stored', 'push', () => launch('push')),
 			syncButton('Restore', 'pull', () => launch('pull')),
-			node('p', 'muted', 'Reviews include files hidden by filters. Restore checks Git first.'),
+			tool('Restore files only', 'restore', 'file', 'Review private files without fetching or updating Git.', 'small'),
+			node('p', 'muted', 'Choose Restore files only to leave Git unchanged. Project reviews include hidden files.'),
 		),
 		config,
 	);
@@ -1034,6 +1068,8 @@ function projectView() {
 				snapshot.filtered = files;
 			},
 			change: (action, target) => launch('profile', {action, target}),
+			location: file => void api.checkoutMenu(project, file),
+			saved: (command, file) => launch(command, {file}),
 			...(workspace?.vault && {
 				link: (action: 'share' | 'detach' | 'sync', file: string) => launch('vault', {action, file}),
 			}),
@@ -1069,7 +1105,7 @@ function projectView() {
 		node(
 			'p',
 			'',
-			'Refresh stored copies worktree changes to the library. Restore checks Git first, then copies saved files back to the worktree. You review any changes.',
+			'Refresh stored copies worktree changes to the library. Restore checks Git first. Choose Restore files only to skip Git updates and tracked files. Open a row to restore or remove one saved copy.',
 		),
 		node(
 			'p',
@@ -1367,6 +1403,10 @@ function renderProjectNav() {
 			const item = button('', () => void openProject(id), 'project-shortcut');
 			item.append(projectIcon(id), node('span', 'sidebar-name', label));
 			item.title = label;
+			item.oncontextmenu = event => {
+				event.preventDefault();
+				void api.checkoutMenu(id);
+			};
 			const check = checks.get(id);
 			if (check === null || check?.attention) {
 				const status = projectStatus(check);
@@ -1430,7 +1470,8 @@ function openQuick() {
 		action('Add folder', 'folder', () => launch('addFolder'));
 		action('Discover new files', 'scan', () => launch('discover'), settings.keyLabel('discover'));
 		action('Refresh stored files', 'store', () => launch('push'), 'Worktree → Library');
-		action('Restore files', 'restore', () => launch('pull'), 'Library → Worktree');
+		action('Restore files', 'restore', () => launch('pull'), 'Check Git, then restore private files');
+		action('Restore files only', 'file', () => launch('restore'), 'Leave Git unchanged');
 		action('New profile', 'layers', () => launch('profile', {action: 'create'}));
 		action('Repository settings', 'git', () => void openProject(project, 'remotes'));
 		if (workspace?.vault) {
@@ -1688,7 +1729,7 @@ function launch(command: Command, request?: CommandRequest, focus?: ReviewTarget
 			reset: 'Use shared version',
 			list: 'Profiles',
 		}[request.action];
-	$('operation-icon').replaceChildren(icon(command === 'pull' ? 'restore' : 'archive'));
+	$('operation-icon').replaceChildren(icon(command === 'pull' || command === 'restore' ? 'restore' : 'archive'));
 	$('operation-messages').replaceChildren();
 	$('operation-prompt').replaceChildren();
 	$('operation-state').textContent = 'Preparing…';
@@ -1710,7 +1751,7 @@ function stopButton() {
 }
 async function execute(command: Command, request: CommandRequest | undefined, recover: boolean) {
 	const running = active!;
-	$('operation-state').textContent = ['addFiles', 'addFolder', 'push', 'discover', 'pull'].includes(command)
+	$('operation-state').textContent = ['addFiles', 'addFolder', 'push', 'discover', 'pull', 'restore'].includes(command)
 		? 'Preparing file review…'
 		: 'Working…';
 	$('operation-actions').replaceChildren(stopButton());
@@ -1726,7 +1767,7 @@ async function execute(command: Command, request: CommandRequest | undefined, re
 		syncing = false;
 		closeOperation();
 		await reload();
-		if (command !== 'lock') announce('Workspace changed. Check any completed changes before continuing.');
+		if (command !== 'lock') announce('Library locked. Check any completed changes before continuing.');
 		return;
 	}
 	receipt = {
@@ -1847,6 +1888,11 @@ async function execute(command: Command, request: CommandRequest | undefined, re
 				'',
 				'git',
 			),
+		);
+		actions.prepend(
+			button('Restore files only', async () => {
+				if ((await inCurrentProject()) && view === 'project') launch('restore', undefined, running.focus);
+			}),
 		);
 		if (outcome.retryRemote)
 			actions.prepend(
@@ -1971,7 +2017,9 @@ function showQuestion(prompt: Prompt) {
 			},
 			reviewFor(settings.preferences, projectKey(workspace, active?.project ?? '')),
 			active?.focus,
-			inspection?.filtered && profile && (active?.command === 'push' || active?.command === 'pull')
+			inspection?.filtered &&
+				profile &&
+				(active?.command === 'push' || active?.command === 'pull' || active?.command === 'restore')
 				? {files: inspection.filtered, rows: inspection.rows, profile}
 				: undefined,
 		);
@@ -2093,8 +2141,7 @@ api.onProgress(event => {
 			active.messages.length = 0;
 			for (const id of ['operation-project', 'operation-prompt', 'operation-messages', 'operation-actions'])
 				$(id).replaceChildren();
-			$('operation-state').textContent =
-				active.command === 'lock' ? 'Locking library…' : 'Workspace changed. Stopping…';
+			$('operation-state').textContent = active.command === 'lock' ? 'Locking library…' : 'Library locked. Stopping…';
 		} else closeOperation();
 		render();
 		if (!listing && !syncing) void reload();
@@ -2150,6 +2197,38 @@ function connection() {
 		? 'Network connected. Git checks each remote when needed.'
 		: 'No network detected. Local files and local Git remotes remain available.';
 }
+// A single local refresh after returning from another app. Never poll in the
+// background or replace an open comparison, edited field or expanded details.
+let away: {started: number; ticket: number} | undefined;
+let focusRefresh: number | undefined;
+function canRefreshProject() {
+	return (
+		view === 'project' &&
+		!!workspace &&
+		!workspace.locked &&
+		!workspaceError &&
+		!listing &&
+		!syncing &&
+		!revoked &&
+		!document.querySelector(
+			'dialog[open], .file-details:not([hidden]), .profile-manager:not([hidden]), details[open]',
+		) &&
+		!document.activeElement?.matches('input, textarea, select, [contenteditable=true]') &&
+		!window.getSelection()?.toString()
+	);
+}
+window.addEventListener('blur', () => {
+	window.clearTimeout(focusRefresh);
+	away = canRefreshProject() ? {started: performance.now(), ticket: generation} : undefined;
+});
+window.addEventListener('focus', () => {
+	const previous = away;
+	away = undefined;
+	if (!previous || performance.now() - previous.started < 1000) return;
+	focusRefresh = window.setTimeout(() => {
+		if (generation === previous.ticket && canRefreshProject()) void openProject(project);
+	}, 200);
+});
 window.addEventListener('online', connection);
 window.addEventListener('offline', connection);
 connection();

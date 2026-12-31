@@ -1,5 +1,6 @@
 import {expect, it} from 'vitest';
-import {changeStarts, diffText, findDiffMatches, splitRows} from '../desktop/diff.js';
+import {diffText} from '../src/core/diff.js';
+import {changeStarts, findDiffMatches, splitRows} from '../desktop/diff.js';
 
 it('aligns replacements, insertions, deletions and repeated lines with their destination line numbers', () => {
 	const diff = diffText('start\nrepeat\nold\nrepeat\n', 'start\nrepeat\nnew\nextra\nrepeat\n')!;
