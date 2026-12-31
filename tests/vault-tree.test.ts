@@ -105,6 +105,14 @@ it('offers explicit base files only to the matching project, and never replaces 
 	const next = enroll(tree, 'next');
 	expect(tree.offers('app')).toEqual(['a', 'local.env']);
 	expect(tree.offers('.')).toEqual(['machine']);
+	expect(tree.offersForProjects(['.', 'app', 'ap'])).toEqual(
+		new Map([
+			['app', ['a', 'local.env']],
+			['.', ['machine']],
+		]),
+	);
+	expect(tree.offersForProjects(['.'])).toEqual(new Map([['.', ['machine']]]));
+	expect(tree.offersForProjects([]).size).toBe(0);
 	expect(tree.offers('ap')).toEqual([]);
 	expect(tree.offers('app/sub')).toEqual([]);
 	expect(tree.children(library)).toEqual([]);
@@ -115,6 +123,7 @@ it('offers explicit base files only to the matching project, and never replaces 
 	expect(await read(tree)).toBe('original');
 	expect(tree.children(library)).toEqual([{name: 'app', directory: true}]);
 	expect(tree.offers('app')).toEqual(['a']);
+	expect(tree.offersForProjects(['app'])).toEqual(new Map([['app', ['a']]]));
 	expect(tree.stat(localOnly)).toBeUndefined();
 	tree.share('join', '.', root);
 	expect(tree.offers('.')).toEqual([]);

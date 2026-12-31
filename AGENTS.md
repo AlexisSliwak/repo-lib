@@ -144,9 +144,12 @@ publish real library payload. See [README.md](README.md) for command semantics.
   visible review and require a fresh gesture for consecutive approvals.
   Share only in-flight directory checks. The source and destination of a copy
   may share a single live traversal, never one from before staging or approval.
-  A locked profile or linked change may reuse its Git index read only while the
-  index, `.git` entry and configuration are unchanged. Check paths live for each
-  file and run the complete check before publishing. Preserve the order of reviewed
+  A read-only vault walk checks the physical mount around a nested inventory
+  and the live checkout at each descent. Keep native and writer checks live.
+  A locked sync, profile or linked change may reuse a post-approval index read
+  only while the index, `.git` entry and configuration are unchanged. Read Git
+  again after pruning. Check paths live for each file and run the complete
+  profile or link check before publishing. Preserve the order of reviewed
   changes and recheck live boundaries before each write; uncommitted encrypted
   library writes inside a single SQLite transaction may stage concurrently while
   sharing only in-flight directory checks and rolling back atomically on failure. Discard stale scan

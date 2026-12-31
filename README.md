@@ -1123,7 +1123,11 @@ repo-lib profile unarchive Local
 repo-lib profile switch Shared
 ```
 
-An asterisk marks the active profile. `repo-lib profile share .env` promotes
+An asterisk marks the active profile. Listing profiles and switching to the
+already active profile check the project and storage without scanning saved
+files. Use `repo-lib status` for a file comparison.
+
+`repo-lib profile share .env` promotes
 the active override to Shared. `repo-lib profile reset .env` discards the
 override and uses the shared version. Review the stated effects before
 confirming either command. See [Environment profiles](#environment-profiles)
@@ -1430,7 +1434,7 @@ responses load without initializing the terminal UI or project workflows.
   the command and preserve that destination; earlier completed changes remain.
   Stop other writers and retry so any overwrite approval uses the current files.
 - Temporary filenames have bounded length so long payload names remain usable.
-- Before copying, `add`, `push`, and `pull` recheck the planned paths against
+- Before copying, `add`, `push`, `pull`, and `restore` recheck the planned paths against
   the current Git index. If a file or its ancestor became tracked during planning
   or approval, synchronization stops before any payload copy. Completed
   registration, Git updates, and pruning remain in place.

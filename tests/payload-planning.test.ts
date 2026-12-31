@@ -1,6 +1,7 @@
-import {existsSync} from 'node:fs';
+import {existsSync, writeFileSync} from 'node:fs';
 import {mkdir, rename, writeFile, readFile} from 'node:fs/promises';
 import path from 'node:path';
+import {setImmediate} from 'node:timers/promises';
 import {afterEach, expect, it, vi} from 'vitest';
 import {
 	addWorkflow,
@@ -26,17 +27,24 @@ const observed = vi.hoisted(() => ({
 	probes: 0,
 	leaves: 0,
 	afterRead: undefined as undefined | ((dir: string) => Promise<void>),
+	beforeOpen: undefined as undefined | ((file: string) => Promise<void>),
+	beforeStat: undefined as undefined | ((file: string) => void),
 }));
 vi.mock('node:fs/promises', async importOriginal => {
 	const actual = await importOriginal<typeof import('node:fs/promises')>();
 	return {
 		...actual,
+		open: async (...args: Parameters<typeof actual.open>) => {
+			await observed.beforeOpen?.(String(args[0]));
+			return actual.open(...args);
+		},
 		readdir: async (...args: Parameters<typeof actual.readdir>) => {
 			const entries = await actual.readdir(...args);
 			await observed.afterRead?.(String(args[0]));
 			return entries;
 		},
 		lstat: (...args: Parameters<typeof actual.lstat>) => {
+			observed.beforeStat?.(String(args[0]));
 			if (observed.mirrorAlias && args[0] === path.join(observed.mirrorAlias, 'Secret.env'))
 				args[0] = path.join(observed.mirrorAlias, 'secret.env');
 			if (observed.insensitive && args[0] === path.join(observed.insensitive, '.GIT'))
@@ -54,6 +62,8 @@ afterEach(() => {
 	observed.parent = '';
 	observed.probes = 0;
 	observed.leaves = 0;
+	observed.beforeOpen = undefined;
+	observed.beforeStat = undefined;
 	observed.afterRead = undefined;
 });
 
@@ -228,6 +238,30 @@ it('checks several projects with one index per checkout, isolates unavailable ro
 	expect(JSON.stringify(results)).not.toContain('local data');
 });
 
+it('lets one busy checkout use idle comparison slots while keeping workspace results ordered', async () => {
+	await using box = await createSandbox();
+	const {library, project} = await createProjectPair(box);
+	await registerProjects(box, ['absent', 'project']);
+	const files = Array.from({length: 9}, (_, i) => 'private-' + i);
+	for (const root of [library, project]) {
+		await Promise.all(files.map(file => writeFile(path.join(root, file), file)));
+	}
+	let running = 0;
+	let peak = 0;
+	observed.beforeOpen = async file => {
+		if (path.dirname(file) !== library) return;
+		peak = Math.max(peak, ++running);
+		await setImmediate();
+		running--;
+	};
+	const results = await inspectProjectsWorkflow(new FakeUi(), box);
+	expect(results.map(item => item.project)).toEqual(['absent', 'project']);
+	expect(results[0]?.result).toBeUndefined();
+	expect(results[1]?.result?.rows.map(row => [row.file, row.condition])).toEqual(files.map(file => [file, 'same']));
+	expect(peak).toBe(4);
+	expect(running).toBe(0);
+});
+
 it('stops a project check on cancellation and never sends later results to another workspace', async () => {
 	await using box = await createSandbox();
 	await mkdir(box.library);
@@ -278,7 +312,6 @@ it('does not publish a just-read batch after a workspace change', async () => {
 		Array.from({length: 8}, (_, i) => 'project-' + i),
 	);
 	const names: string[] = [];
-	const {writeFileSync} = await import('node:fs');
 	await expect(
 		checkProjectsWorkflow(
 			new FakeUi(),
@@ -335,27 +368,105 @@ it('rejects unknown, duplicate and stale project selections before returning any
 	expect(checked).not.toHaveBeenCalled();
 });
 
-it.each(['list', 'profile list'])('does not print a stale %s after an external profile change', async action => {
+it.each(['list', 'profile list', 'no-op switch'])(
+	'does not print a stale %s after an external profile change',
+	async action => {
+		await using box = await createSandbox();
+		const {project, library} = await createProjectPair(box);
+		await registerProjects(box, ['project']);
+		const options = box.options(project);
+		await profileWorkflow(new FakeUi({confirm: [true]}), {action: 'create', name: 'PrivateProfile'}, options);
+		const config = await loadConfig(options);
+		await writeFile(path.join(library, 'private-filename'), 'synthetic');
+		const ui = new FakeUi();
+		const changed = JSON.stringify({...config, profiles: config.profiles!.map(item => ({...item, active: false}))});
+		if (action === 'list') {
+			observed.afterRead = async dir => {
+				if (dir !== library) return;
+				observed.afterRead = undefined;
+				await writeFile(box.configPath, changed);
+			};
+		} else {
+			// Metadata commands check the active storage root without reading its contents.
+			const root = profileRoot(config, config.profiles![0]!);
+			observed.beforeStat = file => {
+				if (file !== root) return;
+				observed.beforeStat = undefined;
+				writeFileSync(box.configPath, changed);
+			};
+		}
+		await expect(
+			action === 'list'
+				? listWorkflow(ui, options)
+				: profileWorkflow(
+						ui,
+						action === 'profile list' ? {action: 'list'} : {action: 'switch', target: 'PrivateProfile'},
+						options,
+					),
+		).rejects.toThrow(/profiles changed/);
+		expect(await readFile(box.configPath, 'utf8')).toBe(changed);
+		expect(JSON.stringify(ui.messages)).not.toMatch(/private-filename|PrivateProfile/);
+	},
+);
+
+it('rejects missing active storage even when a profile command would leave every file alone', async () => {
+	await using box = await createSandbox();
+	const {project} = await createProjectPair(box);
+	await registerProjects(box, ['project']);
+	const options = box.options(project);
+	await profileWorkflow(new FakeUi({confirm: [true]}), {action: 'create', name: 'A'}, options);
+	const config = await loadConfig(box);
+	const current = profileRoot(config, config.profiles![0]!);
+	await rename(current, current + '-gone');
+	const ui = new FakeUi();
+	await expect(profileWorkflow(ui, {action: 'list'}, options)).rejects.toThrow(/missing|does not exist|unavailable/iu);
+	await expect(profileWorkflow(ui, {action: 'switch', target: 'A'}, options)).rejects.toThrow(
+		/missing|does not exist|unavailable/iu,
+	);
+	expect(ui.messages).toEqual([]);
+});
+
+it('keeps profile metadata local and reads the shared tree once per switch stage', async () => {
 	await using box = await createSandbox();
 	const {project, library} = await createProjectPair(box);
 	await registerProjects(box, ['project']);
 	const options = box.options(project);
-	await profileWorkflow(new FakeUi({confirm: [true]}), {action: 'create', name: 'PrivateProfile'}, options);
-	const config = await loadConfig(options);
-	await writeFile(path.join(library, 'private-filename'), 'synthetic');
-	const ui = new FakeUi();
+	const ui = new FakeUi({confirm: Array<boolean>(10).fill(true)});
+	const reads: string[] = [];
 	observed.afterRead = async dir => {
-		if (dir !== library) return;
-		observed.afterRead = undefined;
-		await writeFile(
-			box.configPath,
-			JSON.stringify({...config, profiles: config.profiles!.map(item => ({...item, active: false}))}),
-		);
+		if (dir.startsWith(box.library)) reads.push(dir);
 	};
-	await expect(
-		action === 'list' ? listWorkflow(ui, options) : profileWorkflow(ui, {action: 'list'}, options),
-	).rejects.toThrow(/profiles changed/);
-	expect(JSON.stringify(ui.messages)).not.toMatch(/private-filename|PrivateProfile/);
+	await profileWorkflow(ui, {action: 'create', name: 'A'}, options);
+	await profileWorkflow(ui, {action: 'create', name: 'B'}, options);
+	await profileWorkflow(ui, {action: 'rename', target: 'B', name: 'C'}, options);
+	await profileWorkflow(ui, {action: 'archive', target: 'C'}, options);
+	await profileWorkflow(ui, {action: 'unarchive', target: 'C'}, options);
+	await profileWorkflow(ui, {action: 'list'}, options);
+	await profileWorkflow(ui, {action: 'switch', target: 'A'}, options);
+	expect(reads).toEqual([]);
+	const config = await loadConfig(box);
+	const current = profileRoot(
+		config,
+		config.profiles!.find(profile => profile.active)!,
+	);
+	const other = profileRoot(
+		config,
+		config.profiles!.find(profile => !profile.active)!,
+	);
+	await writeFile(path.join(current, 'settings'), 'first');
+	await writeFile(path.join(other, 'settings'), 'second');
+	await writeFile(path.join(project, 'settings'), 'first');
+	await profileWorkflow(ui, {action: 'switch', target: 'C'}, options);
+	expect(await readFile(path.join(project, 'settings'), 'utf8')).toBe('second');
+	for (const root of [library, current, other]) expect(reads.filter(dir => dir === root)).toHaveLength(3);
+	const stale = new FakeUi();
+	stale.confirm = async () => {
+		await writeFile(path.join(library, 'appeared'), 'new');
+		return true;
+	};
+	await expect(profileWorkflow(stale, {action: 'switch', target: 'A'}, options)).rejects.toThrow(/files changed/);
+	expect(await readFile(path.join(project, 'settings'), 'utf8')).toBe('second');
+	expect((await loadConfig(box)).profiles?.find(profile => profile.active)?.name).toBe('C');
 });
 
 it('protects staged paths and their descendants on a case-insensitive checkout even with Git ignorecase disabled', async () => {

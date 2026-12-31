@@ -5,7 +5,7 @@ import {setImmediate as yieldToEventLoop} from 'node:timers/promises';
 import {replaceFileAtomic} from './atomic-file.js';
 import {drainAll, mapConcurrent, sharePending, visitConcurrent} from './concurrency.js';
 import {RepoLibError} from './errors.js';
-import {vaultFiles} from './vault-context.js';
+import {activeVault, vaultFiles} from './vault-context.js';
 import {
 	isVaultRoot,
 	libraryEntries,
@@ -591,7 +591,11 @@ async function walkWithinBoundaries(
 ): Promise<WalkResult> {
 	const resolvedRoot = path.resolve(root);
 	const reportRoot = path.resolve(relativeTo);
-	const guard = scanDirectoryGuard(reportRoot, 'payload');
+	// A read-only vault's children exist only in this session's snapshot. Check
+	// the physical mount around the walk and the checkout at every descent.
+	const session = activeVault();
+	const snapshot = session && !session.writing && session.tree === vaultFiles(resolvedRoot) ? session : undefined;
+	const guard = snapshot ? undefined : scanDirectoryGuard(reportRoot, 'payload');
 	const files: string[] = [];
 	const skipped = new Map<string, SkippedPath['reason']>();
 	const checks = concurrentChecks();
@@ -640,7 +644,7 @@ async function walkWithinBoundaries(
 	// One budget covers the whole walk. Check each directory immediately
 	// before descent, including the mirror's live ancestors.
 	const visit = async ({parent, absolute, relativePath}: Folder): Promise<Folder[]> => {
-		await guard(parent);
+		if (guard) await guard(parent);
 		const entry = await libraryStat(absolute);
 		if (!entry) throw new RepoLibError('Library directory changed during traversal.');
 		if (recordLeaf(entry, relativePath)) return [];
@@ -661,7 +665,9 @@ async function walkWithinBoundaries(
 	};
 
 	await assertSafePath(resolvedRoot, resolvedRoot, {allowRoot: true});
-	await visitConcurrent(await list(resolvedRoot), 12, visit, signal);
+	const folders = await list(resolvedRoot);
+	await visitConcurrent(folders, 12, visit, signal);
+	if (snapshot && folders.length) await snapshot.checkPublishedLocation();
 	signal?.throwIfAborted();
 	return {
 		files: sortPayloadPaths(files),

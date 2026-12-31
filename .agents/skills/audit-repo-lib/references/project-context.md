@@ -29,7 +29,10 @@ either checkout? Check rejection even if the bytes change back.
   `tests/vault-tree.test.ts` and `tests/vault-profiles.test.ts`. Compare
   private views before sharing, after one explicit join, after an update
   and after detach or cleanup. Check project boundaries, independent profile
-  overrides and restore addresses. No join replaces a private slot.
+  overrides and restore addresses. No join replaces a private slot. Check
+  grouped offers for exact projects and conflicts with existing slots. During
+  nested vault scans, change the physical mount or add a nested checkout as
+  in `tests/vault-concurrent-staging.test.ts`.
 - Run `vault verify` with a damaged or missing encrypted chunk, cancellation
   and a competing publication. Check that only the active member’s files,
   profiles and addresses contribute to totals. Assert no changes to the
@@ -359,10 +362,17 @@ file/directory conflicts. Tracked cleanup includes inactive and archived copies
 and checked approvals must stay independent. Follow cancellation and interrupted
 switch rollback through the CLI and desktop, including a newer worktree edit
 during recovery. Use `tests/profiles.test.ts` and `tests/desktop/smoke.mjs`.
+Check `tests/payload-planning.test.ts` for metadata-only commands, stale
+selection and a fresh shared layer on each side of approval. Both profile
+views may share one walk within a single stage of a switch.
 
 Desktop `discoverWorkflow` includes only new untracked non-ignored files.
 Check staged additions, known versions, stale results and nested boundaries
 in `tests/proactive-sync.test.ts`. CLI `push --all` still refreshes existing files.
+Review `tests/discovery-concurrency.test.ts` for an ignored parent with an
+indexed child, ignore exceptions and directory replacement. Check that the
+index filters candidates before `check-ignore --no-index` and that Git still
+checks each leaf.
 
 ## Pull walkthrough and acceptance route
 
@@ -436,8 +446,11 @@ Copy plans also capture source and destination file state before comparison.
 After planning and approval, all nonempty copy plans also read a fresh Git index
 before any copies begin. `tests/workflow-index-changes.test.ts` stages exact
 payload or an ancestor gitlink during approval for add/push/pull and checks that
-the entire plan stops; unrelated staging remains allowed. This check does not
-lock the index against changes during the later copy loop.
+the entire plan stops. Unrelated staging remains allowed. For preflight
+reuse, verify the index, Git entry and configuration still match the locked
+read. Change each during approval or cleanup. See
+`tests/push-pruning-index-freshness.test.ts`. Pruning requires a fresh index
+before copying. This check does not lock the index against later changes.
 `tests/workflow-changed-files.test.ts` changes either side during approval and
 creates an initially absent destination: all commands must reject the stale plan
 before starting copies. `tests/atomic-file.test.ts` covers changes during staging,
@@ -687,8 +700,10 @@ Delay output in `tests/workflow-app.test.tsx`, hold Y across confirmations,
 then approve the visible second review with Space and Y.
 
 `src/core/concurrency.ts` preserves order while bounding async work and draining
-started operations after failure/cancellation. Init scans four repositories at a
-time. `getRemotes` reads literal URLs together. For rewrites, read raw and
+started operations after failure/cancellation. Check that a workspace scan
+shares four comparison slots across projects in arrival order and allocates
+the read budget in each project's inventory order. Init scans four
+repositories at a time. `getRemotes` reads literal URLs together. For rewrites, read raw and
 expanded URLs concurrently for up to two remotes per project (at most sixteen
 simultaneous Git children across init). `runGit` waits for close after errors, including abort,
 so returning cancellation does not leave started children running during cleanup.

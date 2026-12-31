@@ -1,6 +1,6 @@
 import {setImmediate} from 'node:timers/promises';
 import {expect, it, vi} from 'vitest';
-import {drainAll, mapConcurrent, visitConcurrent} from '../src/core/concurrency.js';
+import {drainAll, limitConcurrency, mapConcurrent, visitConcurrent} from '../src/core/concurrency.js';
 
 function deferred() {
 	let resolve!: () => void;
@@ -33,6 +33,50 @@ it.each([new Error('failed'), undefined])(
 		expect(settled).toBe(true);
 	},
 );
+
+it('hands shared slots to waiting batches in order, including after failures', async () => {
+	const limited = limitConcurrency(2);
+	const gates = Array.from({length: 5}, deferred);
+	const started: number[] = [];
+	const jobs = gates.map(({promise}, i) =>
+		limited(async () => {
+			started.push(i);
+			await promise;
+			if (i === 1) throw new Error('read failed');
+			return i;
+		}),
+	);
+	expect(started).toEqual([0, 1]);
+	gates[1]!.resolve();
+	await expect(jobs[1]).rejects.toThrow('read failed');
+	expect(started).toEqual([0, 1, 2]);
+	gates[2]!.resolve();
+	await jobs[2];
+	expect(started).toEqual([0, 1, 2, 3]);
+	gates[0]!.resolve();
+	await jobs[0];
+	expect(started).toEqual([0, 1, 2, 3, 4]);
+	gates[4]!.resolve();
+	gates[3]!.resolve();
+	expect(await Promise.all(jobs.slice(3))).toEqual([3, 4]);
+	await expect(limited(async () => 5)).resolves.toBe(5);
+	expect(() => limitConcurrency(0)).toThrow(RangeError);
+});
+
+it('drains a shared slot without starting any queued or future work after cancellation', async () => {
+	const controller = new AbortController();
+	const limited = limitConcurrency(1, controller.signal);
+	const gate = deferred();
+	const queued = vi.fn(async () => 'unreachable');
+	const first = limited(() => gate.promise);
+	const waiting = [limited(queued), limited(queued)];
+	const reason = new Error('stopped');
+	controller.abort(reason);
+	gate.resolve();
+	await first;
+	for (const job of [...waiting, limited(queued)]) await expect(job).rejects.toBe(reason);
+	expect(queued).not.toHaveBeenCalled();
+});
 
 it('preserves input order with bounded work completing out of order', async () => {
 	const gates = Array.from({length: 4}, deferred);

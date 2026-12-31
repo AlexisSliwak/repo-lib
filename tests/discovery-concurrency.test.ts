@@ -75,6 +75,45 @@ it('lists sibling folders together and reports in a stable order', async () => {
 	expect(observed.paths.some(file => file.startsWith(path.join(box.worktree, 'folder-03', 'nested')))).toBe(false);
 });
 
+it('prunes ignored parents with forced tracked children and respects included descendants', async () => {
+	await using box = await createSandbox();
+	const root = box.worktree;
+	await initRepository(root);
+	await writeFile(path.join(root, '.gitignore'), 'cache/\n!cache/private\nsettings/*\n!settings/public/\n*.local\n');
+	for (const file of [
+		'cache/tracked',
+		'cache/private',
+		'settings/public/keep',
+		'settings/private/omit',
+		'src/tracked',
+	]) {
+		await mkdir(path.dirname(path.join(root, file)), {recursive: true});
+		await writeFile(path.join(root, file), 'synthetic');
+	}
+	await git(root, 'add', '-f', '.gitignore', 'cache/tracked', 'src/tracked');
+	await linkDirectory(box.root, path.join(root, 'ignored.local'));
+	await linkDirectory(box.root, path.join(root, 'shortcut'));
+	const visited = new Set<string>();
+	observed.beforeRead = async dir => {
+		visited.add(dir);
+	};
+	const links: [string, boolean][] = [];
+	const found = await getUntrackedNonIgnoredFiles({gitRoot: root}, undefined, {
+		libraryRoot: box.library,
+		isChild: () => false,
+		isTracked: file => ['tracked.txt', '.gitignore', 'cache/tracked', 'src/tracked'].includes(file),
+		onLink: (file, ignored) => links.push([file, ignored]),
+		skipped: [],
+	});
+	expect(found).toEqual(['settings/public/keep']);
+	expect(links.sort()).toEqual([
+		['ignored.local', true],
+		['shortcut', false],
+	]);
+	for (const folder of ['cache', 'settings/private', 'ignored.local', 'shortcut'])
+		expect(visited.has(path.join(root, folder))).toBe(false);
+});
+
 it('drains folder listings and starts no deeper level after cancellation', async () => {
 	await using box = await createSandbox();
 	await initRepository(box.worktree);

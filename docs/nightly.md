@@ -6,6 +6,7 @@
 - The desktop locks encrypted libraries on sleep. Unlock again on wake. Select several folders with **Add project**, right-click to show a checkout path or copy it, and zoom from **View**. Idle projects recheck locally when you return. **Backups** shows the last verified desktop backup for this workspace.
 - Run `repo-lib status --all-projects --summary --check` from any directory. Use `repo-lib diff .env` in a private terminal to review a single file. Approved text may remain in scrollback.
 
+- Discover new files faster in large Git repositories. Profile lists skip file scans, workspace checks share available comparison slots, and `vault info` finds shared files across projects in one pass.
 - Run `repo-lib status --path config --summary --check` for counts without filenames. Repeat `--path` to combine files and folders in `status` or `list`. With `--check`, differences and incomplete comparisons return exit code 3. You can still narrow the report with `--linked` or `--changed`.
 - Type words in any order to filter terminal choices. Use Ctrl+Left or Ctrl+Right to edit a path by component and Ctrl+W to remove the previous word. For back-to-back confirmations, press Space then Y to approve the next review.
 - Sort projects by **Most to review** or **Most files**. Filter and choose **Check matches** across pages. Jump to a page by number, browse folders with the keyboard and use **Back** and **Forward** to return to a search.

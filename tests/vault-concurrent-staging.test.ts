@@ -1,9 +1,10 @@
+import {mkdirSync} from 'node:fs';
 import {mkdir, readFile, rm, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {afterEach, expect, it, vi} from 'vitest';
 import {snapshot} from '../src/core/backups.js';
 import {loadConfig} from '../src/core/config.js';
-import {captureCopyState, filesEqual, maxReviewBytes} from '../src/core/filesystem.js';
+import {captureCopyState, filesEqual, maxReviewBytes, walkRegularFiles} from '../src/core/filesystem.js';
 import {getUntrackedNonIgnoredFileSet} from '../src/core/git.js';
 import {inVault} from '../src/core/vault-context.js';
 import {VaultKeyring} from '../src/core/vault-keyring.js';
@@ -161,6 +162,39 @@ it('duplicates multiple encrypted profile overrides concurrently and preserves l
 		for (const rel of sharedFiles) await writeFile(path.join(project, rel), `edit1=${rel}\n`);
 		const stillEdit1 = await inspectProjectWorkflow(ui(), options, true, {linked: true});
 		expect(stillEdit1.rows.every(row => row.condition === 'same' && !row.linkChange)).toBe(true);
+	} finally {
+		await box.cleanup();
+	}
+});
+
+it('keeps checking the checkout and the physical vault when walking a read-only virtual tree', async () => {
+	const {box, project, options, ui} = await setupEncryptedProject();
+	try {
+		const child = path.join(project, 'settings', 'child');
+		await mkdir(child, {recursive: true});
+		await writeFile(path.join(child, 'local'), 'stored');
+		await addWorkflow(ui(), ['settings'], options);
+		const config = await loadConfig(options);
+		using session = await VaultSession.open(ui(), config.libraryRoot, [], options, {kind: 'library', config});
+		await inVault(session, async () => {
+			const saved = path.join(config.libraryRoot, 'app');
+			const walk = () => walkRegularFiles(saved, {mirrorRoot: project});
+			expect((await walk()).files).toEqual(['settings/child/local']);
+			await mkdir(path.join(child, '.git'));
+			expect((await walk()).skipped).toContainEqual({relativePath: 'settings/child', reason: 'nested-project'});
+			await rm(path.join(child, '.git'), {recursive: true});
+			const children = session.tree.children.bind(session.tree);
+			const listing = vi.spyOn(session.tree, 'children').mockImplementation(directory => {
+				const entries = children(directory);
+				if (directory === path.join(saved, 'settings', 'child')) mkdirSync(path.join(config.libraryRoot, '.git'));
+				return entries;
+			});
+			try {
+				await expect(walk()).rejects.toThrow(/library folder|Git project|checkout/u);
+			} finally {
+				listing.mockRestore();
+			}
+		});
 	} finally {
 		await box.cleanup();
 	}

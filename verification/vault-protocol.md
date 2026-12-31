@@ -228,7 +228,14 @@ project, profile and reviewed files. A [session](../src/core/vault-session.ts)
 holds one expected sealed manifest, a copy of the unlocked key and an
 operation-local logical tree. An [async context](../src/core/vault-context.ts)
 routes [logical file operations](../src/core/vault-io.ts) to that tree. Physical
-checks still inspect the actual directories. A comparison opened later must
+checks still inspect the actual directories. A nested read-only inventory
+checks the physical mount on entry and verifies the database location again
+on exit. Only virtual children come from the session snapshot. The checkout
+is checked at each descent. Native scans and writers keep their live path
+checks. [Vault traversal tests](../tests/vault-concurrent-staging.test.ts)
+exercise a new nested checkout and a changed physical root.
+
+A comparison opened later must
 match the original revision, selection and key generation. It cannot approve
 a write. A revoked key can finish verification or rollback of an already
 started, writer-owned profile switch only.

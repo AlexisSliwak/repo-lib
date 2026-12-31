@@ -7,6 +7,28 @@ export async function drainAll<T extends readonly unknown[]>(operations: {[K in 
 	}) as unknown as T;
 }
 
+/** Share a bounded number of slots across ordered batches. Hand off in arrival
+ * order so an individual batch still starts its comparisons in input order. */
+export function limitConcurrency(limit: number, signal?: AbortSignal) {
+	if (!Number.isSafeInteger(limit) || limit <= 0)
+		throw new RangeError('Concurrency limit must be a positive safe integer');
+	const waiting: (() => void)[] = [];
+	let free = limit;
+	return async <T>(operation: () => Promise<T>) => {
+		signal?.throwIfAborted();
+		if (free) free--;
+		else await new Promise<void>(ready => waiting.push(ready));
+		try {
+			signal?.throwIfAborted();
+			return await operation();
+		} finally {
+			const next = waiting.shift();
+			if (next) next();
+			else free++;
+		}
+	};
+}
+
 /** Keep input order, stop scheduling on failure, and drain work already started. */
 export async function mapConcurrent<T, R>(
 	items: readonly T[],

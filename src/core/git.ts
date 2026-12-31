@@ -580,17 +580,7 @@ export async function getUntrackedNonIgnoredFiles(
 		};
 		// Inspect one level at a time. Merge it in order, before Git filters the next.
 		const listings = await mapConcurrent(directories, METADATA_CONCURRENCY, list, signal);
-		// A directory can be replaced during readdir or while a sibling is busy.
-		// Check again before passing any of its children to Git.
-		const guard = scanDirectoryGuard(root.gitRoot, 'payload');
-		await mapConcurrent(
-			directories,
-			METADATA_CONCURRENCY,
-			async (directory, index) => {
-				if (listings[index]?.length) await guard(path.join(root.gitRoot, fromPortablePath(directory)));
-			},
-			signal,
-		);
+		const parents: string[] = [];
 		for (const [index, directory] of directories.entries()) {
 			signal?.throwIfAborted();
 			const entries = listings[index];
@@ -598,6 +588,7 @@ export async function getUntrackedNonIgnoredFiles(
 				scope?.skipped.push(`${directory} (nested-project)`);
 				continue;
 			}
+			const before = next.length + leaves.length;
 			for (const entry of entries) {
 				const name = decodePathBytes(entry.name);
 				const relative = directory ? directory + '/' + name : name;
@@ -612,9 +603,15 @@ export async function getUntrackedNonIgnoredFiles(
 				} else if (entry.isDirectory()) next.push('./' + relative);
 				else leaves.push(relative);
 			}
+			if (next.length + leaves.length > before) parents.push(path.join(root.gitRoot, fromPortablePath(directory)));
 		}
+		// A directory can be replaced during readdir or while a sibling is busy.
+		// Recheck every parent contributing a path before passing its children to Git.
+		await mapConcurrent(parents, METADATA_CONCURRENCY, scanDirectoryGuard(root.gitRoot, 'payload'), signal);
 		if (next.length === 0) break;
-		const result = await readGitIndex(root, ['check-ignore', '-z', '--stdin'], {
+		// The index already excluded tracked names and gitlinks. Ask Git only
+		// about ignore rules here. The final ls-files still checks every leaf.
+		const result = await readGitIndex(root, ['check-ignore', '--no-index', '-z', '--stdin'], {
 			signal,
 			input: Buffer.from(next.join('\0') + '\0'),
 			allowExitCodes: [0, 1],
@@ -1298,7 +1295,9 @@ export async function getGitlinkPaths(
 	const nextMode = Buffer.from('\x00160000 ');
 	const mode = nextMode.subarray(1);
 	for (let offset = 0; offset < records.length;) {
-		const link = records.subarray(offset, offset + mode.length).equals(mode);
+		// Only 160000 has a '6' here. Avoid making a Buffer view for every
+		// ordinary file in a combined boundary and membership read.
+		const link = records[offset + 1] === mode[1] && records.subarray(offset, offset + mode.length).equals(mode);
 		if (!tracked && !link) {
 			const next = records.indexOf(nextMode, offset);
 			if (next < 0) break;

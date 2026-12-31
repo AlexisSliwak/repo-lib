@@ -3,7 +3,7 @@ import type {ProjectProfile, RepoLibConfig} from './config.js';
 import type {ProjectContext} from './projects.js';
 import {drainAll} from './concurrency.js';
 import {RepoLibError} from './errors.js';
-import {checkedPath, walkRegularFiles, type DirectoryChecks, type SkippedPath} from './filesystem.js';
+import {checkedPath, walkRegularFiles, type DirectoryChecks, type SkippedPath, type WalkResult} from './filesystem.js';
 import {PROFILE_DIRECTORY, fromPortablePath, payloadPathIdentity, sortPayloadPaths} from './path-policy.js';
 
 export const SHARED = 'Shared';
@@ -63,37 +63,59 @@ export interface Inventory {
 	view: ProfileView;
 }
 
-export async function inventory(
+export function inventory(config: RepoLibConfig, context: ProjectContext, signal?: AbortSignal, selected?: string) {
+	const read = readLayers(config, context, signal);
+	return read(selected);
+}
+
+/** Both views describe one observation. Never reuse the walk across an approval or a write. */
+export function switchInventories(
 	config: RepoLibConfig,
 	context: ProjectContext,
+	target: ProjectProfile | undefined,
 	signal?: AbortSignal,
-	selected?: string,
-): Promise<Inventory> {
-	const layers = libraryLayers(config, context);
-	const shared = layers[0]!;
-	const active = layers.find(
-		layer => layer.profile && (selected === undefined ? layer.profile.active : layer.profile.id === selected),
-	);
+) {
+	const read = readLayers(config, context, signal);
+	return drainAll([read(), read(target?.id ?? '')]);
+}
+
+function readLayers(config: RepoLibConfig, context: ProjectContext, signal?: AbortSignal) {
+	const shared = {root: context.libraryPath};
+	const profiles = projectProfiles(config, context.relativePath);
+	const walk = async (layer: LibraryLayer) => {
+		await assertLayer(config, layer);
+		return walkRegularFiles(
+			layer.root,
+			{excludedRoots: layerExclusions(context, layer.root), mirrorRoot: context.worktreePath},
+			signal,
+		);
+	};
+	const common = walk(shared);
+	return async (selected?: string) => {
+		const profile = profiles.find(item => (selected === undefined ? item.active : item.id === selected));
+		const active = profile && {root: profileRoot(config, profile), profile};
+		const walked = active ? await drainAll([common, walk(active)]) : [await common];
+		return inventoryView(profiles, shared, active, walked, signal);
+	};
+}
+
+function inventoryView(
+	profiles: ProjectProfile[],
+	shared: LibraryLayer,
+	active: LibraryLayer | undefined,
+	walked: WalkResult[],
+	signal?: AbortSignal,
+): Inventory {
 	const owners = new Map<string, LibraryLayer>();
 	const paths = new Map<string, string>();
 	const skipped: SkippedPath[] = [];
 	const view: ProfileView = {
 		current: active?.profile?.name ?? SHARED,
-		profiles: projectProfiles(config, context.relativePath),
+		profiles,
 		overrides: [],
 		shared: [],
 	};
 	const selectedLayers = active ? [shared, active] : [shared];
-	const walked = await drainAll(
-		selectedLayers.map(async layer => {
-			await assertLayer(config, layer);
-			return walkRegularFiles(
-				layer.root,
-				{excludedRoots: layerExclusions(context, layer.root), mirrorRoot: context.worktreePath},
-				signal,
-			);
-		}),
-	);
 	for (const [index, layer] of selectedLayers.entries()) {
 		const result = walked[index]!;
 		if (layer.profile) {

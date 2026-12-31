@@ -551,13 +551,22 @@ export class VaultTree implements VaultFiles {
 		this.dirty = true;
 	}
 	offers(project: string) {
-		const offered = new Set<string>();
-		for (const m of this.members)
-			for (const file of m.entries.values()) {
-				if (file.sharedProject === project && !this.files.has(key(file.path)))
-					offered.add(project === '.' ? file.path : file.path.slice(project.length + 1));
+		return this.offersForProjects([project]).get(project) ?? [];
+	}
+	offersForProjects(projects: readonly string[]) {
+		const selected = new Set(projects);
+		const offered = new Map<string, Set<string>>();
+		for (const member of this.members)
+			for (const file of member.entries.values()) {
+				const project = file.sharedProject;
+				if (project === undefined || !selected.has(project) || this.files.has(key(file.path))) continue;
+				let paths = offered.get(project);
+				if (!paths) offered.set(project, (paths = new Set()));
+				paths.add(project === '.' ? file.path : file.path.slice(project.length + 1));
 			}
-		return sortPayloadPaths([...offered]);
+		const result = new Map<string, string[]>();
+		for (const [project, paths] of offered) result.set(project, sortPayloadPaths([...paths]));
+		return result;
 	}
 	share(action: 'share' | 'join' | 'detach', project: string, target: string) {
 		this.storage.requireWriter();
