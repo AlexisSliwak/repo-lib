@@ -218,7 +218,10 @@ it('distinguishes the exact branch remote, its first fetch URL and each matching
 	const primary = 'https://example.invalid/source.git';
 	const mirror = 'https://example.invalid/mirror.git';
 	await git(project, 'remote', 'add', 'team', mirror);
-	await git(project, 'remote', 'add', 'team/review', primary);
+	// Git 2.56+ rejects `remote add` when another remote shares a slash prefix,
+	// while existing repositories can still carry both entries in .git/config.
+	await git(project, 'config', 'remote.team/review.url', primary);
+	await git(project, 'config', 'remote.team/review.fetch', '+refs/heads/*:refs/remotes/team/review/*');
 	await git(project, 'config', '--add', 'remote.team/review.url', mirror);
 	await git(project, 'config', 'branch.main.remote', 'team/review');
 	await git(project, 'config', 'branch.main.merge', 'refs/heads/main');

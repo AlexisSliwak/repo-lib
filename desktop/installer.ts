@@ -12,6 +12,7 @@ import {
 	checkedPath,
 	fileState,
 	hasGitProjectBoundary,
+	METADATA_CONCURRENCY,
 	readCapturedBytes,
 	sameFileState,
 	type FileState,
@@ -91,16 +92,39 @@ const changed = () =>
 // Include the Electron runtime and every staged resource. Bundle symlinks have
 // their own identity and must never lead the walk outside the new installation.
 async function installationStamp(root: string) {
-	const hash = createHash('sha256');
-	async function visit(name: string) {
-		const file = await lstat(name, {bigint: true});
-		const {dev, ino, mode, size, mtimeNs, ctimeNs} = file;
-		hash.update(JSON.stringify([name, ...[dev, ino, mode, size, mtimeNs, ctimeNs].map(String)]));
-		if (file.isDirectory()) {
-			for (const child of (await readdir(name)).sort()) await visit(path.join(name, child));
-		}
+	interface StampNode {
+		record: string;
+		children?: StampNode[];
 	}
-	await visit(root);
+	let active = 0;
+	const waiting: Array<() => void> = [];
+	const withSlot = async <T>(operation: () => Promise<T>): Promise<T> => {
+		if (active >= METADATA_CONCURRENCY) await new Promise<void>(resolve => waiting.push(resolve));
+		active++;
+		try {
+			return await operation();
+		} finally {
+			active--;
+			waiting.shift()?.();
+		}
+	};
+	async function collect(name: string): Promise<StampNode> {
+		const {record, childNames} = await withSlot(async () => {
+			const file = await lstat(name, {bigint: true});
+			const {dev, ino, mode, size, mtimeNs, ctimeNs} = file;
+			const record = JSON.stringify([name, ...[dev, ino, mode, size, mtimeNs, ctimeNs].map(String)]);
+			return {record, childNames: file.isDirectory() ? (await readdir(name)).sort() : undefined};
+		});
+		if (!childNames) return {record};
+		const children = await Promise.all(childNames.map(child => collect(path.join(name, child))));
+		return {record, children};
+	}
+	const hash = createHash('sha256');
+	function digest(node: StampNode) {
+		hash.update(node.record);
+		if (node.children) for (const child of node.children) digest(child);
+	}
+	digest(await collect(root));
 	return hash.digest('hex');
 }
 

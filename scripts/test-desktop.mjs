@@ -19,7 +19,10 @@ try {
 	const env = {
 		...Object.fromEntries(
 			Object.entries(process.env).filter(
-				([key]) => !key.toUpperCase().startsWith('GIT_') && key.toUpperCase() !== 'REPO_LIB_KEY_FILE',
+				([key]) =>
+					!key.toUpperCase().startsWith('GIT_') &&
+					key.toUpperCase() !== 'REPO_LIB_KEY_FILE' &&
+					key.toUpperCase() !== 'ELECTRON_RUN_AS_NODE',
 			),
 		),
 		GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',

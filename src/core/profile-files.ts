@@ -2,13 +2,15 @@ import path from 'node:path';
 import {finishWorktreeWrite} from './vault-context.js';
 import {libraryRemove} from './vault-io.js';
 import {RepoLibError, errorMessage} from './errors.js';
-import {mapConcurrent} from './concurrency.js';
+import {drainAll, mapConcurrent} from './concurrency.js';
 import {
 	copyFileAtomic,
 	filesEqual,
 	METADATA_CONCURRENCY,
 	payloadInspector,
 	sameFileState,
+	traversalChecks,
+	type DirectoryChecks,
 	type FileState,
 } from './filesystem.js';
 import {fromPortablePath} from './path-policy.js';
@@ -66,20 +68,29 @@ export async function writeProfileFile(
 	before: ProfileFile,
 	after?: ProfileFile,
 	signal?: AbortSignal,
+	beforeCopy?: (checks: DirectoryChecks) => Promise<void>,
 ) {
 	signal?.throwIfAborted();
 	if (after) {
-		if (!after.state) throw new RepoLibError(`The saved version of “${after.file}” is missing.`);
+		if (!after.state) {
+			if (beforeCopy) await beforeCopy(traversalChecks());
+			throw new RepoLibError(`The saved version of “${after.file}” is missing.`);
+		}
 		await copyFileAtomic(
 			after.path,
 			before.path,
 			before.root,
 			{source: after.state, destination: before.state},
 			after.root,
-			{libraryRoot, signal},
+			{libraryRoot, signal, ...(beforeCopy && {beforeCopy})},
 		);
 	} else {
-		await verifyProfileFile(before);
+		const checks = beforeCopy ? traversalChecks() : undefined;
+		if (beforeCopy) {
+			await drainAll([beforeCopy(checks!), verifyProfileFile(before, payloadInspector(checks!))]);
+		} else {
+			await verifyProfileFile(before);
+		}
 		signal?.throwIfAborted();
 		if (before.state) await libraryRemove(before.path);
 	}
@@ -90,7 +101,7 @@ export async function writeProfileFile(
 export async function applyProfileSwitch(
 	libraryRoot: string,
 	changes: readonly ProfileWrite[],
-	check: (file: string, recovering: boolean) => Promise<void>,
+	check: (file: string, recovering: boolean, checks?: DirectoryChecks) => Promise<unknown>,
 	commit: () => Promise<void>,
 	signal?: AbortSignal,
 ) {
@@ -99,11 +110,17 @@ export async function applyProfileSwitch(
 	try {
 		for (const {before, after, previous} of changes) {
 			signal?.throwIfAborted();
-			await check(before.file, false);
-			if (before.state && !previous?.state) throw new RepoLibError(`No recoverable copy for “${before.file}”.`);
-			if (previous) await verifyProfileFile(previous);
-			signal?.throwIfAborted();
-			await writeProfileFile(libraryRoot, before, after, signal);
+			await writeProfileFile(libraryRoot, before, after, signal, async checks => {
+				if (before.state && !previous?.state) {
+					await check(before.file, false, checks);
+					throw new RepoLibError(`No recoverable copy for “${before.file}”.`);
+				}
+				await drainAll([
+					check(before.file, false, checks),
+					...(previous ? [verifyProfileFile(previous, payloadInspector(checks))] : []),
+				]);
+				signal?.throwIfAborted();
+			});
 			publishing = before.file;
 			const snapshot = await inspectProfileFile(before.root, before.file);
 			if (after ? !(await finishWorktreeWrite(() => matches(snapshot, after))) : snapshot.state)

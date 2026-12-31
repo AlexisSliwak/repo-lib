@@ -74,6 +74,15 @@ it.each(['already cancelled', 'status', 'config', 'remote', 'ls-remote'])(
 		try {
 			await initRepository(sandbox.worktree);
 			const remote = await publishToBareRemote(sandbox, sandbox.worktree);
+			if (phase === 'remote') {
+				// Trigger git remote URL expansion so cancellation in that fallback path stays covered.
+				await git(
+					sandbox.worktree,
+					'config',
+					'url.https://example.invalid/unused.insteadOf',
+					'https://example.invalid/other',
+				);
+			}
 			const head = await git(sandbox.worktree, 'rev-parse', 'HEAD');
 			observed.controller = new AbortController();
 			observed.stopCommand = phase;

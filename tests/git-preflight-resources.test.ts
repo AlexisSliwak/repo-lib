@@ -1,7 +1,7 @@
 import {appendFile, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {afterEach, expect, it, vi} from 'vitest';
-import {inspectPullPreflight} from '../src/core/git.js';
+import {assertPullSnapshot, inspectPullPreflight} from '../src/core/git.js';
 import {createSandbox, git, initRepository} from './helpers.js';
 
 const measured = vi.hoisted(() => ({commands: [] as string[][], active: 0}));
@@ -105,4 +105,27 @@ it('reads the selected remote freshly on each preflight and still prioritizes tr
 	} finally {
 		await sandbox.cleanup();
 	}
+});
+
+it('checks the commit with its source, and skips both for a dirty checkout', async () => {
+	await using box = await fixture();
+	const url = 'https://example.invalid/selected.git';
+	const snapshot = await inspectPullPreflight(box.worktree, url);
+	const head = await git(box.worktree, 'rev-parse', 'HEAD');
+	await expect(assertPullSnapshot(snapshot, head)).resolves.toBeUndefined();
+	await git(box.worktree, 'commit', '--allow-empty', '-m', 'later');
+	await expect(assertPullSnapshot(snapshot, head)).rejects.toThrow(/commit or upstream changed/u);
+	await writeFile(path.join(box.worktree, 'tracked.txt'), 'dirty');
+	measured.commands = [];
+	await expect(assertPullSnapshot(snapshot, head)).rejects.toMatchObject({reason: 'dirty-worktree'});
+	expect(measured.commands.some(args => args[0] === 'ls-remote' || args.includes('HEAD^{commit}'))).toBe(false);
+});
+
+it('reports a different remote before problems with its transport address', async () => {
+	await using box = await fixture();
+	// Git would also rewrite this address. The changed remote is the useful explanation.
+	await git(box.worktree, 'config', 'url.https://example.invalid/other.insteadOf', 'https://example.invalid/wanted');
+	await expect(inspectPullPreflight(box.worktree, 'https://example.invalid/wanted.git')).rejects.toThrow(
+		/does not match remote-repo\.txt/u,
+	);
 });

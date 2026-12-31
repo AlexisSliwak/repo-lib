@@ -121,8 +121,14 @@ publish real library payload. See [README.md](README.md) for command semantics.
   Keep range selection within a group and page. Never bulk-select a linked
   overwrite that requires individual approval. Gate terminal answers on the
   visible review and require a fresh gesture for consecutive approvals.
-  Share only in-flight directory checks. Preserve the order of reviewed
-  changes and recheck live boundaries before each write. Discard stale scan
+  Share only in-flight directory checks. The source and destination of a copy
+  may share a single live traversal, never one from before staging or approval.
+  A locked profile or linked change may reuse its Git index read only while the
+  index, `.git` entry and configuration are unchanged. Check paths live for each
+  file and run the complete check before publishing. Preserve the order of reviewed
+  changes and recheck live boundaries before each write; uncommitted encrypted
+  library writes inside a single SQLite transaction may stage concurrently while
+  sharing only in-flight directory checks and rolling back atomically on failure. Discard stale scan
   results and search keys when the workspace or profile changes. A reused
   profile name must not restore another profile’s search or draft.
 - Keep desktop preferences separate from workspace data. Reset must preserve

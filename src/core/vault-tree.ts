@@ -2,10 +2,11 @@ import path from 'node:path';
 import type {RepoLibConfig, VaultBinding} from './config.js';
 import {RepoLibError} from './errors.js';
 import {
+	containsPath,
 	fromPortablePath,
-	isPathInside,
 	isWellFormedUnicode,
 	payloadPathIdentity,
+	resolvedPath,
 	rootsOverlap,
 	sortPayloadPaths,
 	toPortablePath,
@@ -131,6 +132,7 @@ const key = payloadPathIdentity;
  * detach and cleanup never write to a peer's private slot. */
 export class VaultTree implements VaultFiles {
 	readonly root: string;
+	readonly rootIdentity: string;
 	private readonly members: Member[] = [];
 	private member: Member | undefined;
 	private directories = new Map<string, Map<string, Entry>>();
@@ -139,6 +141,7 @@ export class VaultTree implements VaultFiles {
 	private membershipRevision = 0;
 	constructor(private readonly storage: Payload) {
 		this.root = storage.root;
+		this.rootIdentity = key(resolvedPath(this.root));
 	}
 	get changed() {
 		return this.dirty;
@@ -320,8 +323,14 @@ export class VaultTree implements VaultFiles {
 		return member.id;
 	}
 	private relative(target: string) {
-		if (!isPathInside(this.root, target, {allowEqual: true})) throw damagedVault();
-		return toPortablePath(path.relative(this.root, target));
+		const resolved = resolvedPath(target);
+		if (!containsPath(this.rootIdentity, key(resolved))) throw damagedVault();
+		// A root spelled the same way needs no component comparison.
+		return toPortablePath(
+			resolved.startsWith(this.root + path.sep)
+				? resolved.slice(this.root.length + 1)
+				: path.relative(this.root, resolved),
+		);
 	}
 	private requireDirectory(file: string) {
 		if (!file) return '';

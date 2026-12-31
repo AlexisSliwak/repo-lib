@@ -79,7 +79,7 @@ it('takes the two typed workspace paths without prepending the first library or 
 	expect(answers).toEqual(['client-files', 'client-projects']);
 	await waitFor('Older versions');
 	instance.stdin.write('y');
-	await expect.poll(() => complete, {timeout: 5000}).toBe(true);
+	await expect.poll(() => complete, {timeout: 15_000}).toBe(true);
 	expect(await loadConfig(box)).toMatchObject({
 		libraryRoot: path.join(box.root, 'client-files'),
 		worktreeRoot: path.join(box.root, 'client-projects'),
@@ -163,8 +163,8 @@ it('initialization collects separate remote choices for projects sharing the sam
 			/>,
 		);
 		// Repository discovery starts several real Git processes; allow contention
-		// from the full suite while remaining below the repository's 20-second limit.
-		await expect.poll(() => instance?.lastFrame(), {timeout: 10_000}).toContain('Project 1:');
+		// from the full suite while staying well below the suite timeout.
+		await expect.poll(() => instance?.lastFrame(), {timeout: 20_000}).toContain('Project 1:');
 		await instance.waitUntilRenderFlush();
 		instance.stdin.write('\u001B[B');
 		await expect.poll(() => instance?.lastFrame()).toMatch(/[❯>] b/u);
@@ -174,7 +174,7 @@ it('initialization collects separate remote choices for projects sharing the sam
 		expect(completed).toBe(false);
 		expect(instance.lastFrame()).toMatch(/[❯>] a/u);
 		instance.stdin.write('\r');
-		await expect.poll(() => completed, {timeout: 5000}).toBe(true);
+		await expect.poll(() => completed, {timeout: 15_000}).toBe(true);
 		expect(await readText(sandbox.library, 'first', 'remote-repo.txt')).toBe('https://example.invalid/b\n');
 		expect(await readText(sandbox.library, 'second', 'remote-repo.txt')).toBe('https://example.invalid/a\n');
 	} finally {

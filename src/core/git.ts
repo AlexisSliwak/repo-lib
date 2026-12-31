@@ -12,16 +12,18 @@ import {
 	sortPayloadPaths,
 } from './path-policy.js';
 import {
-	assertSafePath,
 	caseInsensitiveCheckout,
+	concurrentChecks,
 	crossesNestedGitWorktree,
 	getPathType,
 	hasGitProjectBoundary,
+	inspectSafePath,
 	isGitAdministrativeDirectory,
+	METADATA_CONCURRENCY,
 	scanDirectoryGuard,
 } from './filesystem.js';
 import {validateRemoteUrl} from './remote-url.js';
-import {drainAll, mapConcurrent} from './concurrency.js';
+import {drainAll, mapConcurrent, visitConcurrent} from './concurrency.js';
 
 const DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 
@@ -364,12 +366,12 @@ export async function discoverGitRepositories(searchRoot: string, signal?: Abort
 	const guard = scanDirectoryGuard(canonicalSearchRoot, 'projects');
 	const repositories: string[] = [];
 
-	const visit = async (directory: string, budget: number): Promise<void> => {
+	const visit = async (directory: string): Promise<string[]> => {
 		signal?.throwIfAborted();
 		// Directory entries may have been replaced while a sibling was scanned.
 		if (directory !== canonicalSearchRoot) await guard(path.dirname(directory));
-		if ((await getPathType(directory)) !== 'directory') return;
-		if (await isGitAdministrativeDirectory(directory)) return;
+		if ((await getPathType(directory)) !== 'directory') return [];
+		if (await isGitAdministrativeDirectory(directory)) return [];
 		const children: string[] = [];
 		let marker = false;
 		for (const entry of await readdir(directory, {withFileTypes: true, encoding: 'buffer'})) {
@@ -383,12 +385,10 @@ export async function discoverGitRepositories(searchRoot: string, signal?: Abort
 			await guard(directory);
 			if (await isGitWorkTree(directory, signal)) repositories.push(await canonicalDirectory(directory));
 		}
-		if (!children.length) return;
-		const share = Math.max(1, Math.floor(budget / children.length));
-		await mapConcurrent(children, budget, child => visit(child, share), signal);
+		return children;
 	};
 
-	await visit(canonicalSearchRoot, 4);
+	await visitConcurrent([canonicalSearchRoot], 4, visit, signal);
 	signal?.throwIfAborted();
 	return [...new Set(repositories)].sort((left, right) => left.localeCompare(right));
 }
@@ -400,22 +400,20 @@ export async function discoverGitRepositories(searchRoot: string, signal?: Abort
 export async function getRemotes(repoRoot: GitLocation, signal?: AbortSignal): Promise<GitRemote[]> {
 	const root = await resolveGitLocation(repoRoot, signal);
 	signal?.throwIfAborted();
-	const namesResult = await runGit(root, ['remote'], {signal});
+	// One NUL-delimited read covers literal URLs. Let Git resolve any insteadOf
+	// rules or legacy remotes rather than trying to reproduce its rewrite logic.
+	const [namesResult, result] = await drainAll([
+		runGit(root, ['remote'], {signal}),
+		runGit(root, ['config', '--null', '--get-regexp', '^(remote\\..+\\.url|url\\..*\\.insteadof)$'], {
+			allowExitCodes: [0, 1],
+			signal,
+		}),
+	]);
 	const names = pathOutput(namesResult)
 		.split(/\r?\n/u)
 		.filter(Boolean)
 		.sort((left, right) => left.localeCompare(right));
 	if (!names.length) return [];
-	// One NUL-delimited read covers literal URLs. Let Git resolve any insteadOf
-	// rules or legacy remotes rather than trying to reproduce its rewrite logic.
-	const result = await runGit(
-		root,
-		['config', '--null', '--get-regexp', '^(remote\\..+\\.url|url\\..*\\.insteadof)$'],
-		{
-			allowExitCodes: [0, 1],
-			signal,
-		},
-	);
 	signal?.throwIfAborted();
 	const literal = new Map<string, GitRemote[]>();
 	for (const record of nulDelimited(result.stdout)) {
@@ -505,26 +503,32 @@ export async function getTrackedFileSet(repoRoot: GitLocation, signal?: AbortSig
 /** Keep literal path arguments below Windows process command-line limits. */
 export async function getUntrackedNonIgnoredFileSet(root: GitLocation, files: readonly string[], signal?: AbortSignal) {
 	const found = new Set<string>();
-	const query = async (batch: string[]) => {
-		const result = await readGitIndex(
-			root,
-			['--literal-pathspecs', 'ls-files', '--others', '--exclude-standard', '-z', '--', ...batch],
-			{signal},
-		);
-		for (const file of nulDelimited(result.stdout)) found.add(file);
-	};
+	const batches: string[][] = [];
 	let batch: string[] = [];
 	let length = 0;
 	for (const name of files) {
 		if (batch.length && length + name.length * 2 > 24_000) {
-			await query(batch);
+			batches.push(batch);
 			batch = [];
 			length = 0;
 		}
 		batch.push(name);
 		length += name.length * 2 + 4;
 	}
-	if (batch.length) await query(batch);
+	if (batch.length) batches.push(batch);
+	await mapConcurrent(
+		batches,
+		4,
+		async items => {
+			const result = await readGitIndex(
+				root,
+				['--literal-pathspecs', 'ls-files', '--others', '--exclude-standard', '-z', '--', ...items],
+				{signal},
+			);
+			for (const file of nulDelimited(result.stdout)) found.add(file);
+		},
+		signal,
+	);
 	return found;
 }
 
@@ -550,24 +554,51 @@ export async function getUntrackedNonIgnoredFiles(
 	while (directories.length) {
 		const next: string[] = [];
 		const links = new Set<string>();
-		for (const directory of directories) {
+		const checks = concurrentChecks();
+		const list = async (directory: string) => {
 			signal?.throwIfAborted();
 			const absolute = path.join(root.gitRoot, fromPortablePath(directory));
-			if (
-				directory &&
-				(scope?.isChild(absolute) ||
-					(await crossesNestedGitWorktree(root.gitRoot, absolute)) ||
-					(scope &&
-						(await crossesNestedGitWorktree(
+			if (directory && scope?.isChild(absolute)) return undefined;
+			const [worktree, mirrorNested] = await drainAll([
+				inspectSafePath(root.gitRoot, absolute, {
+					allowRoot: true,
+					allowMissing: false,
+					rejectNested: Boolean(directory),
+					checks,
+				}),
+				directory && scope
+					? crossesNestedGitWorktree(
 							scope.libraryRoot,
 							path.join(scope.libraryRoot, fromPortablePath(directory)),
-						))))
-			) {
+							undefined,
+							checks,
+						)
+					: Promise.resolve(false),
+			]);
+			if (worktree.skipped || mirrorNested) return undefined;
+			return readdir(absolute, {withFileTypes: true, encoding: 'buffer'});
+		};
+		// Inspect one level at a time. Merge it in order, before Git filters the next.
+		const listings = await mapConcurrent(directories, METADATA_CONCURRENCY, list, signal);
+		// A directory can be replaced during readdir or while a sibling is busy.
+		// Check again before passing any of its children to Git.
+		const guard = scanDirectoryGuard(root.gitRoot, 'payload');
+		await mapConcurrent(
+			directories,
+			METADATA_CONCURRENCY,
+			async (directory, index) => {
+				if (listings[index]?.length) await guard(path.join(root.gitRoot, fromPortablePath(directory)));
+			},
+			signal,
+		);
+		for (const [index, directory] of directories.entries()) {
+			signal?.throwIfAborted();
+			const entries = listings[index];
+			if (!entries) {
 				scope?.skipped.push(`${directory} (nested-project)`);
 				continue;
 			}
-			await assertSafePath(root.gitRoot, absolute, {allowRoot: true, allowMissing: false});
-			for (const entry of await readdir(absolute, {withFileTypes: true, encoding: 'buffer'})) {
+			for (const entry of entries) {
 				const name = decodePathBytes(entry.name);
 				const relative = directory ? directory + '/' + name : name;
 				if (isReservedPayloadPath(name) || isTracked(relative)) continue;
@@ -684,6 +715,124 @@ export async function localBranchDistance(
 	}
 }
 
+/** Read tracked cleanliness, branch, upstream, and HEAD OID in one local Git call. */
+async function readPullWorktreeStatus(root: SelectedWorktree, signal?: AbortSignal) {
+	let result: GitCommandResult;
+	try {
+		result = await readGitIndex(
+			root,
+			['status', '--porcelain=v2', '--branch', '--untracked-files=no', '--ignore-submodules=untracked', '-z'],
+			{signal},
+		);
+	} catch {
+		signal?.throwIfAborted();
+		throw new PullPreflightError('unavailable-worktree', 'Git could not check tracked changes using local data.');
+	}
+	let oid: string | undefined;
+	let headLabel: string | undefined;
+	let upstreamLabel: string | undefined;
+	let hasAb = false;
+	let isClean = true;
+	for (const record of nulDelimited(result.stdout)) {
+		if (!record.startsWith('# ')) {
+			isClean = false;
+			break;
+		}
+		if (record.startsWith('# branch.oid ')) oid = record.slice('# branch.oid '.length);
+		else if (record.startsWith('# branch.head ')) headLabel = record.slice('# branch.head '.length);
+		else if (record.startsWith('# branch.upstream ')) upstreamLabel = record.slice('# branch.upstream '.length);
+		else if (record.startsWith('# branch.ab ')) hasAb = true;
+	}
+	if (!isClean) return {isClean: false, head: '', branch: undefined, upstream: undefined};
+	// Git prints platform-specific null labels for symbolic HEADs outside
+	// refs/heads. Parenthesized labels can also be real branch names.
+	const branch = !headLabel || headLabel.startsWith('(') ? await getCurrentBranch(root, signal) : headLabel;
+	const upstream = upstreamLabel === undefined ? undefined : hasAb ? upstreamLabel : await getUpstream(root, signal);
+	const head = oid && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(oid) ? oid : '';
+	return {isClean: true, head, branch, upstream};
+}
+
+async function readBranchConfig(root: SelectedWorktree, branch: string, signal?: AbortSignal, checkRemotes = false) {
+	const remoteConfig: string[] = [];
+	const mergeConfig: string[] = [];
+	const remoteUrls = new Map<string, string[]>();
+	let hasInsteadOf = false;
+	// Read the tracking pair together. A branch name is literal even when it contains
+	// regex operators, and multiple merge refs must stay visible to the preflight.
+	const literal = branch.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+	const pattern = checkRemotes
+		? '^(branch\\.' + literal + '\\.(remote|merge)|remote\\..+\\.url|url\\..*\\.insteadof)$'
+		: '^branch\\.' + literal + '\\.(remote|merge)$';
+	const {stdout} = await runGit(root, ['config', '--null', '--get-regexp', pattern], {
+		allowExitCodes: [0, 1],
+		localOnly: true,
+		signal,
+	});
+	for (const entry of nulDelimited(stdout)) {
+		// Git omits the newline separator for a valueless key.
+		const key = entry.split('\n', 1)[0]!;
+		const value = entry.slice(key.length + 1);
+		if (key === 'branch.' + branch + '.remote') remoteConfig.push(value);
+		else if (key === 'branch.' + branch + '.merge') mergeConfig.push(value);
+		else if (checkRemotes && key.startsWith('url.') && key.endsWith('.insteadof')) hasInsteadOf = true;
+		else if (checkRemotes && key.startsWith('remote.') && key.endsWith('.url') && key.length > 'remote..url'.length) {
+			const name = key.slice('remote.'.length, -'.url'.length);
+			let list = remoteUrls.get(name);
+			if (!list) remoteUrls.set(name, (list = []));
+			list.push(value);
+		} else throw new Error('Git returned settings for a different branch.');
+	}
+	return {remoteConfig, mergeConfig, hasInsteadOf, remoteUrls};
+}
+
+async function readSelectedRemoteUrls(
+	root: SelectedWorktree,
+	name: string,
+	hasInsteadOf: boolean | undefined,
+	signal?: AbortSignal,
+	configuredUrls?: readonly string[],
+): Promise<GitRemote[]> {
+	if (hasInsteadOf === false) {
+		if (configuredUrls?.length) return configuredUrls.map(url => ({name, url: validateRemoteUrl(url)}));
+		if (configuredUrls === undefined) {
+			const configured = await runGit(root, ['config', '--null', '--get-all', `remote.${name}.url`], {
+				allowExitCodes: [0, 1],
+				localOnly: true,
+				signal,
+			});
+			const urls = nulDelimited(configured.stdout);
+			if (urls.length > 0) return urls.map(url => ({name, url: validateRemoteUrl(url)}));
+		}
+	}
+	return readRemoteUrls(root, name, signal);
+}
+
+interface PreflightSourceRead {
+	hasInsteadOf: boolean;
+	remoteUrls: ReadonlyMap<string, readonly string[]>;
+	transport: PromiseSettledResult<string>;
+}
+
+async function readPreflightInputs(root: SelectedWorktree, expectedRemoteUrl: string, signal?: AbortSignal) {
+	const status = await readPullWorktreeStatus(root, signal);
+	if (!status.isClean || !status.branch || !status.upstream) return {status, config: undefined, prefetched: undefined};
+	const [configResult, transport] = await Promise.allSettled([
+		readBranchConfig(root, status.branch, signal, true),
+		effectiveAddress(root, expectedRemoteUrl, signal),
+	]);
+	if (configResult.status === 'rejected') throw configResult.reason;
+	const config = configResult.value;
+	return {
+		status,
+		config,
+		prefetched: {
+			hasInsteadOf: config.hasInsteadOf,
+			remoteUrls: config.remoteUrls,
+			transport,
+		} satisfies PreflightSourceRead,
+	};
+}
+
 /**
  * Validate every condition that must hold before a remote-backed pull.
  */
@@ -693,9 +842,44 @@ export async function inspectPullPreflight(
 	signal?: AbortSignal,
 ): Promise<PullPreflight> {
 	const root = await resolveGitLocation(repoRoot, signal);
+	const {status, config, prefetched} = await readPreflightInputs(root, expectedRemoteUrl, signal);
+	return checkPullSource(
+		root,
+		expectedRemoteUrl,
+		status.isClean,
+		{
+			branch: status.branch,
+			upstream: status.upstream,
+			remoteConfig: config?.remoteConfig ?? [],
+			mergeConfig: config?.mergeConfig ?? [],
+		},
+		signal,
+		undefined,
+		prefetched,
+	);
+}
 
-	const [isClean, tracking] = await drainAll([hasCleanTrackedWorktree(root, signal), readBranchTracking(root, signal)]);
-	return checkPullSource(root, expectedRemoteUrl, isClean, tracking, signal);
+/** Read HEAD alongside the worktree and branch checks, then validate the source. */
+async function inspectPullHead(root: SelectedWorktree, expectedRemoteUrl: string, signal?: AbortSignal) {
+	const {status, config, prefetched} = await readPreflightInputs(root, expectedRemoteUrl, signal);
+	const [preflight, head] = await drainAll([
+		checkPullSource(
+			root,
+			expectedRemoteUrl,
+			status.isClean,
+			{
+				branch: status.branch,
+				upstream: status.upstream,
+				remoteConfig: config?.remoteConfig ?? [],
+				mergeConfig: config?.mergeConfig ?? [],
+			},
+			signal,
+			undefined,
+			prefetched,
+		),
+		status.isClean ? (status.head ? Promise.resolve(status.head) : readHead(root, signal)) : Promise.resolve(''),
+	]);
+	return {preflight, head};
 }
 
 /** A read-only settings view can use its own snapshot. Pull always acquires a new one. */
@@ -706,6 +890,7 @@ export async function checkPullSource(
 	{branch, upstream, remoteConfig, mergeConfig}: Awaited<ReturnType<typeof readBranchTracking>>,
 	signal?: AbortSignal,
 	remotes?: readonly GitRemote[],
+	prefetched?: PreflightSourceRead,
 ): Promise<PullPreflight> {
 	signal?.throwIfAborted();
 
@@ -737,7 +922,24 @@ export async function checkPullSource(
 
 	// Other remotes are not used by this pull. Keep validation proportional to
 	// the selected remote, retaining raw-value and insteadOf expansion checks.
-	const matching = remotes?.filter(r => r.name === remoteName) ?? (await readRemoteUrls(root, remoteName, signal));
+	// Read its transport address alongside it, but report the remote's own errors first.
+	const [urls, transport] = await Promise.allSettled([
+		remotes?.filter(r => r.name === remoteName) ??
+			readSelectedRemoteUrls(
+				root,
+				remoteName,
+				prefetched?.hasInsteadOf,
+				signal,
+				prefetched ? (prefetched.remoteUrls.get(remoteName) ?? []) : undefined,
+			),
+		prefetched
+			? prefetched.transport.status === 'fulfilled'
+				? Promise.resolve(prefetched.transport.value)
+				: Promise.reject(prefetched.transport.reason)
+			: effectiveAddress(root, expectedRemoteUrl, signal),
+	]);
+	if (urls.status === 'rejected') throw urls.reason;
+	const matching = urls.value;
 	if (!matching.length) {
 		throw new PullPreflightError('missing-upstream-remote', `Upstream remote ${remoteName} has no fetch URL`);
 	}
@@ -748,9 +950,9 @@ export async function checkPullSource(
 
 	// Fetch interprets its repository argument again: a remote name or another
 	// insteadOf rule can redirect even an already-expanded, marker-matched URL.
-	const transportUrl = await effectiveAddress(root, expectedRemoteUrl, signal);
+	if (transport.status === 'rejected') throw transport.reason;
 	signal?.throwIfAborted();
-	if (transportUrl !== expectedRemoteUrl) {
+	if (transport.value !== expectedRemoteUrl) {
 		throw new PullPreflightError(
 			'remote-url-mismatch',
 			'Git would reinterpret the selected remote URL before fetching. Use an unambiguous URL (an absolute path for local repositories) and remove chained insteadOf rewrites before retrying.',
@@ -772,30 +974,8 @@ export async function checkPullSource(
 
 export async function readBranchTracking(root: SelectedWorktree, signal?: AbortSignal) {
 	const [branch, upstream] = await drainAll([getCurrentBranch(root, signal), getUpstream(root, signal)]);
-	const remoteConfig: string[] = [];
-	const mergeConfig: string[] = [];
-	if (branch) {
-		// Read the tracking pair together. A branch name is literal even when it contains
-		// regex operators, and multiple merge refs must stay visible to the preflight.
-		const literal = branch.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-		const {stdout} = await runGit(
-			root,
-			['config', '--null', '--get-regexp', '^branch\\.' + literal + '\\.(remote|merge)$'],
-			{
-				allowExitCodes: [0, 1],
-				localOnly: true,
-				signal,
-			},
-		);
-		for (const entry of nulDelimited(stdout)) {
-			// Git omits the newline separator for a valueless key.
-			const key = entry.split('\n', 1)[0]!;
-			const value = entry.slice(key.length + 1);
-			if (key === 'branch.' + branch + '.remote') remoteConfig.push(value);
-			else if (key === 'branch.' + branch + '.merge') mergeConfig.push(value);
-			else throw new Error('Git returned settings for a different branch.');
-		}
-	}
+	if (!branch) return {branch, upstream, remoteConfig: [] as string[], mergeConfig: [] as string[]};
+	const {remoteConfig, mergeConfig} = await readBranchConfig(root, branch, signal, false);
 	return {branch, upstream, remoteConfig, mergeConfig};
 }
 
@@ -944,13 +1124,13 @@ async function checkIncomingProjectBoundaries(
 
 export async function assertPullSnapshot(snapshot: PullPreflight, head: string, signal?: AbortSignal) {
 	const root = {gitRoot: snapshot.root};
-	const current = await inspectPullPreflight(root, snapshot.remoteUrl, signal);
+	const {preflight: current, head: currentHead} = await inspectPullHead(root, snapshot.remoteUrl, signal);
 	if (
 		current.branch !== snapshot.branch ||
 		current.remoteName !== snapshot.remoteName ||
 		current.upstream !== snapshot.upstream ||
 		current.mergeRef !== snapshot.mergeRef ||
-		(await readHead(root, signal)) !== head
+		currentHead !== head
 	) {
 		throw new Error('The branch, commit or upstream changed. Review the Git update again.');
 	}
@@ -973,9 +1153,8 @@ export async function pullFastForward(
 	review?: (update: FastForwardPreview) => Promise<void>,
 	reserveUpdate?: () => Promise<AsyncDisposable>,
 ): Promise<PullResult> {
-	const preflight = await inspectPullPreflight(repoRoot, expectedRemoteUrl, signal);
-	const root = {gitRoot: preflight.root};
-	const head = await readHead(root, signal);
+	const root = await resolveGitLocation(repoRoot, signal);
+	const {preflight, head} = await inspectPullHead(root, expectedRemoteUrl, signal);
 	const unchanged = (status: 'current' | 'ahead'): PullResult => ({
 		...preflight,
 		head,
@@ -1016,11 +1195,16 @@ export async function pullFastForward(
 	const incoming = pathOutput(await runGit(root, ['rev-parse', '--verify', 'FETCH_HEAD^{commit}'], {signal}));
 	if (advertised && incoming !== advertised)
 		throw new Error('The upstream commit changed during fetch. Retry Restore.');
-	const range = ['rev-list', '--left-right', '--count', `${head}...${incoming}`, '--'];
-	const counts = await runGit(root, range, {signal});
-	const [local, remote] = pathOutput(counts).split(/\s+/u).map(Number);
-	if (local && remote) {
-		throw new GitCommandError(root.gitRoot, range, {...counts, exitCode: 1}, 'diverged');
+	let local = 0;
+	let remote = 0;
+	// Identical commits have no distance to measure.
+	if (incoming !== head) {
+		const range = ['rev-list', '--left-right', '--count', `${head}...${incoming}`, '--'];
+		const counts = await runGit(root, range, {signal});
+		[local = NaN, remote = NaN] = pathOutput(counts).split(/\s+/u).map(Number);
+		if (local && remote) {
+			throw new GitCommandError(root.gitRoot, range, {...counts, exitCode: 1}, 'diverged');
+		}
 	}
 	const children = (await readRegisteredChildren?.()) ?? [];
 	await assertPullSnapshot(preflight, head, signal);

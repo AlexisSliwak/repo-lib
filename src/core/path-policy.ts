@@ -45,10 +45,18 @@ export function containsPath(parent: string, candidate: string, allowEqual = tru
 		: candidate.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
 }
 
+/** Skip path.resolve for the ordinary case of an already normalized absolute
+ * path. Anything with a redundant separator, a dot segment or an unusual root
+ * still goes through it. */
+const needsResolving = path.sep === '/' ? /^[^/]|\/(?:\.{0,2}(?:\/|$))/u : /^(?![A-Za-z]:\\)|\/|\\(?:\.{0,2}(?:\\|$))/u;
+export function resolvedPath(value: string): string {
+	return needsResolving.test(value) || !value ? path.resolve(value) : value;
+}
+
 export function isPathInside(parent: string, candidate: string, options: {allowEqual?: boolean} = {}): boolean {
 	return containsPath(
-		payloadPathIdentity(path.resolve(parent)),
-		payloadPathIdentity(path.resolve(candidate)),
+		payloadPathIdentity(resolvedPath(parent)),
+		payloadPathIdentity(resolvedPath(candidate)),
 		options.allowEqual,
 	);
 }
@@ -80,7 +88,16 @@ export function createNestedProjectMatcher(nestedProjectRoots: readonly string[]
 
 /** The drive prefix is allowed; colons in Windows path components select streams. */
 export function hasWindowsStreamPath(value: string): boolean {
-	return process.platform === 'win32' && value.slice(path.parse(value).root.length).includes(':');
+	if (process.platform !== 'win32') return false;
+	const colon = value.indexOf(':');
+	if (colon === -1) return false;
+	if (colon === 1) {
+		const drive = value.charCodeAt(0);
+		if ((drive >= 65 && drive <= 90) || (drive >= 97 && drive <= 122)) {
+			return value.indexOf(':', 2) !== -1;
+		}
+	}
+	return value.slice(path.parse(value).root.length).includes(':');
 }
 
 export function isGitMetadataName(name: string): boolean {
@@ -103,5 +120,25 @@ export function isReservedSegment(segment: string) {
 
 /** Reserved segments apply to project identities as well as their payload. */
 export function isReservedPayloadPath(relativePath: string): boolean {
-	return toPortablePath(relativePath).split('/').some(isReservedSegment);
+	const length = relativePath.length;
+	const backslash = path.sep === '\\';
+	let start = 0;
+	for (let i = 0; i <= length; i++) {
+		if (i === length || relativePath.charCodeAt(i) === 47 || (backslash && relativePath.charCodeAt(i) === 92)) {
+			const segmentLength = i - start;
+			if (
+				segmentLength === 4 ||
+				segmentLength === REMOTE_REPO_FILE.length ||
+				segmentLength === PROFILE_DIRECTORY.length ||
+				segmentLength === VAULT_DIRECTORY.length
+			) {
+				const first = relativePath.charCodeAt(start);
+				if ((first === 46 || first === 114 || first === 82) && isReservedSegment(relativePath.slice(start, i))) {
+					return true;
+				}
+			}
+			start = i + 1;
+		}
+	}
+	return false;
 }

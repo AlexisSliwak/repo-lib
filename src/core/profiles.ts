@@ -1,8 +1,9 @@
 import path from 'node:path';
 import type {ProjectProfile, RepoLibConfig} from './config.js';
 import type {ProjectContext} from './projects.js';
+import {drainAll} from './concurrency.js';
 import {RepoLibError} from './errors.js';
-import {checkedPath, walkRegularFiles, type SkippedPath} from './filesystem.js';
+import {checkedPath, walkRegularFiles, type DirectoryChecks, type SkippedPath} from './filesystem.js';
 import {PROFILE_DIRECTORY, fromPortablePath, payloadPathIdentity, sortPayloadPaths} from './path-policy.js';
 
 export const SHARED = 'Shared';
@@ -33,11 +34,12 @@ export function layerExclusions(context: ProjectContext, root: string) {
 	return context.nestedProjects.map(child => path.join(root, path.relative(context.worktreePath, child.worktreePath)));
 }
 
-export async function assertLayer(config: RepoLibConfig, layer: LibraryLayer) {
+export async function assertLayer(config: RepoLibConfig, layer: LibraryLayer, checks?: DirectoryChecks) {
 	const {type} = await checkedPath(config.libraryRoot, layer.root, {
 		allowRoot: true,
 		allowMissing: !layer.profile,
 		rejectNested: true,
+		checks,
 		...(!layer.profile && {location: 'library'}),
 	});
 	if (layer.profile && type !== 'directory')
@@ -81,13 +83,19 @@ export async function inventory(
 		overrides: [],
 		shared: [],
 	};
-	for (const layer of active ? [shared, active] : [shared]) {
-		await assertLayer(config, layer);
-		const result = await walkRegularFiles(
-			layer.root,
-			{excludedRoots: layerExclusions(context, layer.root), mirrorRoot: context.worktreePath},
-			signal,
-		);
+	const selectedLayers = active ? [shared, active] : [shared];
+	const walked = await drainAll(
+		selectedLayers.map(async layer => {
+			await assertLayer(config, layer);
+			return walkRegularFiles(
+				layer.root,
+				{excludedRoots: layerExclusions(context, layer.root), mirrorRoot: context.worktreePath},
+				signal,
+			);
+		}),
+	);
+	for (const [index, layer] of selectedLayers.entries()) {
+		const result = walked[index]!;
 		if (layer.profile) {
 			// An unreadable override must never silently fall back to a shared secret.
 			const hidden = result.skipped.find(item => item.reason !== 'reserved');

@@ -4,7 +4,7 @@ import {expect, it} from 'vitest';
 import {getCurrentBranch, getRemotes, inspectPullPreflight, pullFastForward} from '../src/core/git.js';
 import {publishToBareRemote, createBareRemote, createSandbox, git, initRepository} from './helpers.js';
 
-it.each(['main', 'topic/feature', 'heads/main'])(
+it.each(['main', 'topic/feature', 'heads/main', '(null)'])(
 	'uses the actual branch configuration when a tag shares %s',
 	async branch => {
 		await using sandbox = await createSandbox();

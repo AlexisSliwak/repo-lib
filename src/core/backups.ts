@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {vaultFiles} from './vault-context.js';
 import {libraryMkdir, libraryRead} from './vault-io.js';
 import {lstat, mkdir, readFile, writeFile} from 'node:fs/promises';
 import path from 'node:path';
@@ -193,6 +194,7 @@ export async function snapshot(config: RepoLibConfig, signal?: AbortSignal, scan
 		context.nestedProjects = await getProjectBoundaries(config, project, signal, context.nestedProjects, index);
 		const tracked = await checkoutTrackedPathMatcher(context.worktreePath, index);
 		const layers = libraryLayers(config, context);
+		const inspect = payloadInspector();
 		for (const layer of layers) {
 			signal?.throwIfAborted();
 			const initialBytes = totalBytes;
@@ -239,31 +241,53 @@ export async function snapshot(config: RepoLibConfig, signal?: AbortSignal, scan
 					`Cannot safely transfer “${transferText(skip.relativePath)}” in “${transferText(project)}” (${scope}, ${skip.reason}). Inspect the library before trying again.`,
 				);
 			}
-			const inspect = payloadInspector();
 			const read = async (file: string) => {
 				if (tracked(file))
 					throw new RepoLibError(
 						`Git already tracks “${transferText(file)}” in “${transferText(project)}” (${scope}). Review tracked copies or use a matching checkout first.`,
 					);
-				if ((await inspect(context.worktreePath, file)) === 'nested-project')
-					throw new RepoLibError(`“${transferText(file)}” belongs to a nested project.`);
 				const source = path.join(layer.root, fromPortablePath(file));
-				const state = await inspect(layer.root, file);
+				const [worktree, state] = await drainAll([inspect(context.worktreePath, file), inspect(layer.root, file)]);
+				if (worktree === 'nested-project')
+					throw new RepoLibError(`“${transferText(file)}” belongs to a nested project.`);
 				if (typeof state === 'string') throw changed();
 				const name = toPortablePath(path.relative(libraryRoot, source));
 				const bytes = state.size <= maxReviewBytes ? await readCapturedBytes(source, state, signal) : undefined;
+				if (bytes && !vaultFiles(source) && !sameFileState(state, await fileState(source, 'source'))) throw changed();
 				return {file, name, source, state, bytes};
 			};
-			// Keep the original checksum order, buffering at most 16 small files.
-			const batch = 16;
-			for (let offset = 0; offset < list.files.length; offset += batch) {
-				const rows = await mapConcurrent(list.files.slice(offset, offset + batch), batch, read, signal);
-				for (const {file, name, source, state, bytes} of rows) {
+			// Keep the original checksum order with a bounded sliding window of at
+			// most 16 small-file buffers so stragglers never stall in-flight sharing.
+			const window = 16;
+			type ReadOutcome = {ok: true; value: Awaited<ReturnType<typeof read>>} | {ok: false; error: unknown};
+			const pending = new Map<number, Promise<ReadOutcome>>();
+			let scheduled = 0;
+			const launch = () => {
+				while (scheduled < list.files.length && pending.size < window) {
+					const index = scheduled++;
+					pending.set(
+						index,
+						read(list.files[index]!).then(
+							value => ({ok: true as const, value}),
+							error => ({ok: false as const, error}),
+						),
+					);
+				}
+			};
+			try {
+				for (let index = 0; index < list.files.length; index++) {
+					signal?.throwIfAborted();
+					launch();
+					const result = await pending.get(index)!;
+					pending.delete(index);
+					if (!result.ok) throw result.error;
+					launch();
+					const {file, name, source, state, bytes} = result.value;
 					hash.update(JSON.stringify([name, state.size.toString()]));
 					if (bytes) hash.update(bytes);
 					else {
 						await assertSafePath(libraryRoot, source, {allowMissing: false, rejectNested: true});
-						if (!sameFileState(state, await fileState(source, 'source'))) throw changed();
+						if (!vaultFiles(source) && !sameFileState(state, await fileState(source, 'source'))) throw changed();
 						let readBytes = 0n;
 						for await (const chunk of libraryRead(source, signal, state)) {
 							hash.update(chunk);
@@ -272,12 +296,14 @@ export async function snapshot(config: RepoLibConfig, signal?: AbortSignal, scan
 								progress(readBytes);
 							}
 						}
+						if (!vaultFiles(source) && !sameFileState(state, await fileState(source, 'source'))) throw changed();
 					}
-					if (!sameFileState(state, await fileState(source, 'source'))) throw changed();
 					entries.push({name, state, project, file, scope});
 					totalBytes += state.size;
+					if ((index + 1) % window === 0 || index === list.files.length - 1) progress();
 				}
-				progress();
+			} finally {
+				if (pending.size) await Promise.all(pending.values());
 			}
 			const totals = scopes[status];
 			if (profile) totals.profiles++;
@@ -411,19 +437,22 @@ export async function copySnapshot(
 		await assertSafePath(next.libraryRoot, directory, {allowRoot: true});
 		await libraryMkdir(directory, {recursive: true, mode: 0o700});
 	}
-	for (const [project, url] of sources) {
-		signal?.throwIfAborted();
-		await writeRemoteMarker(projectPaths(next, project).libraryPath, url, {exclusive: true});
-	}
+	await mapConcurrent(
+		sources,
+		8,
+		([project, url]) => writeRemoteMarker(projectPaths(next, project).libraryPath, url, {exclusive: true}),
+		signal,
+	);
 	// The destination is new and private. Drain in-flight copies before
 	// reporting an interruption. Never publish a partial transfer.
 	let done = 0;
 	let bytes = 0n;
 	const completed = copied || staging ? new Uint8Array(entries.length) : undefined;
 	const checks = concurrentChecks();
+	const concurrency = vaultFiles(next.libraryRoot) || vaultFiles(config.libraryRoot) ? 24 : 16;
 	await mapConcurrent(
 		entries,
-		4,
+		concurrency,
 		async ({name, state}, index) => {
 			const local = fromPortablePath(name);
 			let partial = 0n;

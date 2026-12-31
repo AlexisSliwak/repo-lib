@@ -1,5 +1,6 @@
-import {expect, it} from 'vitest';
-import {drainAll, mapConcurrent} from '../src/core/concurrency.js';
+import {setImmediate} from 'node:timers/promises';
+import {expect, it, vi} from 'vitest';
+import {drainAll, mapConcurrent, visitConcurrent} from '../src/core/concurrency.js';
 
 function deferred() {
 	let resolve!: () => void;
@@ -144,4 +145,69 @@ it('accepts empty input without invoking the operation', async () => {
 
 it.each([0, -1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1])('rejects invalid concurrency %s', async limit => {
 	await expect(mapConcurrent([], limit, async item => item)).rejects.toThrow(RangeError);
+});
+
+it('visits a tree of any width with one shared budget and stops at every leaf', async () => {
+	const tree = new Map<string, string[]>([
+		['root', Array.from({length: 40}, (_, i) => 'a' + i)],
+		...Array.from({length: 40}, (_, i): [string, string[]] => ['a' + i, ['b' + i, 'c' + i]]),
+	]);
+	const visited: string[] = [];
+	let active = 0;
+	let peak = 0;
+	let peakBelowRoot = 0;
+	await visitConcurrent(['root'], 6, async name => {
+		peak = Math.max(peak, ++active);
+		if (/^[bc]/u.test(name)) peakBelowRoot = Math.max(peakBelowRoot, active);
+		await setImmediate();
+		visited.push(name);
+		active--;
+		return tree.get(name) ?? [];
+	});
+	expect(new Set(visited).size).toBe(121);
+	expect(visited).toHaveLength(121);
+	expect(peak).toBe(6);
+	expect(peakBelowRoot).toBe(6);
+});
+
+it.each(['failure', 'cancellation'])('drains a tree visit and schedules no children after %s', async kind => {
+	const controller = new AbortController();
+	const reason = new Error('Stopped');
+	const gate = deferred();
+	const finished: string[] = [];
+	const started: string[] = [];
+	const result = visitConcurrent(
+		['stop', 'slow', 'queued'],
+		2,
+		async name => {
+			started.push(name);
+			if (name === 'stop') {
+				// Let the second slot start before stopping.
+				await Promise.resolve();
+				if (kind === 'failure') throw reason;
+				controller.abort(reason);
+				return ['child'];
+			}
+			await gate.promise;
+			finished.push(name);
+			return ['late child'];
+		},
+		controller.signal,
+	);
+	let settled = false;
+	const outcome = result.catch(error => error).finally(() => (settled = true));
+	await setImmediate();
+	expect(settled).toBe(false);
+	gate.resolve();
+	expect(await outcome).toBe(reason);
+	expect(finished).toEqual(['slow']);
+	expect(started).toEqual(['stop', 'slow']);
+});
+
+it('accepts an empty tree and rejects an invalid budget', async () => {
+	const visit = vi.fn(async () => []);
+	await visitConcurrent([], 2, visit);
+	for (const limit of [0, -1, 1.5, Infinity])
+		await expect(visitConcurrent(['item'], limit, visit)).rejects.toThrow(RangeError);
+	expect(visit).not.toHaveBeenCalled();
 });

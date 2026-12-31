@@ -241,7 +241,9 @@ export async function resolveCurrentProject(
 	signal?: AbortSignal,
 ): Promise<ProjectContext> {
 	signal?.throwIfAborted();
-	const gitRoot = decodePathBytes(await realpath(await resolveGitRoot(cwd, signal), {encoding: 'buffer'}));
+	const resolved = await resolveGitRoot(cwd, signal);
+	const gitRoot =
+		resolveGitRoot === findGitRoot ? resolved : decodePathBytes(await realpath(resolved, {encoding: 'buffer'}));
 	const relativePath = relativeProjectPath(config, gitRoot);
 	// Windows Unicode folding can equate distinct native directory names. Check
 	// actual containment before using the mapped project with this Git index.

@@ -400,3 +400,29 @@ it.runIf(process.platform === 'linux')(
 		expect(await readFile(path.join(project, 'Secret.env'), 'utf8')).toBe('staged');
 	},
 );
+
+it('keeps other project checks moving behind a slow checkout and still reports in request order', async () => {
+	await using box = await createSandbox();
+	const projects = Array.from({length: 7}, (_, i) => 'project-' + i);
+	for (const name of projects) {
+		await createProjectPair(box, name);
+		await writeFile(path.join(box.library, name, '.env'), 'saved');
+	}
+	const expected = await registerProjects(box, projects);
+	const scanned: string[] = [];
+	const names: string[] = [];
+	let release!: () => void;
+	const others = new Promise<void>(resolve => (release = resolve));
+	observed.afterRead = async directory => {
+		const name = path.relative(box.library, directory);
+		if (!projects.includes(name) || scanned.includes(name)) return;
+		scanned.push(name);
+		if (scanned.length === projects.length) release();
+		if (name !== projects[0]) return;
+		// This checkout finishes only after every later one has started.
+		await others;
+		expect(names).toEqual([]);
+	};
+	await checkProjectsWorkflow(new FakeUi(), expected, id => names.push(id), box);
+	expect(names).toEqual(projects);
+});

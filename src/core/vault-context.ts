@@ -1,6 +1,6 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {RepoLibError} from './errors.js';
-import {isPathInside} from './path-policy.js';
+import {containsPath, payloadPathIdentity, resolvedPath} from './path-policy.js';
 import type {VaultFiles} from './vault-io.js';
 import type {RepoLibConfig} from './config.js';
 import type {VaultSession} from './vault-session.js';
@@ -31,7 +31,12 @@ export function activeVault() {
 }
 
 export function vaultFiles(target: string): VaultFiles | undefined {
-	return mounts.getStore()?.find(view => isPathInside(view.root, target, {allowEqual: true}))?.tree;
+	const views = mounts.getStore();
+	if (!views?.length) return undefined;
+	const identity = payloadPathIdentity(resolvedPath(target));
+	return views.find(view =>
+		containsPath(view.tree.rootIdentity ?? payloadPathIdentity(resolvedPath(view.root)), identity),
+	)?.tree;
 }
 
 export function assertMounted(config: RepoLibConfig) {

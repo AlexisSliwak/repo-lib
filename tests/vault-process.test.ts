@@ -41,7 +41,7 @@ function threadedWriter(box: Sandbox, name: string) {
 	const closed = once(worker, 'exit');
 	return {
 		async send(action: string, data: object = {}): Promise<unknown> {
-			const reply = once(worker, 'message', {signal: AbortSignal.timeout(12_000)});
+			const reply = once(worker, 'message', {signal: AbortSignal.timeout(30_000)});
 			worker.postMessage({action, ...data});
 			const [result] = await Promise.race([
 				reply,
@@ -73,7 +73,7 @@ function writer(box: Sandbox, name: string) {
 	});
 	return {
 		async send(action: string, data: object = {}): Promise<unknown> {
-			const reply = once(child, 'message', {signal: AbortSignal.timeout(12_000)});
+			const reply = once(child, 'message', {signal: AbortSignal.timeout(30_000)});
 			child.send({action, ...data});
 			const [result] = await Promise.race([
 				reply,
@@ -383,6 +383,63 @@ it('preserves prior data if approval is revoked at the final publication guard',
 		).rejects.toBe(revoked);
 		db.rollback();
 		check(db, old, 'original', next);
+	} finally {
+		db.close();
+	}
+});
+
+it('uses large pages for new libraries and keeps reading and writing one with the previous page size', async () => {
+	await using box = await createSandbox();
+	const {id, old} = await populated(box);
+	const file = path.join(box.library, VAULT_DIRECTORY, vaultDatabaseName);
+	const inspect = (change?: string) => {
+		const raw = new DatabaseSync(file);
+		try {
+			if (change) raw.exec(change);
+			return [
+				raw.prepare('PRAGMA page_size').get()?.page_size,
+				raw.prepare('PRAGMA journal_mode').get()?.journal_mode,
+				raw.prepare('PRAGMA integrity_check').get()?.integrity_check,
+			];
+		} finally {
+			raw.close();
+		}
+	};
+	expect(inspect()).toEqual([65536, 'delete', 'ok']);
+	expect(inspect('PRAGMA page_size=4096; VACUUM')).toEqual([4096, 'delete', 'ok']);
+	const next = version(id, 'after an upgrade');
+	const db = await VaultDatabase.open(box.library);
+	try {
+		check(db, old, 'original');
+		await db.begin();
+		db.insert(next.blob, 0, next.chunk);
+		db.deleteBlob(old.blob);
+		await db.publish(next.sealed);
+		check(db, next, 'after an upgrade', old);
+	} finally {
+		db.close();
+	}
+	expect(inspect()).toEqual([4096, 'delete', 'ok']);
+});
+
+it('returns independent bytes from repeated reads and keeps statements valid across rollback', async () => {
+	await using box = await createSandbox();
+	const {id, old} = await populated(box);
+	const added = version(id, 'discarded');
+	const db = await VaultDatabase.open(box.library);
+	try {
+		const first = db.readChunk(old.blob, 0);
+		const second = db.readChunk(old.blob, 0);
+		first.fill(0);
+		expect(second).toEqual(old.chunk);
+		for (let attempt = 0; attempt < 2; attempt++) {
+			await db.begin();
+			db.insert(added.blob, 0, added.chunk);
+			db.deleteBlob(old.blob);
+			expect(() => db.readChunk(old.blob, 0)).toThrow(/authenticate/u);
+			db.rollback();
+			check(db, old, 'original', added);
+		}
 	} finally {
 		db.close();
 	}

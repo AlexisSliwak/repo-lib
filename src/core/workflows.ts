@@ -100,6 +100,9 @@ import {
 	type FileState,
 	maxReviewBytes,
 	METADATA_CONCURRENCY,
+	concurrentChecks,
+	traversalChecks,
+	type DirectoryChecks,
 	readReviewText,
 	crossesNestedGitWorktree,
 	filesEqual,
@@ -328,7 +331,7 @@ interface ActiveProject<Context = ProjectContext> {
 	verifyRestore?: () => Promise<void>;
 	gitUpdated?: boolean;
 	inventory?: Inventory;
-	checkOwner(): Promise<void>;
+	checkOwner(checks?: DirectoryChecks, options?: {skipSafePath?: boolean}): Promise<void>;
 }
 
 interface PlannedCopy {
@@ -361,16 +364,20 @@ function checkProfileSelection(config: RepoLibConfig, project: string, options: 
 }
 
 async function checkoutGuard(root: string, libraryRoot?: string) {
-	const readOwner = () =>
+	const readOwner = (checks?: DirectoryChecks) =>
 		drainAll([
-			libraryRoot ? readDirectoryIdentity(libraryRoot, 'Library') : Promise.resolve(undefined),
-			readDirectoryIdentity(root, 'Checkout'),
+			libraryRoot
+				? checks
+					? checks.directoryIdentity(libraryRoot, 'Library')
+					: readDirectoryIdentity(libraryRoot, 'Library')
+				: Promise.resolve(undefined),
+			checks ? checks.directoryIdentity(root, 'Checkout') : readDirectoryIdentity(root, 'Checkout'),
 			lstat(path.join(root, '.git'), {bigint: true}),
 		]);
 	const [library, checkout, git] = await readOwner();
-	return async () => {
-		await assertSafePath(root, root, {allowRoot: true, allowMissing: false});
-		const [storage, now, metadata] = await readOwner();
+	return async (checks?: DirectoryChecks, options?: {skipSafePath?: boolean}) => {
+		if (!options?.skipSafePath) await assertSafePath(root, root, {allowRoot: true, allowMissing: false, checks});
+		const [storage, now, metadata] = await readOwner(checks);
 		if (storage?.dev !== library?.dev || storage?.ino !== library?.ino)
 			throw new RepoLibError('The library directory changed during review. Reload the project and try again.');
 		if (
@@ -733,9 +740,11 @@ export async function repositoryInfoWorkflow(
 				? 'Choosing a restore source saves its URL for this project. Your Git remotes and branch upstream stay unchanged.'
 				: 'No usable fetch URL. ' + repair;
 		let ready = false;
-		if (marker && !urls.some(remote => remote.selected))
-			status = 'Saved source is missing from Git. ' + (usable ? 'Choose a configured restore source.' : repair);
-		else if (marker) {
+		// Neither local read depends on the other.
+		const measuring =
+			tracking.branch && tracking.upstream ? localBranchDistance(context, signal, shallow) : Promise.resolve(undefined);
+		const checkSource = async () => {
+			if (!marker || !urls.some(remote => remote.selected)) return undefined;
 			try {
 				await checkPullSource(
 					context,
@@ -745,15 +754,19 @@ export async function repositoryInfoWorkflow(
 					signal,
 					remotes,
 				);
-				status = 'Local checks passed. Restore will check the remote for a fast-forward.';
-				ready = true;
+				return undefined;
 			} catch (error) {
 				if (!(error instanceof PullPreflightError)) throw error;
-				status = error.message;
+				return error;
 			}
+		};
+		const [unready, distance] = await drainAll([checkSource(), measuring]);
+		if (marker && !urls.some(remote => remote.selected))
+			status = 'Saved source is missing from Git. ' + (usable ? 'Choose a configured restore source.' : repair);
+		else if (marker) {
+			status = unready?.message ?? 'Local checks passed. Restore will check the remote for a fast-forward.';
+			ready = !unready;
 		}
-		const distance =
-			tracking.branch && tracking.upstream ? await localBranchDistance(context, signal, shallow) : undefined;
 		let upstreamHint: string | undefined;
 		if (!tracking.branch) upstreamHint = 'Check out a local Git branch first.';
 		else if (!urls.length) upstreamHint = 'Add a remote before setting the upstream.';
@@ -1119,8 +1132,13 @@ function nestedRoots(context: ProjectContext, kind: 'worktree' | 'library'): str
 	return context.nestedProjects.map(project => (kind === 'worktree' ? project.worktreePath : project.libraryPath));
 }
 
-function assertLibraryProjectPath(config: RepoLibConfig, libraryPath: string) {
-	return assertSafePath(config.libraryRoot, libraryPath, {allowRoot: true, location: 'library', rejectNested: true});
+function assertLibraryProjectPath(config: RepoLibConfig, libraryPath: string, checks?: DirectoryChecks) {
+	return assertSafePath(config.libraryRoot, libraryPath, {
+		allowRoot: true,
+		location: 'library',
+		rejectNested: true,
+		checks,
+	});
 }
 
 function reportSkipped(ui: WorkflowUi, skipped: readonly string[]): void {
@@ -1138,6 +1156,7 @@ async function assertCopyPlanBoundaries(
 	config: RepoLibConfig,
 	context: ProjectContext,
 	copies: readonly PlannedCopy[],
+	verifyState?: {restoring: boolean; active: ActiveProject},
 ): Promise<void> {
 	await assertLibraryProjectPath(config, context.libraryPath);
 	if (copies.length === 0) return;
@@ -1145,19 +1164,20 @@ async function assertCopyPlanBoundaries(
 	ui.signal?.throwIfAborted();
 	const inspect = payloadInspector();
 	const checkLayer = sharePending<LibraryLayer, void>();
-	await mapConcurrent(
+	const observed = await mapConcurrent(
 		copies,
 		METADATA_CONCURRENCY,
-		async ({relativePath, layer}) => {
+		async copy => {
+			const {relativePath, layer} = copy;
 			if (isTracked(relativePath)) {
 				throw new RepoLibError(
 					`Cannot copy "${relativePath}" because it or an ancestor became tracked while preparing synchronization. No payload files were copied; completed registration, Git updates and pruning remain. Retry after other Git operations have stopped.`,
 				);
 			}
 			if (layer.profile) await checkLayer(layer, () => assertLayer(config, layer));
-			for (const root of new Set([context.worktreePath, context.libraryPath, layer.root])) {
-				ui.signal?.throwIfAborted();
-				const type = await inspect(root, relativePath);
+			const roots = [...new Set([context.worktreePath, context.libraryPath, layer.root])];
+			const types = await drainAll(roots.map(root => inspect(root, relativePath)));
+			for (const type of types) {
 				if (type === 'non-directory') throw new RepoLibError(`A non-directory blocks path "${relativePath}".`);
 				if (type === 'link')
 					throw new RepoLibError(`Symbolic links and junctions are not followed: "${relativePath}".`);
@@ -1167,9 +1187,43 @@ async function assertCopyPlanBoundaries(
 					);
 				}
 			}
+			if (!verifyState) return undefined;
+			const work = types[0]!;
+			const stored = types[roots.indexOf(layer.root)]!;
+			return {copy, work, stored};
 		},
 		ui.signal,
 	);
+	if (verifyState) {
+		const {restoring, active} = verifyState;
+		for (const item of observed) {
+			if (!item) continue;
+			const {copy, work, stored} = item;
+			const {source, destination} = copyLocations(active, copy, restoring);
+			const sourceEntry = restoring ? stored : work;
+			const destEntry = restoring ? work : stored;
+			if (typeof sourceEntry === 'string' && sourceEntry !== 'missing')
+				throw new RepoLibError(
+					`Cannot copy "${source}" because the source is a ${sourceEntry === 'special' ? 'special file' : sourceEntry}.`,
+				);
+			if (typeof destEntry === 'string' && destEntry !== 'missing')
+				throw new RepoLibError(
+					`Cannot copy "${destination}" because the destination is a ${destEntry === 'special' ? 'special file' : destEntry}.`,
+				);
+			const sourceState = sourceEntry === 'missing' ? null : sourceEntry;
+			const destState = destEntry === 'missing' ? null : destEntry;
+			const changedTarget = !sameFileState(copy.state.source, sourceState)
+				? source
+				: !sameFileState(copy.state.destination, destState)
+					? destination
+					: null;
+			if (changedTarget) {
+				throw new RepoLibError(
+					`File changed since the copy was planned: "${changedTarget}". No replacement was made for this file; retry after other writers have stopped.`,
+				);
+			}
+		}
+	}
 }
 
 function copyLocations(active: ActiveProject, copy: Pick<PlannedCopy, 'relativePath' | 'layer'>, restoring: boolean) {
@@ -1186,13 +1240,15 @@ function copyLocations(active: ActiveProject, copy: Pick<PlannedCopy, 'relativeP
 	};
 }
 
-async function copyPlannedFile(ui: WorkflowUi, active: ActiveProject, copy: PlannedCopy, restoring: boolean) {
+async function copyPlannedFile(
+	ui: WorkflowUi,
+	active: ActiveProject,
+	copy: PlannedCopy,
+	restoring: boolean,
+	verifyScope: ReturnType<typeof lockedProfileScope>,
+	checks?: DirectoryChecks,
+) {
 	ui.signal?.throwIfAborted();
-	await active.checkOwner();
-	if (copy.layer.profile) {
-		await assertLibraryProjectPath(active.config, active.context.libraryPath);
-		await assertLayer(active.config, copy.layer);
-	}
 	const {source, destination, sourceRoot, destinationRoot} = copyLocations(active, copy, restoring);
 	const tree = activeVault()?.tree;
 	const target = restoring ? source : destination;
@@ -1200,13 +1256,25 @@ async function copyPlannedFile(ui: WorkflowUi, active: ActiveProject, copy: Plan
 	await copyFileAtomic(source, destination, destinationRoot, copy.state, sourceRoot, {
 		libraryRoot: active.config.libraryRoot,
 		signal: ui.signal,
+		...(checks && {checks}),
+		async beforeCopy(shared) {
+			await drainAll([
+				active.checkOwner(shared, {skipSafePath: true}),
+				...(copy.layer.profile
+					? [
+							assertLibraryProjectPath(active.config, active.context.libraryPath, shared),
+							assertLayer(active.config, copy.layer, shared),
+						]
+					: []),
+			]);
+		},
 		...(hash &&
 			tree && {
 				linked: {
 					onChunk: (bytes: Buffer) => hash.update(bytes),
-					beforePublish: async () => {
+					beforePublish: async shared => {
 						// Staging a large file can outlive the earlier Git and file checks.
-						await verifyProfileScope(active, [copy.relativePath], ui.signal);
+						await verifyScope([copy.relativePath], ui.signal, shared);
 						const digest = hash.digest('hex');
 						if (copy.comparison) {
 							const local = restoring ? await fileDigest(destination, copy.state.destination!, ui.signal) : digest;
@@ -1218,6 +1286,7 @@ async function copyPlannedFile(ui: WorkflowUi, active: ActiveProject, copy: Plan
 				},
 			}),
 	});
+	return Boolean(hash && tree);
 }
 
 async function applyCopyPlan(
@@ -1226,32 +1295,58 @@ async function applyCopyPlan(
 	plan: readonly PlannedCopy[],
 	restoring: boolean,
 	commit: () => Promise<void>,
-	cleanup?: () => Promise<void>,
+	cleanup?: () => Promise<boolean>,
 ): Promise<string[]> {
 	ui.signal?.throwIfAborted();
 	await active.checkOwner();
-	await assertCopyPlanBoundaries(ui, active.config, active.context, plan);
-	// Report a newly tracked payload by name before the broader clean-worktree check.
-	await active.verifyRestore?.();
-	await mapConcurrent(
+	await assertCopyPlanBoundaries(
+		ui,
+		active.config,
+		active.context,
 		plan,
-		METADATA_CONCURRENCY,
-		async copy => {
-			const {source, destination} = copyLocations(active, copy, restoring);
-			await assertCopyState(source, destination, copy.state);
-		},
-		ui.signal,
+		active.verifyRestore ? undefined : {restoring, active},
 	);
+	// Report a newly tracked payload by name before the broader clean-worktree check.
+	if (active.verifyRestore) {
+		await active.verifyRestore();
+		await mapConcurrent(
+			plan,
+			METADATA_CONCURRENCY,
+			async copy => {
+				const {source, destination} = copyLocations(active, copy, restoring);
+				await assertCopyState(source, destination, copy.state);
+			},
+			ui.signal,
+		);
+	}
 	const copied: string[] = [];
 	try {
 		if (cleanup) {
-			await cleanup();
-			if (plan.length) await assertCopyPlanBoundaries(ui, active.config, active.context, plan);
+			const removedAny = await cleanup();
+			if (removedAny && plan.length) await assertCopyPlanBoundaries(ui, active.config, active.context, plan);
 		}
-		for (const copy of plan) {
-			await copyPlannedFile(ui, active, copy, restoring);
-			copied.push(copy.relativePath);
+		const verifyScope = lockedProfileScope(active);
+		const tree = activeVault()?.tree;
+		const linked: string[] = [];
+		const canStageConcurrently =
+			!restoring &&
+			Boolean(active.config.vault) &&
+			plan.length > 1 &&
+			(!tree || plan.every(copy => !tree.linked(copyLocations(active, copy, false).destination)));
+		if (canStageConcurrently) {
+			// Encrypted library writes stay uncommitted inside SQLite until commit().
+			// Staging concurrently shares in-flight boundary checks and rolls back
+			// atomically on any failure, while reporting copied paths in review order.
+			const checks = concurrentChecks();
+			await mapConcurrent(plan, 24, copy => copyPlannedFile(ui, active, copy, false, verifyScope, checks), ui.signal);
+			for (const copy of plan) copied.push(copy.relativePath);
+		} else {
+			for (const copy of plan) {
+				if (await copyPlannedFile(ui, active, copy, restoring, verifyScope)) linked.push(copy.relativePath);
+				copied.push(copy.relativePath);
+			}
 		}
+		if (verifyScope.reused && linked.length) await verifyProfileScope(active, linked, ui.signal);
 		// Native replacements survive a failed publication of the encrypted matches.
 		await commit();
 		return copied;
@@ -1275,7 +1370,7 @@ type CopySelection =
 
 interface PendingCleanup {
 	files: ReadonlyMap<string, {state: FileState; relative: string; layer: LibraryLayer}>;
-	apply(selected?: ReadonlySet<string>): Promise<void>;
+	apply(selected?: ReadonlySet<string>): Promise<boolean>;
 }
 
 async function previewContents(
@@ -1390,17 +1485,32 @@ function reviewFileReader(
 
 /** A profile switch cannot safely replace a directory with a file.
  * Check the other environments before introducing such a conflict. */
-async function checkProfilePath(active: ActiveProject, file: string, layer: LibraryLayer) {
+async function checkProfilePath(
+	active: ActiveProject,
+	file: string,
+	layer: LibraryLayer,
+	shared?: {
+		layers?: readonly LibraryLayer[] | undefined;
+		checkLayer?: ReturnType<typeof sharePending<LibraryLayer, void>>;
+		inspect?: ReturnType<typeof payloadInspector>;
+	},
+) {
 	if (!active.inventory) return;
-	for (const other of libraryLayers(active.config, active.context)) {
-		if (layer.root === other.root) continue;
-		await assertLayer(active.config, other);
-		const existing = await inspectProfileFile(other.root, file);
-		if (layer.profile && !other.profile && existing.state)
-			throw new RepoLibError(
-				`A shared version of “${file}” appeared. Review the sync again before adding a private copy.`,
-			);
-	}
+	const layers = shared?.layers ?? libraryLayers(active.config, active.context);
+	const checkLayer = shared?.checkLayer ?? sharePending<LibraryLayer, void>();
+	const inspect = shared?.inspect ?? payloadInspector();
+	await drainAll(
+		layers
+			.filter(other => layer.root !== other.root)
+			.map(async other => {
+				await checkLayer(other, () => assertLayer(active.config, other));
+				const existing = await inspectProfileFile(other.root, file, inspect);
+				if (layer.profile && !other.profile && existing.state)
+					throw new RepoLibError(
+						`A shared version of “${file}” appeared. Review the sync again before adding a private copy.`,
+					);
+			}),
+	);
 }
 
 /** Ask once about the complete set of destructive changes, after checking every destination. */
@@ -1475,6 +1585,7 @@ async function syncCopies(
 	await assertLibraryProjectPath(active.config, libraryPath);
 	const inspect = payloadInspector();
 	const checkLayer = sharePending<LibraryLayer, void>();
+	const allLayers = active.inventory ? libraryLayers(active.config, active.context) : undefined;
 	const staleAddition = () =>
 		new RepoLibError('A proposed addition changed during approval. Run push --all again to review the current files.');
 	const snapshots = await mapConcurrent(
@@ -1512,7 +1623,8 @@ async function syncCopies(
 				state = await captureCopyState(source, destination);
 			}
 			if (approved && !sameFileState(approved, state.source)) throw staleAddition();
-			if (!restoring && !state.destination) await checkProfilePath(active, relativePath, layer);
+			if (!restoring && !state.destination)
+				await checkProfilePath(active, relativePath, layer, {layers: allLayers, checkLayer, inspect});
 			if (!restoring && selection.discoveryOnly && state.destination) {
 				throw new RepoLibError('A discovered file is already in the library. Run discovery again.');
 			}
@@ -1673,8 +1785,21 @@ async function syncCopies(
 	const checkCleanup = cleanup && selectedRemovals?.size !== 0 ? () => cleanup.apply(selectedRemovals) : undefined;
 	if (active.inventory) {
 		const fresh = await inventory(current, active.context, ui.signal);
-		for (const {relativePath, layer, state} of changed) {
-			if (!restoring && !state.destination) await checkProfilePath(active, relativePath, layer);
+		if (!restoring) {
+			const additions = changed.filter(item => !item.state.destination);
+			if (additions.length) {
+				const layers = libraryLayers(current, active.context);
+				const checkLayer = sharePending<LibraryLayer, void>();
+				const inspect = payloadInspector();
+				await mapConcurrent(
+					additions,
+					METADATA_CONCURRENCY,
+					({relativePath, layer}) => checkProfilePath(active, relativePath, layer, {layers, checkLayer, inspect}),
+					ui.signal,
+				);
+			}
+		}
+		for (const {relativePath, layer} of changed) {
 			if (fileLayer(fresh, relativePath).root !== layer.root)
 				throw new RepoLibError('A file changed profile ownership during review. Review the sync again.');
 		}
@@ -1697,9 +1822,17 @@ async function scanForSync(ui: WorkflowUi, active: ActiveProject, tracked: Reado
 		[layerExclusions(context, layer.root), context.worktreePath, ui.signal] as const;
 	const filesForCleanup = new Map<string, {state: FileState; relative: string; layer: LibraryLayer}>();
 	const describe = (layer: LibraryLayer, file: string) => (layer.profile ? `${file} · ${layer.profile.name}` : file);
-	for (const layer of layers) {
-		if (layer.profile) await assertLayer(config, layer);
-		const preview = await planTrackedLibraryCleanup(layer.root, tracked, ...args(layer));
+	const previews = await mapConcurrent(
+		layers,
+		METADATA_CONCURRENCY,
+		async layer => {
+			if (layer.profile) await assertLayer(config, layer);
+			return planTrackedLibraryCleanup(layer.root, tracked, ...args(layer));
+		},
+		ui.signal,
+	);
+	for (const [index, layer] of layers.entries()) {
+		const preview = previews[index]!;
 		for (const [relative, state] of preview.files)
 			filesForCleanup.set(removalKey(layer, relative), {state, relative, layer});
 		for (const entry of preview.skipped) skipped.push(`${describe(layer, entry.relativePath)} (${entry.reason})`);
@@ -1711,19 +1844,24 @@ async function scanForSync(ui: WorkflowUi, active: ActiveProject, tracked: Reado
 					async apply(selected) {
 						const freshIndex = await getTrackedFileSet(context, ui.signal);
 						await assertLibraryProjectPath(config, context.libraryPath);
-						const approvedLayers = [];
-						for (const layer of layers) {
-							if (layer.profile) await assertLayer(config, layer);
-							const approved = new Map<string, FileState>();
-							for (const [key, file] of filesForCleanup)
-								if (file.layer === layer && (!selected || selected.has(key))) approved.set(file.relative, file.state);
-							const candidates = selected
-								? new Set([...approved.keys()].filter(file => freshIndex.has(file)))
-								: freshIndex;
-							const fresh = await planTrackedLibraryCleanup(layer.root, candidates, ...args(layer));
-							assertSameCleanupPlan(approved, fresh.files);
-							if (approved.size) approvedLayers.push({layer, approved});
-						}
+						const checkedLayers = await mapConcurrent(
+							layers,
+							METADATA_CONCURRENCY,
+							async layer => {
+								if (layer.profile) await assertLayer(config, layer);
+								const approved = new Map<string, FileState>();
+								for (const [key, file] of filesForCleanup)
+									if (file.layer === layer && (!selected || selected.has(key))) approved.set(file.relative, file.state);
+								const candidates = selected
+									? new Set([...approved.keys()].filter(file => freshIndex.has(file)))
+									: freshIndex;
+								const fresh = await planTrackedLibraryCleanup(layer.root, candidates, ...args(layer));
+								assertSameCleanupPlan(approved, fresh.files);
+								return approved.size ? {layer, approved} : undefined;
+							},
+							ui.signal,
+						);
+						const approvedLayers = checkedLayers.filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
 						for (const {layer, approved} of approvedLayers) {
 							await active.checkOwner();
 							await assertLayer(config, layer);
@@ -1739,6 +1877,7 @@ async function scanForSync(ui: WorkflowUi, active: ActiveProject, tracked: Reado
 									'Library paths changed while applying the approved removals. Review the remaining changes.',
 								);
 						}
+						return approvedLayers.length > 0;
 					},
 				}
 			: undefined;
@@ -1899,7 +2038,8 @@ async function syncLinkedFiles(ui: WorkflowUi, options: WorkflowOptions, file: s
 	const names = approved.map(copy => copy.relativePath);
 	const localWrites: string[] = [];
 	await using lock = await lockWorkspace(options);
-	await verifyProfileScope(active, names, ui.signal);
+	const verifyScope = lockedProfileScope(active);
+	await verifyScope(names, ui.signal);
 	const fresh = await reportInventory(active.config, context, ui.signal, 'linked');
 	await mapConcurrent(
 		approved,
@@ -1916,26 +2056,46 @@ async function syncLinkedFiles(ui: WorkflowUi, options: WorkflowOptions, file: s
 	// Stage every outgoing copy in the vault transaction before changing the
 	// checkout. The worktree has its own atomic replacement boundary per file.
 	try {
-		for (const copy of approved) {
-			if (sending.has(copy.relativePath)) await copyPlannedFile(ui, active, copy, false);
+		const outgoing = approved.filter(copy => sending.has(copy.relativePath));
+		if (outgoing.length > 1) {
+			const checks = concurrentChecks();
+			await mapConcurrent(
+				outgoing,
+				24,
+				copy => copyPlannedFile(ui, active, copy, false, verifyScope, checks),
+				ui.signal,
+			);
+		} else {
+			for (const copy of outgoing) await copyPlannedFile(ui, active, copy, false, verifyScope);
 		}
 		for (const copy of approved) {
 			if (sending.has(copy.relativePath) || matching.has(copy.relativePath)) continue;
-			await copyPlannedFile(ui, active, copy, true);
+			await copyPlannedFile(ui, active, copy, true, verifyScope);
 			localWrites.push(copy.relativePath);
 		}
 		await verifyProfileScope(active, names, ui.signal);
-		for (const copy of approved) {
-			const {relativePath: name, comparison} = copy;
-			if (!sending.has(name) && !matching.has(name)) continue;
-			const {source: saved, destination: local} = copyLocations(active, copy, true);
-			const captured = sending.has(name) ? copy.state.source : copy.state.destination;
-			const current = await inspectProfileFile(context.worktreePath, name);
-			if (!comparison || !captured || !sameFileState(captured, current.state)) throw staleReview();
-			if (matching.has(name)) {
-				if (comparison.localDigest !== (await fileDigest(local, captured, ui.signal))) throw staleReview();
-				session.tree.rememberMatch(saved, comparison.localDigest);
-			}
+		const finalChecks = approved.filter(({relativePath: name}) => sending.has(name) || matching.has(name));
+		if (finalChecks.length) {
+			const inspect = payloadInspector();
+			const hasMatches = finalChecks.some(({relativePath: name}) => matching.has(name));
+			const verified = await mapConcurrent(
+				finalChecks,
+				hasMatches ? COPY_PLAN_CONCURRENCY : METADATA_CONCURRENCY,
+				async copy => {
+					const {relativePath: name, comparison} = copy;
+					const {source: saved, destination: local} = copyLocations(active, copy, true);
+					const captured = sending.has(name) ? copy.state.source : copy.state.destination;
+					const current = await inspectProfileFile(context.worktreePath, name, inspect);
+					if (!comparison || !captured || !sameFileState(captured, current.state)) throw staleReview();
+					if (matching.has(name)) {
+						if (comparison.localDigest !== (await fileDigest(local, captured, ui.signal))) throw staleReview();
+						return {saved, digest: comparison.localDigest};
+					}
+					return undefined;
+				},
+				ui.signal,
+			);
+			for (const match of verified) if (match) session.tree.rememberMatch(match.saved, match.digest);
 		}
 		await lock.commit();
 	} catch (error) {
@@ -1993,7 +2153,8 @@ async function changeVaultLink(
 			registered = await activeProject(ui, options, {config, project: relative, file});
 		}
 	}
-	const {active, state} = await profileProject(options, ui.signal);
+	const tracked = new Set<string>();
+	const {active, state} = await profileProject(options, ui.signal, undefined, tracked);
 	const {context} = active;
 	const project = context.relativePath;
 	if (
@@ -2001,10 +2162,14 @@ async function changeVaultLink(
 		(registered && registered.context.relativePath !== project)
 	)
 		throw staleReview();
-	if (action === 'join' && !file) file = await pickOffer(project);
+	const pickedOffer = action === 'join' && !file;
+	if (pickedOffer) file = await pickOffer(project);
 	shareablePath(file, context.worktreePath);
-	const stored = await inspectProfileFile(context.libraryPath, file);
-	const local = await inspectProfileFile(context.worktreePath, file);
+	const inspect = payloadInspector();
+	const [stored, local] = await drainAll([
+		inspectProfileFile(context.libraryPath, file, inspect),
+		inspectProfileFile(context.worktreePath, file, inspect),
+	]);
 	const target = stored.path;
 	const display = transferText(JSON.stringify(file));
 	const linked = session.tree.linked(target);
@@ -2020,12 +2185,26 @@ async function changeVaultLink(
 		if (action === 'share' && linked) throw new RepoLibError('This file is already linked.');
 		if (action === 'detach' && !linked) throw new RepoLibError('This file is already private to this worktree.');
 	}
-	const check = async () => {
-		await verifyProfileScope(active, [file], ui.signal);
+	const checkLocked = async (verify: (files: readonly string[], signal?: AbortSignal) => Promise<unknown>) => {
+		await verify([file], ui.signal);
 		await verifyProfileFiles([stored, local], ui.signal);
 		if (session.tree.linked(target) !== linked) throw staleReview();
 	};
-	await check();
+	if (pickedOffer) {
+		await checkLocked((files, signal) => verifyProfileScope(active, files, signal));
+	} else {
+		const scope = {
+			config: active.config,
+			isChild: createNestedProjectMatcher(context.nestedProjects.map(child => child.worktreePath)),
+			tracked: await checkoutTrackedPathMatcher(context.worktreePath, tracked),
+		};
+		await drainAll([
+			assertScopeStorage(active.config, active, []),
+			assertFilesInScope(active, scope, [file], ui.signal),
+			verifyProfileFiles([stored, local], ui.signal),
+		]);
+		if (session.tree.linked(target) !== linked) throw staleReview();
+	}
 	await session.checkFresh();
 	const verb = action === 'share' ? 'Share' : action === 'join' ? 'Join' : 'Detach';
 	const detail =
@@ -2044,14 +2223,15 @@ async function changeVaultLink(
 		verb + ' file',
 	);
 	await using lock = await lockWorkspace(options);
-	await check();
+	const verifyScope = lockedProfileScope(active);
+	await checkLocked((files, signal) => verifyScope(files, signal));
 	session.tree.share(action, project, target);
 	// Do not publish a reference to a damaged or incompletely stored value.
 	const saved = await fileDigest(target, undefined, ui.signal);
 	// Joining a peer never imports its checkout history. A pre-existing
 	// different file needs an explicit choice on the first sync.
 	if (action !== 'detach' && local.state && !state.owners.get(payloadPathIdentity(file))?.profile) {
-		await verifyProfileScope(active, [file], ui.signal);
+		await verifyScope([file], ui.signal);
 		if (saved === (await fileDigest(local.path, local.state, ui.signal))) session.tree.rememberMatch(target, saved);
 	}
 	await verifyProfileScope(active, [file], ui.signal);
@@ -3313,6 +3493,7 @@ async function inspectSavedFiles(
 			try {
 				const isLinked = linked(file);
 				let linkChange: LinkChange | undefined;
+				let verified = false;
 				if (local) {
 					const cost = local.size > size ? local.size : size;
 					if (local.size !== size && !isLinked) condition = 'different';
@@ -3330,10 +3511,13 @@ async function inspectSavedFiles(
 							);
 							linkChange = item.comparison.change;
 							condition = !linkChange || linkChange === 'match' ? 'same' : 'different';
-						} else condition = (await filesEqual(source, destination, ui.signal, snapshot)) ? 'same' : 'different';
+						} else {
+							condition = (await filesEqual(source, destination, ui.signal, snapshot)) ? 'same' : 'different';
+							if (session) verified = true;
+						}
 					}
 				} else if (isLinked) linkChange = 'incoming';
-				await assertCopyState(source, destination, snapshot);
+				if (!verified) await assertCopyState(source, destination, snapshot);
 				if (
 					condition === 'missing' ||
 					condition === 'different' ||
@@ -3437,10 +3621,11 @@ export async function checkProjectsWorkflow(
 		)
 			throw changed();
 		await assertConfiguredRootsExist(config);
+		const rootChecks = concurrentChecks();
 		const inspect = async (id: string) => {
 			try {
 				const cwd = projectPaths(config, id).worktreePath;
-				await assertSafePath(worktreeRoot, cwd, {allowRoot: true, allowMissing: false});
+				await assertSafePath(worktreeRoot, cwd, {allowRoot: true, allowMissing: false, checks: rootChecks});
 				const selectedProject = {
 					root: await canonicalizePath(cwd),
 					worktreeRoot,
@@ -3459,41 +3644,166 @@ export async function checkProjectsWorkflow(
 			const available = new Set(projects);
 			for (const id of selected) if (!available.delete(id)) throw changed();
 		}
-		for (let start = 0; start < selected.length; start += COPY_PLAN_CONCURRENCY) {
-			const group = selected.slice(start, start + COPY_PLAN_CONCURRENCY);
-			const results = await mapConcurrent(group, COPY_PLAN_CONCURRENCY, inspect, ui.signal);
+		// A slow checkout must not idle the other slots. Report each finished
+		// prefix in request order, after checking the registry that covers it.
+		const finished = new Map<number, Awaited<ReturnType<typeof inspect>>>();
+		let reported = 0;
+		const report = async () => {
+			let end = reported;
+			while (finished.has(end)) end++;
 			if (!isDeepStrictEqual(config, await loadConfig(options))) throw changed();
 			await activeVault()?.checkFresh();
-			for (const [index, id] of group.entries()) {
+			while (reported < end) {
 				ui.signal?.throwIfAborted();
-				checked(id, results[index]);
+				const result = finished.get(reported);
+				finished.delete(reported);
+				checked(selected[reported++]!, result);
 			}
-		}
+		};
+		let reporting: Promise<void> | undefined;
+		await mapConcurrent(
+			selected,
+			COPY_PLAN_CONCURRENCY,
+			async (id, index) => {
+				finished.set(index, await inspect(id));
+				while (finished.has(reported))
+					await (reporting ??= report().finally(() => {
+						reporting = undefined;
+					}));
+			},
+			ui.signal,
+		);
 	});
 }
 
+interface ProfileScope {
+	config: RepoLibConfig;
+	isChild(target: string): boolean;
+	tracked(file: string): boolean;
+}
+
+async function assertScopeStorage(
+	config: RepoLibConfig,
+	{context}: ActiveProject,
+	layers: readonly LibraryLayer[],
+	checks?: DirectoryChecks,
+) {
+	await drainAll([
+		assertLibraryProjectPath(config, context.libraryPath, checks),
+		...layers.filter(layer => layer.profile).map(layer => assertLayer(config, layer, checks)),
+	]);
+}
+
+/** Read the live configuration and Git index, then check storage and every file. */
 async function verifyProfileScope(
 	active: ActiveProject,
 	files: readonly string[],
 	signal?: AbortSignal,
 	layers: readonly LibraryLayer[] = [],
-) {
+): Promise<ProfileScope | undefined> {
 	signal?.throwIfAborted();
 	const config = await currentProjectConfig(active);
 	const {context} = active;
 	const index = new Set<string>();
-	const checkStorage = async () => {
-		await assertLibraryProjectPath(config, context.libraryPath);
-		await drainAll(layers.filter(layer => layer.profile).map(layer => assertLayer(config, layer)));
-	};
-	if (!files.length) return checkStorage();
+	if (!files.length) {
+		await assertScopeStorage(config, active, layers);
+		return undefined;
+	}
 	const [nested] = await drainAll([
 		getProjectBoundaries(config, context.relativePath, signal, undefined, index),
-		checkStorage(),
+		assertScopeStorage(config, active, layers),
 	]);
-	const isChild = createNestedProjectMatcher(nested.map(child => child.worktreePath));
-	const tracked = await checkoutTrackedPathMatcher(context.worktreePath, index);
-	const inspect = payloadInspector();
+	const scope = {
+		config,
+		isChild: createNestedProjectMatcher(nested.map(child => child.worktreePath)),
+		tracked: await checkoutTrackedPathMatcher(context.worktreePath, index),
+	};
+	await assertFilesInScope(active, scope, files, signal);
+	return scope;
+}
+
+interface ScopeWitness {
+	marker: FileState;
+	indexPath: string;
+	index: FileState;
+	config: FileState;
+}
+
+/** Identify the files that determine Git ownership and project registration.
+ * Return nothing when a cheap comparison could miss a change. */
+async function scopeWitness(
+	active: ActiveProject,
+	signal?: AbortSignal,
+	previous?: ScopeWitness,
+): Promise<ScopeWitness | undefined> {
+	const read = async (target: string) => {
+		try {
+			return await lstat(target, {bigint: true});
+		} catch {
+			// The complete check reports a missing or inaccessible file.
+			return undefined;
+		}
+	};
+	const marker = await read(path.join(active.context.worktreePath, '.git'));
+	if (!marker || !(marker.isDirectory() || marker.isFile())) return undefined;
+	let indexPath: string;
+	if (marker.isDirectory()) indexPath = path.join(active.context.worktreePath, '.git', 'index');
+	else if (previous && sameFileState(previous.marker, marker)) indexPath = previous.indexPath;
+	else {
+		const {stdout, exitCode} = await runGit(
+			active.context,
+			['rev-parse', '--path-format=absolute', '--git-path', 'index'],
+			{allowExitCodes: [0, 128], localOnly: true, signal},
+		);
+		if (exitCode) return undefined;
+		indexPath = decodePathBytes(stdout).replace(/\r?\n$/u, '');
+	}
+	const [index, config] = await drainAll([read(indexPath), read(getConfigPath(active.options))]);
+	if (!index?.isFile() || !config?.isFile()) return undefined;
+	return {marker, indexPath, index, config};
+}
+
+/** Check each file of a change that holds the workspace lock. Storage, links,
+ * nested projects and the checkout are always inspected live. Git and the
+ * configuration are read again as soon as either file differs. Callers still
+ * run the complete check before publishing. */
+function lockedProfileScope(active: ActiveProject, layers: readonly LibraryLayer[] = []) {
+	let known: {witness: ScopeWitness; scope: ProfileScope} | undefined;
+	const verify = Object.assign(
+		async (files: readonly string[], signal?: AbortSignal, checks?: DirectoryChecks) => {
+			signal?.throwIfAborted();
+			// Capture before reading, so a change during the read is seen next time.
+			const witness = await scopeWitness(active, signal, known?.witness);
+			if (
+				!known ||
+				!witness ||
+				!(['marker', 'index', 'config'] as const).every(key => sameFileState(known!.witness[key], witness[key]))
+			) {
+				known = undefined;
+				const scope = await verifyProfileScope(active, files, signal, layers);
+				if (scope && witness) known = {witness, scope};
+				return;
+			}
+			verify.reused = true;
+			const {scope} = known;
+			const shared = checks ?? traversalChecks();
+			await active.checkOwner(shared);
+			await assertScopeStorage(scope.config, active, layers, shared);
+			await assertFilesInScope(active, scope, files, signal, shared);
+		},
+		{reused: false},
+	);
+	return verify;
+}
+
+async function assertFilesInScope(
+	{context}: ActiveProject,
+	{isChild, tracked}: ProfileScope,
+	files: readonly string[],
+	signal?: AbortSignal,
+	checks?: DirectoryChecks,
+) {
+	const inspect = payloadInspector(checks);
 	await mapConcurrent(
 		files,
 		METADATA_CONCURRENCY,
@@ -3505,8 +3815,8 @@ async function verifyProfileScope(
 			const nestedError = () =>
 				new RepoLibError(`“${file}” belongs to a nested project. No profile changes can be applied here.`);
 			if (isChild(path.join(context.worktreePath, fromPortablePath(file)))) throw nestedError();
-			for (const root of [context.worktreePath, context.libraryPath]) {
-				const entry = await inspect(root, file);
+			const entries = await drainAll([inspect(context.worktreePath, file), inspect(context.libraryPath, file)]);
+			for (const entry of entries) {
 				if (entry === 'nested-project') throw nestedError();
 				if (entry === 'non-directory') throw new RepoLibError(`A non-directory blocks path "${file}".`);
 				if (entry === 'link') throw new RepoLibError(`Symbolic links and junctions are not followed: "${file}".`);
@@ -3675,15 +3985,20 @@ async function switchProfile(
 	const verifyViews = async () => {
 		const current = await currentProjectConfig(active);
 		await assertLibraryProjectPath(current, context.libraryPath);
-		for (const view of [state, next]) {
-			const now = await inventory(current, context, ui.signal, view.primary.profile?.id ?? '');
+		const currentViews = await drainAll([
+			inventory(current, context, ui.signal, state.primary.profile?.id ?? ''),
+			inventory(current, context, ui.signal, next.primary.profile?.id ?? ''),
+		]);
+		for (const [index, view] of ([state, next] as const).entries()) {
+			const now = currentViews[index]!;
 			if (!isDeepStrictEqual(view.view, now.view) || !isDeepStrictEqual(view.skipped, now.skipped))
 				throw new RepoLibError('Profile files changed during review. Reload the project and try again.');
 		}
 	};
 	await using _lock = await lockWorkspace(active.options);
 	await verifyViews();
-	await verifyProfileScope(active, paths, ui.signal);
+	const verifyScope = lockedProfileScope(active, layers);
+	await verifyScope(paths, ui.signal);
 	await verifyProfileFiles(watched, ui.signal);
 	const profiles = config.profiles!.map(item =>
 		payloadPathIdentity(item.project) === payloadPathIdentity(context.relativePath)
@@ -3694,7 +4009,7 @@ async function switchProfile(
 	await applyProfileSwitch(
 		config.libraryRoot,
 		changes,
-		(file, recovering) => verifyProfileScope(active, [file], recovering ? undefined : ui.signal, layers),
+		(file, recovering, checks) => verifyScope([file], recovering ? undefined : ui.signal, checks),
 		async () => {
 			await verifyViews();
 			await verifyProfileScope(active, paths, ui.signal);
@@ -3769,7 +4084,8 @@ async function createProfile(
 	if (changes.length) await approveProfileChanges(ui, active, changes, 'duplicate', label, message);
 	else await confirmOrCancel(ui, message, label);
 	await using _lock = await lockWorkspace(options);
-	await verifyProfileScope(active, files, ui.signal);
+	const verifyScope = lockedProfileScope(active);
+	await verifyScope(files, ui.signal);
 	await assertLibraryProjectPath(config, root);
 	if (duplicate) {
 		const fresh = await inventory(config, context, ui.signal);
@@ -3788,15 +4104,39 @@ async function createProfile(
 	await libraryMkdir(container, {mode: 0o700});
 	try {
 		await libraryMkdir(root, {recursive: true, mode: 0o700});
-		for (const {before, after} of changes) {
-			ui.signal?.throwIfAborted();
-			await verifyProfileScope(active, [before.file], ui.signal);
-			await assertLibraryProjectPath(config, root);
-			if (session && after) {
-				await verifyProfileFile(after);
-				for await (const bytes of libraryRead(after.path, ui.signal, after.state ?? undefined)) bytes.fill(0);
-				session.tree.duplicateOverride(after.path, before.path);
-			} else await writeProfileFile(config.libraryRoot, before, after, ui.signal);
+		if (session && changes.length) {
+			// Duplicating into an encrypted vault only adds immutable blob references
+			// inside this uncommitted transaction. Authenticate concurrently, then
+			// attach references in review order before committing.
+			const shared = concurrentChecks();
+			await mapConcurrent(
+				changes,
+				24,
+				async ({before, after}) => {
+					if (!after) return;
+					const checks = traversalChecks(shared);
+					await drainAll([
+						verifyScope([before.file], ui.signal, checks),
+						assertLibraryProjectPath(config, root, checks),
+						verifyProfileFile(after, payloadInspector(checks)),
+					]);
+					for await (const bytes of libraryRead(after.path, ui.signal, after.state ?? undefined)) bytes.fill(0);
+				},
+				ui.signal,
+			);
+			for (const {before, after} of changes) {
+				ui.signal?.throwIfAborted();
+				if (after) session.tree.duplicateOverride(after.path, before.path);
+			}
+		} else {
+			for (const {before, after} of changes) {
+				ui.signal?.throwIfAborted();
+				const check = async (checks: DirectoryChecks) => {
+					await verifyScope([before.file], ui.signal, checks);
+					await assertLibraryProjectPath(config, root, checks);
+				};
+				await writeProfileFile(config.libraryRoot, before, after, ui.signal, check);
+			}
 		}
 		await verifyProfileScope(active, files, ui.signal);
 		ui.signal?.throwIfAborted();

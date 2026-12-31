@@ -177,7 +177,14 @@ exercise fresh review from a comparison and an edit during approval.
 
 The model assumes the eligibility checks in `syncLinkedFiles` and
 `copyPlannedFile` reflect the reviewed worktree and file, with a stable Git
-index and path during publication. The SQLite writer orders cooperating
+index and path during publication. While one operation holds the configuration
+lock, later files reuse its index read only if the `.git` entry, index and
+configuration keep the same file identity, size and timestamps. Any difference
+repeats the complete check. Paths are always inspected live. Uncommitted
+encrypted library writes inside a single transaction may stage concurrently
+while sharing only in-flight directory checks and rolling back atomically on
+failure; native checkout replacements remain ordered per file. [Profile scope
+tests](../tests/locked-profile-scope.test.ts) change each input between files. The SQLite writer orders cooperating
 library clients. An editor or Git process can still change the filesystem
 outside that protocol. Native replacements are atomic per file, with no
 transaction spanning a checkout and SQLite. Staging the outgoing changes
@@ -208,7 +215,8 @@ a write. A revoked key can finish verification or rollback of an already
 started, writer-owned profile switch only.
 
 The [database](../src/core/vault-database.ts) uses one local SQLite file with
-DELETE journaling and synchronous EXTRA. A configuration lock comes first,
+DELETE journaling and synchronous EXTRA. New files use 64 KiB pages. Existing
+files keep their page size, which does not affect the transaction protocol. A configuration lock comes first,
 then [BEGIN IMMEDIATE](https://www.sqlite.org/lang_transaction.html).
 Independent configuration files still contend on the same SQLite writer.
 A busy reservation can wait briefly with cancellation. The transaction

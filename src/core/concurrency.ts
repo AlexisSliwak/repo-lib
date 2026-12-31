@@ -42,6 +42,50 @@ export async function mapConcurrent<T, R>(
 	return results;
 }
 
+/** Visit a growing tree with one budget, however wide or deep it is. Each visit
+ * returns its children. Failure stops scheduling and drains started visits. */
+export async function visitConcurrent<T>(
+	roots: readonly T[],
+	limit: number,
+	visit: (item: T) => Promise<readonly T[]>,
+	signal?: AbortSignal,
+): Promise<void> {
+	if (!Number.isSafeInteger(limit) || limit <= 0) {
+		throw new RangeError('Concurrency limit must be a positive safe integer');
+	}
+	signal?.throwIfAborted();
+	if (!roots.length) return;
+	// Newest first keeps the backlog near the depth of the tree, not its width.
+	const queue = [...roots].reverse();
+	let active = 0;
+	let failed = false;
+	let failure: unknown;
+	await new Promise<void>(resolve => {
+		const schedule = () => {
+			while (!failed && active < limit && queue.length) {
+				active++;
+				void run(queue.pop()!);
+			}
+			if (!active) resolve();
+		};
+		const run = async (item: T) => {
+			try {
+				signal?.throwIfAborted();
+				const children = await visit(item);
+				for (let index = children.length - 1; index >= 0; index--) queue.push(children[index]!);
+			} catch (error) {
+				if (!failed) failure = error;
+				failed = true;
+			}
+			active--;
+			schedule();
+		};
+		schedule();
+	});
+	if (failed) throw failure;
+	signal?.throwIfAborted();
+}
+
 /** Concurrent siblings can share a read, but the next request must see fresh state. */
 export function sharePending<K, V>() {
 	const pending = new Map<K, Promise<V>>();

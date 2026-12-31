@@ -1,7 +1,8 @@
 import path from 'node:path';
 import {lstat, mkdir, open, readdir, realpath} from 'node:fs/promises';
 import {setTimeout as delay} from 'node:timers/promises';
-import type {DatabaseSync} from 'node:sqlite';
+import type {DatabaseSync, StatementSync} from 'node:sqlite';
+import {drainAll} from './concurrency.js';
 import {nativeStorage, staleReview} from './vault-context.js';
 import {assertSafePath} from './filesystem.js';
 import {VAULT_DIRECTORY} from './path-policy.js';
@@ -66,12 +67,16 @@ async function identity(root: string) {
 		const folder = path.join(root, VAULT_DIRECTORY);
 		const file = path.join(folder, vaultDatabaseName);
 		await assertSafePath(root, root, {allowRoot: true, allowMissing: false, location: 'outside-checkouts'});
-		if ((await realpath(root)) !== root) throw changed();
-		const roots = await readdir(root);
+		const [resolved, roots, parent, directory] = await drainAll([
+			realpath(root),
+			readdir(root),
+			checkEntry(root, true),
+			checkEntry(folder, true),
+		]);
+		if (resolved !== root) throw changed();
 		if (roots.length !== 1 || roots[0] !== VAULT_DIRECTORY) throw changed();
-		const parent = await checkEntry(root, true);
-		const directory = await checkEntry(folder, true);
-		for (const name of await readdir(folder)) {
+		const [entries, id] = await drainAll([readdir(folder), checkEntry(file, false)]);
+		for (const name of entries) {
 			if (name === vaultDatabaseName) continue;
 			// With DELETE journaling a writer may remove its journal between
 			// enumeration and inspection. No other sidecar format is supported.
@@ -82,7 +87,6 @@ async function identity(root: string) {
 				if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
 			}
 		}
-		const id = await checkEntry(file, false);
 		return parent + ':' + directory + ':' + id;
 	});
 }
@@ -102,10 +106,15 @@ async function createStorage(root: string) {
 	});
 }
 
-function readHeader(db: DatabaseSync) {
-	const row = db.prepare('SELECT vault,sealed FROM head WHERE slot=1 AND length(sealed)<=?').get(maxManifest);
+// Each result owns its bytes. Keep this view instead of copying them again.
+function resultBytes(value: Uint8Array) {
+	return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+}
+const headerQuery = 'SELECT vault,sealed FROM head WHERE slot=1 AND length(sealed)<=?';
+function readHeader(query: StatementSync) {
+	const row = query.get(maxManifest);
 	if (!row || !validId(row.vault) || !(row.sealed instanceof Uint8Array)) throw damagedVault();
-	return {id: row.vault, sealed: Buffer.from(row.sealed)};
+	return {id: row.vault, sealed: resultBytes(row.sealed)};
 }
 function checkSchema(db: DatabaseSync) {
 	const rows = db.prepare("SELECT sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name DESC").all();
@@ -116,6 +125,7 @@ function checkSchema(db: DatabaseSync) {
  * operation-local. No transaction spans a human prompt. */
 export class VaultDatabase {
 	#writing = false;
+	private readonly statements = new Map<string, StatementSync>();
 	private constructor(
 		private readonly db: DatabaseSync,
 		readonly root: string,
@@ -136,19 +146,28 @@ export class VaultDatabase {
 			db.exec('PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=0; PRAGMA synchronous=EXTRA;');
 			if (db.prepare('PRAGMA journal_mode').get()?.journal_mode !== 'delete') throw changed();
 			if (initial) {
+				// Fewer overflow pages per 256 KiB chunk. Only an empty database can
+				// adopt this, and existing libraries keep their page size.
+				db.exec('PRAGMA page_size=65536');
 				db.exec('BEGIN IMMEDIATE');
 				for (const ddl of schema) db.exec(ddl);
 				db.prepare('INSERT INTO head(slot,vault,sealed) VALUES(1,?,?)').run(initial.id, initial.sealed);
 				db.exec('COMMIT');
 			}
 			checkSchema(db);
-			const {id, sealed} = readHeader(db);
+			const {id, sealed} = readHeader(db.prepare(headerQuery));
 			if ((await identity(root)) !== location) throw changed();
 			return new VaultDatabase(db, root, id, location, sealed);
 		} catch (error) {
 			db.close();
 			return sqliteError(error);
 		}
+	}
+	/** Compile each fixed statement once per connection. Closing it releases them. */
+	private statement(sql: string) {
+		let prepared = this.statements.get(sql);
+		if (!prepared) this.statements.set(sql, (prepared = this.db.prepare(sql)));
+		return prepared;
 	}
 	get snapshot() {
 		return this.head;
@@ -165,7 +184,7 @@ export class VaultDatabase {
 			throw changed();
 	}
 	assertCurrent() {
-		const {id, sealed} = sqlite(() => readHeader(this.db));
+		const {id, sealed} = sqlite(() => readHeader(this.statement(headerQuery)));
 		if (id !== this.id || !this.head.equals(sealed)) throw staleReview();
 	}
 	async begin(signal?: AbortSignal) {
@@ -207,24 +226,26 @@ export class VaultDatabase {
 	}
 	readChunk(blob: string, part: number) {
 		const result = sqlite(() =>
-			this.db
-				.prepare('SELECT sealed FROM chunks WHERE blob=? AND part=? AND length(sealed)<=?')
-				.get(blob, part, maxChunk + 60),
+			this.statement('SELECT sealed FROM chunks WHERE blob=? AND part=? AND length(sealed)<=?').get(
+				blob,
+				part,
+				maxChunk + 60,
+			),
 		);
 		if (!(result?.sealed instanceof Uint8Array)) {
 			// A concurrent writer can retire old chunks while a reader holds the previous manifest.
 			this.assertCurrent();
 			throw damagedVault();
 		}
-		return Buffer.from(result.sealed);
+		return resultBytes(result.sealed);
 	}
 	insert(blob: string, part: number, bytes: Buffer) {
 		this.requireWriter();
-		sqlite(() => this.db.prepare('INSERT INTO chunks(blob,part,sealed) VALUES(?,?,?)').run(blob, part, bytes));
+		sqlite(() => this.statement('INSERT INTO chunks(blob,part,sealed) VALUES(?,?,?)').run(blob, part, bytes));
 	}
 	deleteBlob(blob: string) {
 		this.requireWriter();
-		sqlite(() => this.db.prepare('DELETE FROM chunks WHERE blob=?').run(blob));
+		sqlite(() => this.statement('DELETE FROM chunks WHERE blob=?').run(blob));
 	}
 	async publish(sealed: Buffer, signal?: AbortSignal, guard?: () => void) {
 		this.requireWriter();
@@ -234,7 +255,7 @@ export class VaultDatabase {
 		signal?.throwIfAborted();
 		guard?.();
 		const updated = sqlite(() =>
-			this.db.prepare('UPDATE head SET sealed=? WHERE slot=1 AND vault=? AND sealed=?').run(sealed, this.id, this.head),
+			this.statement('UPDATE head SET sealed=? WHERE slot=1 AND vault=? AND sealed=?').run(sealed, this.id, this.head),
 		);
 		if (updated.changes !== 1) throw staleReview();
 		for (let attempt = 0; ; attempt++) {

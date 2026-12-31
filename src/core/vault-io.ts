@@ -9,6 +9,7 @@ import {vaultFiles} from './vault-context.js';
  * after consuming the entire input, including its final validation after EOF. */
 export interface VaultFiles {
 	readonly root: string;
+	readonly rootIdentity?: string;
 	stat(target: string): {directory: boolean; size: bigint; ino: bigint; revision: bigint} | undefined;
 	children(target: string): {name: string; directory: boolean}[];
 	canonical(target: string): string;

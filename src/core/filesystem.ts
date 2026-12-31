@@ -3,7 +3,7 @@ import path from 'node:path';
 import {constants, type Dirent} from 'node:fs';
 import {setImmediate as yieldToEventLoop} from 'node:timers/promises';
 import {replaceFileAtomic} from './atomic-file.js';
-import {drainAll, mapConcurrent, sharePending} from './concurrency.js';
+import {drainAll, mapConcurrent, sharePending, visitConcurrent} from './concurrency.js';
 import {RepoLibError} from './errors.js';
 import {vaultFiles} from './vault-context.js';
 import {
@@ -58,20 +58,31 @@ export interface CopyFileState {
 	readonly destination: FileState | null;
 }
 
+type Entry = NonNullable<Awaited<ReturnType<typeof libraryStat>>> | 'missing' | 'link' | 'directory' | 'special';
+
+interface EntryRecord {
+	readonly entry: Entry;
+	readonly directory?: FileState;
+}
+
 // A regular file's first inspection is also its comparison snapshot.
-async function payloadEntry(target: string, allowBlocked = false, physical = false) {
+async function inspectPayloadRecord(target: string, allowBlocked = false, physical = false): Promise<EntryRecord> {
 	try {
 		const value = physical ? await lstat(target, {bigint: true}) : await libraryStat(target);
-		if (!value) return 'missing' as const;
-		if (value.isSymbolicLink()) return 'link' as const;
-		if (value.isFile()) return value;
-		if (value.isDirectory()) return 'directory' as const;
-		return 'special' as const;
+		if (!value) return {entry: 'missing'};
+		if (value.isSymbolicLink()) return {entry: 'link'};
+		if (value.isFile()) return {entry: value};
+		if (value.isDirectory()) return {entry: 'directory', directory: value};
+		return {entry: 'special'};
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
-		if (code === 'ENOENT' || (allowBlocked && code === 'ENOTDIR')) return 'missing' as const;
+		if (code === 'ENOENT' || (allowBlocked && code === 'ENOTDIR')) return {entry: 'missing'};
 		throw error;
 	}
+}
+
+async function payloadEntry(target: string, allowBlocked = false, physical = false) {
+	return (await inspectPayloadRecord(target, allowBlocked, physical)).entry;
 }
 
 export async function fileState(target: string, role: 'source' | 'destination'): Promise<FileState | null> {
@@ -149,7 +160,6 @@ export async function assertCopyState(source: string, destination: string, expec
 		);
 }
 
-type Entry = Awaited<ReturnType<typeof payloadEntry>>;
 function entryType(entry: Entry) {
 	return typeof entry === 'string' ? entry : ('file' as const);
 }
@@ -180,16 +190,32 @@ export async function hasGitProjectBoundary(directory: string): Promise<boolean>
 	return (await gitEntry(directory, '.git')) !== 'missing' || (await isGitAdministrativeDirectory(directory));
 }
 
+async function hasGitProjectBoundaryConcurrent(directory: string): Promise<boolean> {
+	const [marker, administrative] = await Promise.allSettled([
+		gitEntry(directory, '.git'),
+		isGitAdministrativeDirectory(directory),
+	]);
+	if (marker.status === 'rejected') throw marker.reason;
+	if (marker.value !== 'missing') return true;
+	if (administrative.status === 'rejected') throw administrative.reason;
+	return administrative.value;
+}
+
 export async function assertOutsideGitAdministration(root: string, library = false): Promise<void> {
 	await inspectSafePath(root, root, {allowRoot: true, location: library ? 'outside-checkouts' : 'outside-metadata'});
 }
 
 async function checkLocation(root: string, directory: string, policy: NonNullable<SafePathOptions['location']>) {
-	if (
-		policy !== 'outside-metadata' &&
-		(directory !== root || policy === 'library') &&
-		(await gitEntry(directory, '.git')) !== 'missing'
-	) {
+	// Both names are siblings in a directory already known to be real. An error
+	// or marker at .git still takes precedence over the administrative check.
+	const [marker, administrative] = await Promise.allSettled([
+		policy !== 'outside-metadata' && (directory !== root || policy === 'library')
+			? gitEntry(directory, '.git')
+			: Promise.resolve('missing' as const),
+		isGitAdministrativeDirectory(directory),
+	]);
+	if (marker.status === 'rejected') throw marker.reason;
+	if (marker.value !== 'missing') {
 		if (directory === root)
 			throw new RepoLibError(
 				`The configured library root contains Git metadata: "${root}". Choose a library outside this Git worktree.`,
@@ -198,7 +224,8 @@ async function checkLocation(root: string, directory: string, policy: NonNullabl
 			'The library is inside a Git checkout. Move it outside every Git checkout before continuing.',
 		);
 	}
-	if (await isGitAdministrativeDirectory(directory))
+	if (administrative.status === 'rejected') throw administrative.reason;
+	if (administrative.value)
 		throw new RepoLibError(
 			`The directory "${root}" is inside Git administration at "${directory}". Choose another directory.`,
 		);
@@ -208,9 +235,9 @@ export async function crossesNestedGitWorktree(
 	projectRoot: string,
 	candidate: string,
 	removedTrackedSymlinks?: ReadonlySet<string>,
-	checks?: ReturnType<typeof concurrentChecks>,
+	checks: DirectoryChecks = liveChecks,
 ): Promise<boolean> {
-	const [inspect, boundary] = checks ?? [payloadEntry, hasGitProjectBoundary];
+	const {inspect, boundary} = checks;
 	const root = path.resolve(projectRoot);
 	const absolute = path.resolve(candidate);
 	if (!isPathInside(root, absolute, {allowEqual: false})) {
@@ -222,7 +249,7 @@ export async function crossesNestedGitWorktree(
 	const components = path.relative(root, absolute).split(path.sep);
 	for (const [index, component] of components.entries()) {
 		cursor = path.join(cursor, component);
-		const type = await inspect(cursor, true);
+		const type = await inspect(cursor);
 		if (type === 'link' && index < components.length - 1) {
 			// A Git tree update can remove its own tracked link before creating
 			// files at this location. Stop here without inspecting its referent.
@@ -273,7 +300,7 @@ export async function assertSameNativePathIdentity(first: string, second: string
 }
 
 interface CopyChecks {
-	checks?: ReturnType<typeof concurrentChecks> | undefined;
+	checks?: DirectoryChecks | undefined;
 	libraryRoot?: string;
 	signal?: AbortSignal | undefined;
 }
@@ -296,13 +323,13 @@ export async function checkedPath(root: string, target: string, options: SafePat
 	return result;
 }
 
-async function inspectSafePath(
+export async function inspectSafePath(
 	root: string,
 	target: string,
 	options: SafePathOptions & {inspectParent?: boolean},
 	crossesExcludedRoot?: (candidate: string) => boolean,
 ) {
-	const [inspect, boundary] = options.checks ?? [payloadEntry, hasGitProjectBoundary];
+	const {inspect, payloadBoundary, location: checkAncestor, canonical: fullPath} = options.checks ?? liveChecks;
 	if (!isWellFormedUnicode(root) || !isWellFormedUnicode(target)) {
 		throw new RepoLibError('Paths must contain well-formed Unicode characters.');
 	}
@@ -338,47 +365,74 @@ async function inspectSafePath(
 			: Infinity;
 	if (location && components.slice(0, rootDepth).some(isGitMetadataName))
 		throw new RepoLibError(`The directory "${root}" is inside Git administration. Choose another directory.`);
-	if (location && !rootDepth) await checkLocation(base, base, location);
+	const ok = Symbol();
+	const ancestorChecks: Promise<unknown>[] = [];
+	const startAncestorCheck = (promise: Promise<void>) => {
+		ancestorChecks.push(
+			promise.then(
+				() => ok,
+				error => error,
+			),
+		);
+	};
+	const drainAncestors = async () => {
+		if (!ancestorChecks.length) return;
+		const results = await Promise.all(ancestorChecks.splice(0));
+		for (const result of results) {
+			if (result !== ok) throw result;
+		}
+	};
+	if (location && !rootDepth) startAncestorCheck(checkAncestor(base, base, location));
 	let skipped: 'reserved' | 'nested-project' | undefined;
 	let cursor = filesystemRoot;
 	let existingPath = filesystemRoot;
 	let entry: Entry = 'directory';
-	for (const [index, part] of components.entries()) {
-		cursor = path.join(cursor, part);
-		const isPayload = index >= rootDepth;
-		if (isPayload && crossesExcludedRoot) {
-			if (isReservedSegment(part)) skipped = 'reserved';
-			else if (crossesExcludedRoot(cursor)) skipped = 'nested-project';
-			if (skipped) break;
-		}
-		entry = await inspect(cursor, true);
-		const type = entryType(entry);
-		if (type === 'link') {
-			throw new RepoLibError(`Symbolic links and junctions are not followed: "${cursor}".`);
-		}
-		if (type === 'missing') {
-			if (options.allowMissing ?? true) {
+	try {
+		for (const [index, part] of components.entries()) {
+			cursor = path.join(cursor, part);
+			const isPayload = index >= rootDepth;
+			if (isPayload) await drainAncestors();
+			if (isPayload && crossesExcludedRoot) {
+				if (isReservedSegment(part)) skipped = 'reserved';
+				else if (crossesExcludedRoot(cursor)) skipped = 'nested-project';
+				if (skipped) break;
+			}
+			entry = await inspect(cursor);
+			const type = entryType(entry);
+			if (type === 'link') {
+				await drainAncestors();
+				throw new RepoLibError(`Symbolic links and junctions are not followed: "${cursor}".`);
+			}
+			if (type === 'missing') {
+				await drainAncestors();
+				if (options.allowMissing ?? true) {
+					break;
+				}
+				throw new RepoLibError(`Path does not exist: "${cursor}".`);
+			}
+			if (location && !isPayload && type === 'directory') startAncestorCheck(checkAncestor(base, cursor, location));
+			const requireDirectory =
+				cursor !== resolvedTarget || (cursor === resolvedRoot && (!location || location === 'library'));
+			existingPath = cursor;
+			if (requireDirectory && type !== 'directory') {
+				await drainAncestors();
+				if (isPayload && options.inspectParent) break;
+				throw new RepoLibError(`A non-directory blocks path "${target}".`);
+			}
+			if (isPayload && type === 'directory' && (await payloadBoundary(cursor))) {
+				skipped = 'nested-project';
 				break;
 			}
-			throw new RepoLibError(`Path does not exist: "${cursor}".`);
 		}
-		if (location && !isPayload && type === 'directory') await checkLocation(base, cursor, location);
-		const requireDirectory =
-			cursor !== resolvedTarget || (cursor === resolvedRoot && (!location || location === 'library'));
-		existingPath = cursor;
-		if (requireDirectory && type !== 'directory') {
-			if (isPayload && options.inspectParent) break;
-			throw new RepoLibError(`A non-directory blocks path "${target}".`);
-		}
-		if (isPayload && type === 'directory' && (await boundary(cursor))) {
-			skipped = 'nested-project';
-			break;
-		}
+		await drainAncestors();
+	} catch (error) {
+		await drainAncestors();
+		throw error;
 	}
 	// NTFS short names can alias tracked files, metadata, or nested roots without
 	// being links. Check the existing prefix even when the final path is missing.
 	if (process.platform === 'win32') {
-		const canonical = await fullName(existingPath);
+		const canonical = await fullPath(existingPath);
 		if (!spellingIsInside(resolvedRoot, resolvedTarget, options.allowRoot ?? false)) {
 			// The ordinary exact-spelling path adds no inspections. For a differing
 			// case spelling, validate the declared root independently:
@@ -405,13 +459,80 @@ async function fullName(target: string) {
 
 // Metadata checks use no payload handles. Share only overlapping requests.
 export const METADATA_CONCURRENCY = 48;
+export interface DirectoryChecks {
+	inspect(target: string): Promise<Entry>;
+	directoryIdentity(target: string, label: string): Promise<FileState>;
+	boundary(directory: string): Promise<boolean>;
+	payloadBoundary(directory: string): Promise<boolean>;
+	location(root: string, directory: string, policy: NonNullable<SafePathOptions['location']>): Promise<void>;
+	canonical(target: string): Promise<string>;
+}
+async function directoryFromRecord(
+	read: () => Promise<EntryRecord>,
+	target: string,
+	label: string,
+): Promise<FileState> {
+	let record: EntryRecord;
+	try {
+		record = await read();
+	} catch (error) {
+		throw new RepoLibError(`${label} does not exist: "${target}".`, 1, {cause: error});
+	}
+	if (record.entry === 'missing') throw new RepoLibError(`${label} does not exist: "${target}".`);
+	if (!record.directory) {
+		throw new RepoLibError(`${label} must be a real directory, not a link: "${target}".`);
+	}
+	return record.directory;
+}
+const recordReaders = new WeakMap<DirectoryChecks, (target: string) => Promise<EntryRecord>>();
+const liveChecks: DirectoryChecks = {
+	inspect: target => payloadEntry(target, true),
+	directoryIdentity: (target, label) => directoryFromRecord(() => inspectPayloadRecord(target, true), target, label),
+	boundary: hasGitProjectBoundary,
+	payloadBoundary: hasGitProjectBoundaryConcurrent,
+	location: checkLocation,
+	canonical: fullName,
+};
+recordReaders.set(liveChecks, target => inspectPayloadRecord(target, true));
+function sharedChecks(share: typeof sharePending, checks: DirectoryChecks): DirectoryChecks {
+	const records = share<string, EntryRecord>();
+	const boundaries = share<string, boolean>();
+	const payloadBoundaries = share<string, boolean>();
+	const locations = share<string, void>();
+	const names = share<string, string>();
+	const parentReader = recordReaders.get(checks);
+	const readRecord = (target: string) =>
+		records(target, () => (parentReader ? parentReader(target) : checks.inspect(target).then(entry => ({entry}))));
+	const wrapped: DirectoryChecks = {
+		inspect: target => readRecord(target).then(record => record.entry),
+		directoryIdentity: (target, label) =>
+			parentReader
+				? directoryFromRecord(() => readRecord(target), target, label)
+				: checks.directoryIdentity(target, label),
+		boundary: target => boundaries(target, () => checks.boundary(target)),
+		payloadBoundary: target => payloadBoundaries(target, () => checks.payloadBoundary(target)),
+		location: (root, directory, policy) =>
+			locations([policy, root, directory].join('\0'), () => checks.location(root, directory, policy)),
+		canonical: target => names(target, () => checks.canonical(target)),
+	};
+	if (parentReader) recordReaders.set(wrapped, readRecord);
+	return wrapped;
+}
 export function concurrentChecks() {
-	const typeCheck = sharePending<string, Entry>();
-	const boundaryCheck = sharePending<string, boolean>();
-	return [
-		(target: string) => typeCheck(target, () => payloadEntry(target, true)),
-		(target: string) => boundaryCheck(target, () => hasGitProjectBoundary(target)),
-	] as const;
+	return sharedChecks(sharePending, liveChecks);
+}
+/** One traversal of several related paths. Every component is inspected live
+ * once, in order, before anything below it. Discard this when the traversal
+ * finishes. Never keep it across staging, a write, approval or another check. */
+export function traversalChecks(checks: DirectoryChecks = liveChecks) {
+	return sharedChecks(<K, V>() => {
+		const seen = new Map<K, Promise<V>>();
+		return (key: K, read: () => Promise<V>) => {
+			let result = seen.get(key);
+			if (!result) seen.set(key, (result = read()));
+			return result;
+		};
+	}, checks);
 }
 
 /** Recheck the parent before touching a child from an earlier directory listing. */
@@ -424,9 +545,8 @@ export function scanDirectoryGuard(root: string, kind: 'projects' | 'payload') {
 		);
 }
 
-export function payloadInspector() {
+export function payloadInspector(checks = concurrentChecks()) {
 	const parents = sharePending<string, Awaited<ReturnType<typeof inspectSafePath>>>();
-	const checks = concurrentChecks();
 	return async (root: string, file: string) => {
 		const target = path.join(root, fromPortablePath(file));
 		if (hasWindowsStreamPath(target)) throw new RepoLibError('Windows alternate data streams are not supported.');
@@ -483,20 +603,25 @@ async function walkWithinBoundaries(
 		return true;
 	};
 
-	const visit = async (directory: string, limit: number): Promise<void> => {
+	interface Folder {
+		parent: string;
+		absolute: string;
+		relativePath: string;
+	}
+	const list = async (directory: string): Promise<Folder[]> => {
 		signal?.throwIfAborted();
+		const folders: Folder[] = [];
 		let entries;
 		try {
 			entries = await libraryEntries(directory);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-				return;
+				return folders;
 			}
 			throw error;
 		}
 
 		signal?.throwIfAborted();
-		const folders: {absolute: string; relativePath: string}[] = [];
 		for (const [index, entry] of entries.entries()) {
 			// A flat directory can contain no further I/O. Give queued Ctrl-C
 			// events a turn even while processing a long run of regular files.
@@ -508,39 +633,35 @@ async function walkWithinBoundaries(
 
 			if (isReservedPayloadPath(relativePath)) skipped.set(relativePath, 'reserved');
 			else if (crossesExcludedRoot(absolute)) skipped.set(relativePath, 'nested-project');
-			else if (!recordLeaf(entry, relativePath)) folders.push({absolute, relativePath});
+			else if (!recordLeaf(entry, relativePath)) folders.push({parent: directory, absolute, relativePath});
 		}
-		if (!folders.length) return;
-		// Split one traversal budget among branches. Check each directory
-		// immediately before descent, including the mirror's live ancestors.
-		const share = Math.max(1, Math.floor(limit / folders.length));
-		await mapConcurrent(
-			folders,
-			limit,
-			async ({absolute, relativePath}) => {
-				await guard(directory);
-				const entry = await libraryStat(absolute);
-				if (!entry) throw new RepoLibError('Library directory changed during traversal.');
-				if (recordLeaf(entry, relativePath)) return;
-				if (
-					(await hasGitProjectBoundary(absolute)) ||
-					(mirrorRoot &&
-						(await crossesNestedGitWorktree(
-							mirrorRoot,
-							path.join(mirrorRoot, fromPortablePath(relativePath)),
-							undefined,
-							checks,
-						)))
-				)
-					skipped.set(relativePath, 'nested-project');
-				else await visit(absolute, share);
-			},
-			signal,
-		);
+		return folders;
+	};
+	// One budget covers the whole walk. Check each directory immediately
+	// before descent, including the mirror's live ancestors.
+	const visit = async ({parent, absolute, relativePath}: Folder): Promise<Folder[]> => {
+		await guard(parent);
+		const entry = await libraryStat(absolute);
+		if (!entry) throw new RepoLibError('Library directory changed during traversal.');
+		if (recordLeaf(entry, relativePath)) return [];
+		if (
+			(await hasGitProjectBoundary(absolute)) ||
+			(mirrorRoot &&
+				(await crossesNestedGitWorktree(
+					mirrorRoot,
+					path.join(mirrorRoot, fromPortablePath(relativePath)),
+					undefined,
+					checks,
+				)))
+		) {
+			skipped.set(relativePath, 'nested-project');
+			return [];
+		}
+		return list(absolute);
 	};
 
 	await assertSafePath(resolvedRoot, resolvedRoot, {allowRoot: true});
-	await visit(resolvedRoot, 12);
+	await visitConcurrent(await list(resolvedRoot), 12, visit, signal);
 	signal?.throwIfAborted();
 	return {
 		files: sortPayloadPaths(files),
@@ -639,6 +760,26 @@ export async function collectSelectedFiles(
 	return {files: sortPayloadPaths([...files.values()]), skipped};
 }
 
+function assertCheckedCopyState(
+	source: string,
+	destination: string,
+	from: Entry,
+	to: Entry,
+	expected: CopyFileState,
+): void {
+	const first = typeof from === 'string' ? null : from;
+	const second = typeof to === 'string' ? (to === 'missing' ? null : undefined) : to;
+	const target = !sameFileState(expected.source, first)
+		? source
+		: second === undefined || !sameFileState(expected.destination, second)
+			? destination
+			: null;
+	if (target)
+		throw new RepoLibError(
+			`File changed since the copy was planned: "${target}". No replacement was made for this file; retry after other writers have stopped.`,
+		);
+}
+
 export async function copyFileAtomic(
 	source: string,
 	destination: string,
@@ -646,23 +787,32 @@ export async function copyFileAtomic(
 	expectedState?: CopyFileState,
 	sourceRoot: string = path.dirname(source),
 	options: CopyChecks & {
+		/** Ownership checks at the start of the first traversal, before the source is read. */
+		beforeCopy?: (checks: DirectoryChecks) => Promise<void>;
 		/** Counts bytes staged in a vault transaction, before the file is published. */
 		onEncryptedChunk?: (length: number) => void;
 		/** Linked copies verify Git ownership and the reviewed bytes at publication. */
 		linked?: {
-			beforePublish: () => Promise<void>;
+			beforePublish: (checks?: DirectoryChecks) => Promise<void>;
 			onChunk: (bytes: Buffer) => void;
 		};
 	} = {},
 ): Promise<void> {
-	const {signal} = options;
+	const {signal, libraryRoot} = options;
 	signal?.throwIfAborted();
-	const checkBoundaries = () =>
-		drainAll([
-			checkedPath(destinationRoot, destination, {rejectNested: true, ...options}),
-			checkedPath(sourceRoot, source, {allowMissing: false, rejectNested: true, ...options}),
+	// Both paths usually have most of their ancestors in common. Each call is
+	// a new live traversal, so staging can never outlast an earlier inspection.
+	const checkBoundaries = async (before?: typeof options.beforeCopy) => {
+		const checks = traversalChecks(options.checks);
+		const shared = {rejectNested: true, checks, ...(libraryRoot !== undefined && {libraryRoot})};
+		const [, to, from] = await drainAll([
+			before ? before(checks) : Promise.resolve(),
+			checkedPath(destinationRoot, destination, shared),
+			checkedPath(sourceRoot, source, {allowMissing: false, ...shared}),
 		]);
-	const [to, from] = await checkBoundaries();
+		return [to, from] as const;
+	};
+	const [to, from] = await checkBoundaries(options.beforeCopy);
 	signal?.throwIfAborted();
 	if (typeof from.entry === 'string') throw new RepoLibError(`Only regular files can be copied: "${source}".`);
 	if (typeof to.entry === 'string' && to.entry !== 'missing')
@@ -671,20 +821,24 @@ export async function copyFileAtomic(
 	if (to.missingParent && !expected.destination) {
 		const parent = path.dirname(destination);
 		await libraryMkdir(parent, {recursive: true, mode: 0o700});
+		// Never attach to a concurrent sibling's pre-mkdir 'missing' lookup.
 		await assertSafePath(destinationRoot, parent, {
 			allowRoot: true,
 			allowMissing: false,
 			rejectNested: true,
-			...options,
+			...(libraryRoot !== undefined && {libraryRoot}),
 		});
+		// Creating missing directories ran after the initial traversal.
+		await assertCopyState(source, destination, expected);
+	} else if (expectedState) {
+		assertCheckedCopyState(source, destination, from.entry, to.entry, expected);
 	}
-	// Either walk (or creating missing directories) can outlast the other.
-	await assertCopyState(source, destination, expected);
 	signal?.throwIfAborted();
 	const recheck = async () => {
-		await options.linked?.beforePublish();
-		await checkBoundaries();
-		await assertCopyState(source, destination, expected);
+		const [recheckedTo, recheckedFrom] = await checkBoundaries(
+			options.linked ? checks => options.linked!.beforePublish(checks) : undefined,
+		);
+		assertCheckedCopyState(source, destination, recheckedFrom.entry, recheckedTo.entry, expected);
 		signal?.throwIfAborted();
 	};
 	async function* chunks() {
@@ -719,7 +873,14 @@ export async function copyFileAtomic(
 				const changed = () => new RepoLibError('The temporary restore file changed. Review the restore again.');
 				let staged: FileState;
 				try {
-					await handle.writeFile(chunks(), {signal});
+					for await (const chunk of chunks()) {
+						let offset = 0;
+						while (offset < chunk.length) {
+							signal?.throwIfAborted();
+							const {bytesWritten} = await handle.write(chunk, offset, chunk.length - offset);
+							offset += bytesWritten;
+						}
+					}
 					await handle.sync();
 					const current = await handle.stat({bigint: true});
 					if (!current.isFile() || current.size !== expected.source.size || current.nlink !== 1n) throw changed();
@@ -749,10 +910,17 @@ export async function copyFileAtomic(
 /** The vault and native reader can yield differently sized chunks. Drain both
  * through authenticated EOF, including when their first bytes differ. */
 async function compareVaultFiles(first: string, second: string, signal?: AbortSignal, expected?: CopyFileState) {
-	const [source, destination] = await drainAll([fileState(first, 'source'), fileState(second, 'destination')]);
-	if (expected && (!sameFileState(expected.source, source) || !sameFileState(expected.destination, destination)))
-		throw new RepoLibError('File changed while comparing the two copies.');
-	if (!source || !destination || source.size !== destination.size) return false;
+	let source: FileState | null;
+	let destination: FileState | null;
+	if (expected && expected.destination && expected.source.size === expected.destination.size) {
+		source = expected.source;
+		destination = expected.destination;
+	} else {
+		[source, destination] = await drainAll([fileState(first, 'source'), fileState(second, 'destination')]);
+		if (expected && (!sameFileState(expected.source, source) || !sameFileState(expected.destination, destination)))
+			throw new RepoLibError('File changed while comparing the two copies.');
+		if (!source || !destination || source.size !== destination.size) return false;
+	}
 	const other = libraryRead(second, signal, destination);
 	let remaining: Buffer | undefined;
 	let equal = true;
@@ -776,6 +944,15 @@ async function compareVaultFiles(first: string, second: string, signal?: AbortSi
 		await assertCopyState(first, second, {source, destination});
 		signal?.throwIfAborted();
 		return equal;
+	} catch (error) {
+		if (
+			expected &&
+			error instanceof Error &&
+			'code' in error &&
+			(error.code === 'ENOENT' || error.code === 'EISDIR' || error.code === 'ENOTDIR')
+		)
+			throw new RepoLibError('File changed while comparing the two copies.');
+		throw error;
 	} finally {
 		await other.return(undefined);
 	}
@@ -883,10 +1060,81 @@ export async function caseInsensitiveCheckout(root: string) {
 	return marker.dev === alternate.dev && marker.ino === alternate.ino;
 }
 
-async function directoryNames(directory: string) {
-	return vaultFiles(directory)
-		? (await libraryEntries(directory)).map(entry => entry.name)
-		: readdir(directory, {encoding: 'buffer'});
+interface DirectorySnapshot {
+	names: ReadonlySet<string>;
+	/** Lowercase names for plaintext storage. Encrypted storage has no aliases
+	 * beyond an exact lookup. Null when a name needs the native volume's rules. */
+	folded?: ReadonlySet<string> | null;
+}
+
+/** Snapshot names once. A missing directory cannot contain an indexed path. */
+async function snapshotDirectory(directory: string): Promise<DirectorySnapshot> {
+	try {
+		if (vaultFiles(directory)) {
+			const entries = await libraryEntries(directory);
+			return {names: new Set(entries.map(entry => payloadPathIdentity(decodePathBytes(entry.name))))};
+		}
+		const entries = (await readdir(directory, {encoding: 'buffer'})).map(decodePathBytes);
+		return {
+			names: new Set(entries.map(payloadPathIdentity)),
+			folded: entries.every(name => /^[\x20-\x7e]*$/u.test(name))
+				? new Set(entries.map(name => name.toLowerCase()))
+				: null,
+		};
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+		return {names: new Set()};
+	}
+}
+
+function isSimpleAsciiFilename(name: string): boolean {
+	const length = name.length;
+	if (length === 0) return false;
+	for (let i = 0; i < length - 1; i++) {
+		const code = name.charCodeAt(i);
+		if (code < 0x20 || code > 0x7d) return false;
+	}
+	const last = name.charCodeAt(length - 1);
+	return last >= 0x21 && last <= 0x7d && last !== 0x2e;
+}
+
+/** Decide from names alone only if no native spelling rule can match an entry.
+ * Generated Windows short names contain a tilde. Windows also drops trailing
+ * dots and spaces. Unicode names can fold or normalize differently per volume. */
+function cannotAlias(name: string, {names, folded}: DirectorySnapshot) {
+	if (folded === undefined || !names.size) return true;
+	return folded !== null && isSimpleAsciiFilename(name) && !folded.has(name.toLowerCase());
+}
+
+/** True only when relativePath is a normalized, well-formed portable relative
+ * path that resolves strictly inside any absolute root with lossless relative mapping. */
+function isCleanPortableRelativePath(value: string): boolean {
+	const length = value.length;
+	if (length === 0) return false;
+	const isWin32 = process.platform === 'win32';
+	let start = 0;
+	for (let i = 0; i <= length; i++) {
+		const code = i < length ? value.charCodeAt(i) : 47;
+		if (code === 47) {
+			const segmentLength = i - start;
+			if (segmentLength === 0) return false;
+			if (segmentLength === 1 && value.charCodeAt(start) === 46) return false;
+			if (segmentLength === 2 && value.charCodeAt(start) === 46 && value.charCodeAt(start + 1) === 46) return false;
+			start = i + 1;
+		} else if (isWin32 && (code === 92 || code === 58)) {
+			return false;
+		} else if (code >= 0xd800 && code <= 0xdfff) {
+			if (code <= 0xdbff && i + 1 < length) {
+				const low = value.charCodeAt(i + 1);
+				if (low >= 0xdc00 && low <= 0xdfff) {
+					i++;
+					continue;
+				}
+			}
+			return false;
+		}
+	}
+	return true;
 }
 
 async function visitTrackedLibraryPaths(
@@ -900,28 +1148,24 @@ async function visitTrackedLibraryPaths(
 	signal?.throwIfAborted();
 	const skipped: SkippedPath[] = [];
 	if (trackedPaths.size === 0) return skipped;
+	const resolvedLibraryRoot = path.resolve(libraryProjectRoot);
+	const libraryPrefix = resolvedLibraryRoot.endsWith(path.sep) ? resolvedLibraryRoot : resolvedLibraryRoot + path.sep;
+	const hasExcluded = excludedLibraryRoots.length > 0;
+	const isWin32 = process.platform === 'win32';
 	const crossesExcludedRoot = createNestedProjectMatcher(excludedLibraryRoots);
 	// The index commonly contains thousands of source paths while the library
 	// contains only a few private files. Snapshot directory membership lazily so
 	// an absent subtree is skipped even when its ancestors contain other payload.
 	// This snapshot is local to this call; all possible removals retain live checks.
 	await assertSafePath(libraryProjectRoot, libraryProjectRoot, {allowRoot: true});
-	let topLevelEntries: Set<string>;
-	try {
-		topLevelEntries = new Set(
-			(await directoryNames(libraryProjectRoot)).map(entry => payloadPathIdentity(decodePathBytes(entry))),
-		);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-		topLevelEntries = new Set();
-	}
+	const topLevel = await snapshotDirectory(libraryProjectRoot);
 	signal?.throwIfAborted();
-	const directoryEntries = new Map<string, Set<string>>();
+	const snapshots = new Map<string, DirectorySnapshot>();
 	const validatedAbsentPaths = new Set<string>();
 	const mayContainPayload = async (relativePath: string): Promise<boolean> => {
 		const parts = relativePath.split('/');
-		let directory = path.resolve(libraryProjectRoot);
-		let entries = topLevelEntries;
+		let directory = resolvedLibraryRoot;
+		let snapshot = topLevel;
 		for (let index = 0; index < parts.length; index++) {
 			signal?.throwIfAborted();
 			const name = parts[index]!;
@@ -930,7 +1174,8 @@ async function visitTrackedLibraryPaths(
 			// Distinct native directories can share a JavaScript Unicode lowercase
 			// key; reusing their entries could leave indexed payload unpruned.
 			const identity = child;
-			if (!entries.has(payloadPathIdentity(name))) {
+			if (!snapshot.names.has(payloadPathIdentity(name))) {
+				if (cannotAlias(name, snapshot)) return false;
 				if (!validatedAbsentPaths.has(identity)) {
 					// A different spelling can still identify a real file on this volume.
 					const {type} = await checkedPath(libraryProjectRoot, child);
@@ -946,7 +1191,7 @@ async function visitTrackedLibraryPaths(
 				return false;
 			}
 			if (index === parts.length - 1) return true;
-			let cached = directoryEntries.get(identity);
+			let cached = snapshots.get(identity);
 			if (cached === undefined) {
 				// A safe snapshot needs several ancestor and boundary inspections.
 				// Amortize that setup only for substantial indexed inputs.
@@ -965,37 +1210,83 @@ async function visitTrackedLibraryPaths(
 				await assertSafePath(libraryProjectRoot, child);
 				if (await crossesNestedGitWorktree(libraryProjectRoot, child)) return true;
 				signal?.throwIfAborted();
-				try {
-					cached = new Set((await directoryNames(child)).map(entry => payloadPathIdentity(decodePathBytes(entry))));
-				} catch (error) {
-					if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-					cached = new Set();
-				}
+				cached = await snapshotDirectory(child);
 				signal?.throwIfAborted();
-				directoryEntries.set(identity, cached);
+				snapshots.set(identity, cached);
 			}
 			directory = child;
-			entries = cached;
+			snapshot = cached;
 		}
 		return true;
 	};
-	for (const relativePath of sortPayloadPaths([...trackedPaths])) {
+	// Most indexed paths have no library copy. Order only the remaining ones.
+	const present: string[] = [];
+	for (const relativePath of trackedPaths) {
 		signal?.throwIfAborted();
 		if (isReservedPayloadPath(relativePath)) {
 			continue;
 		}
-		const target = path.resolve(libraryProjectRoot, fromPortablePath(relativePath));
-		if (crossesExcludedRoot(target)) {
-			skipped.push({relativePath, reason: 'nested-project'});
+		if (isCleanPortableRelativePath(relativePath)) {
+			if (hasExcluded && crossesExcludedRoot(libraryPrefix + fromPortablePath(relativePath))) {
+				present.push(relativePath);
+				continue;
+			}
+			// Walk already-snapshotted directories synchronously without allocating
+			// path arrays or microtasks for absent subtrees.
+			let snapshot = topLevel;
+			let directory = resolvedLibraryRoot;
+			let pos = 0;
+			let needAsync = false;
+			let maybePresent = false;
+			for (;;) {
+				const slash = relativePath.indexOf('/', pos);
+				const name =
+					slash === -1 ? (pos === 0 ? relativePath : relativePath.slice(pos)) : relativePath.slice(pos, slash);
+				const nameKey = isWin32 ? name.toLowerCase() : name;
+				if (!snapshot.names.has(nameKey)) {
+					if (cannotAlias(name, snapshot)) break;
+					const child = directory.endsWith(path.sep) ? directory + name : directory + path.sep + name;
+					if (validatedAbsentPaths.has(child)) break;
+					needAsync = true;
+					break;
+				}
+				if (slash === -1) {
+					maybePresent = true;
+					break;
+				}
+				const child = directory.endsWith(path.sep) ? directory + name : directory + path.sep + name;
+				const cached = snapshots.get(child);
+				if (cached === undefined) {
+					needAsync = true;
+					break;
+				}
+				directory = child;
+				snapshot = cached;
+				pos = slash + 1;
+			}
+			if (!maybePresent && !needAsync) continue;
+			if (needAsync && !(await mayContainPayload(relativePath))) continue;
+			present.push(relativePath);
 			continue;
 		}
+		const target = path.resolve(libraryProjectRoot, fromPortablePath(relativePath));
 		if (
+			!crossesExcludedRoot(target) &&
 			isWellFormedUnicode(relativePath) &&
 			!hasWindowsStreamPath(target) &&
 			isPathInside(libraryProjectRoot, target, {allowEqual: false}) &&
 			toPortablePath(path.relative(libraryProjectRoot, target)) === relativePath &&
 			!(await mayContainPayload(relativePath))
 		) {
+			continue;
+		}
+		present.push(relativePath);
+	}
+	for (const relativePath of sortPayloadPaths(present)) {
+		signal?.throwIfAborted();
+		const target = path.resolve(libraryProjectRoot, fromPortablePath(relativePath));
+		if (crossesExcludedRoot(target)) {
+			skipped.push({relativePath, reason: 'nested-project'});
 			continue;
 		}
 		if (
