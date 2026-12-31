@@ -431,7 +431,20 @@ export async function checkBrowsing({scratch, win, run, until, click}) {
 	await key('Enter');
 	await ready();
 	await fit();
-	assert.equal(await run("document.querySelector('.file-row').getBoundingClientRect().bottom<=innerHeight"), true);
+	const firstRowVisible = "document.querySelector('.file-row').getBoundingClientRect().bottom<=innerHeight";
+	assert.equal(await run(firstRowVisible), true);
+	// Xvfb leaves the entire window for content. Reserve room for native borders and a title bar too.
+	if (process.platform === 'linux') {
+		const minimum = win.getMinimumSize();
+		const previous = win.getSize();
+		win.setMinimumSize(0, 0);
+		win.setContentSize(824, 520);
+		await until('innerWidth===824 && innerHeight===520');
+		await fit();
+		assert.equal(await run(firstRowVisible), true, 'Project actions pushed the first file out of view');
+		win.setMinimumSize(...minimum);
+		win.setSize(...previous);
+	}
 	assert.equal(await run("document.querySelectorAll('.file-condition.tracked').length"), 1);
 	assert.equal(await run("document.querySelectorAll('.file-condition.different').length"), 2);
 	assert.equal(await run("document.querySelectorAll('.file-condition.missing').length"), 1);

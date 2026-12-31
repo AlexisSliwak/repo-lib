@@ -1043,7 +1043,7 @@ function projectView() {
 			syncButton('Refresh stored', 'push', () => launch('push')),
 			syncButton('Restore', 'pull', () => launch('pull')),
 			tool('Restore files only', 'restore', 'file', 'Review private files without fetching or updating Git.', 'small'),
-			node('p', 'muted', 'Choose Restore files only to leave Git unchanged. Project reviews include hidden files.'),
+			node('p', 'muted', 'Reviews include files hidden by filters.'),
 		),
 		config,
 	);
